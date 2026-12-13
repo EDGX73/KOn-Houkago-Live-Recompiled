@@ -12,7 +12,10 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.text.InputFilter;
-import android.util.SparseBooleanArray;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -36,8 +39,17 @@ import android.widget.TextView;
  * the game.
  */
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
+    private static final boolean runtimeLoaded;
+
     static {
-        System.loadLibrary("kon_runtime");
+        boolean loaded = false;
+        try {
+            System.loadLibrary("kon_runtime");
+            loaded = true;
+        } catch (UnsatisfiedLinkError error) {
+            loaded = false;
+        }
+        runtimeLoaded = loaded;
     }
 
     public static final String EXTRA_ROOT = "root";
@@ -67,11 +79,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private boolean gameStarted;
     private boolean resumed;
     private InputManager inputManager;
-    private final SparseBooleanArray pressedKeys = new SparseBooleanArray();
-    private float axisX = 0f;
-    private float axisY = 0f;
-    private float hatX = 0f;
-    private float hatY = 0f;
+    private final Map<Integer, PadInputState> pads = new HashMap<>();
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private final InputManager.InputDeviceListener deviceListener = new InputManager.InputDeviceListener() {
@@ -82,7 +90,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
         @Override
         public void onInputDeviceRemoved(int deviceId) {
-            nativeGamepad(deviceId, "", 0, 128, 128, false);
+            pads.remove(deviceId);
+            if (runtimeLoaded) nativeGamepad(deviceId, "", 0, 128, 128, false);
             updateGamepadVisibility();
         }
 
@@ -122,8 +131,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         touchControls = new TouchControlsView(this);
-        touchControls.setCallback((buttons, x, y, active) ->
-                nativeTouch(buttons, x, y, active));
+        touchControls.setCallback((buttons, x, y, active) -> {
+            if (runtimeLoaded) nativeTouch(buttons, x, y, active);
+        });
         final FrameLayout.LayoutParams touchParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         frame.addView(touchControls, touchParams);
@@ -135,6 +145,20 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         status.setVisibility(View.GONE);
         frame.addView(status, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        final TextView help = new TextView(this);
+        help.setText(R.string.help_button);
+        help.setContentDescription(getString(R.string.help_description));
+        help.setTextSize(20f);
+        help.setTextColor(0xFFFFFFFF);
+        help.setGravity(Gravity.CENTER);
+        help.setBackgroundColor(0x66000000);
+        help.setOnClickListener(view -> HelpDialog.show(this));
+        final FrameLayout.LayoutParams helpParams = new FrameLayout.LayoutParams(
+                dp(40), dp(40), Gravity.TOP | Gravity.END);
+        helpParams.topMargin = dp(8);
+        helpParams.rightMargin = dp(8);
+        frame.addView(help, helpParams);
 
         setContentView(frame);
         surfaceView.requestFocus();
@@ -163,7 +187,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     protected void onResume() {
         super.onResume();
         resumed = true;
-        nativeFocus(true);
+        if (runtimeLoaded) nativeFocus(true);
         if (inputManager != null) {
             inputManager.registerInputDeviceListener(deviceListener, null);
         }
@@ -174,7 +198,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onPause() {
         resumed = false;
-        nativeFocus(false);
+        releaseInputs();
+        if (runtimeLoaded) nativeFocus(false);
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(deviceListener);
         }
@@ -183,8 +208,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     protected void onDestroy() {
-        nativeStop();
+        if (runtimeLoaded) nativeStop();
         super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            hideSystemUi();
+        } else {
+            releaseInputs();
+        }
     }
 
     @Override
@@ -195,27 +230,34 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        nativeSurfaceCreated(holder.getSurface());
+        if (runtimeLoaded) nativeSurfaceCreated(holder.getSurface());
         surfaceReady = true;
         startGameIfReady();
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        nativeSurfaceChanged(holder.getSurface(), width, height);
+        if (runtimeLoaded) nativeSurfaceChanged(holder.getSurface(), width, height);
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
         gameStarted = false;
-        nativeSurfaceDestroyed();
-        nativeStop();
+        if (runtimeLoaded) {
+            nativeSurfaceDestroyed();
+            nativeStop();
+        }
     }
 
     private void startGameIfReady() {
         if (!surfaceReady || gameStarted || !resumed || root == null || root.isEmpty()
                 || modulePath == null || modulePath.isEmpty()) {
+            return;
+        }
+        if (!runtimeLoaded) {
+            status.setText(R.string.play_no_library);
+            status.setVisibility(View.VISIBLE);
             return;
         }
         gameStarted = nativeStart(root, language, modulePath);
@@ -240,11 +282,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         if (connected) {
+            touchControls.releaseAll();
             touchControls.setVisibility(View.GONE);
-            nativeTouch(0, 128, 128, false);
         } else {
             touchControls.setVisibility(View.VISIBLE);
         }
+    }
+
+    private void releaseInputs() {
+        if (touchControls != null) touchControls.releaseAll();
+        if (runtimeLoaded) {
+            for (int id : pads.keySet()) nativeGamepad(id, "", 0, 128, 128, false);
+        }
+        pads.clear();
     }
 
     private static boolean isGamepad(InputDevice device) {
@@ -258,13 +308,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (isGamepadKey(keyCode)) {
-            pressedKeys.put(keyCode, true);
+        if (keyCode == KeyEvent.KEYCODE_F1) {
+            HelpDialog.show(this);
+            return true;
+        }
+        if (runtimeLoaded && isGamepadKey(keyCode) && event.getDevice() != null) {
+            pad(event.getDevice()).key(keyCode, button(keyCode), true);
             sendGamepad(event.getDevice());
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            nativeStop();
+            if (runtimeLoaded) nativeStop();
             finish();
             return true;
         }
@@ -273,8 +327,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (isGamepadKey(keyCode)) {
-            pressedKeys.delete(keyCode);
+        if (runtimeLoaded && isGamepadKey(keyCode) && event.getDevice() != null) {
+            pad(event.getDevice()).key(keyCode, button(keyCode), false);
             sendGamepad(event.getDevice());
             return true;
         }
@@ -284,14 +338,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
         final InputDevice device = event.getDevice();
-        if (device == null || !isGamepad(device)) {
+        if (!runtimeLoaded || device == null || !isGamepad(device)) {
             return super.onGenericMotionEvent(event);
         }
         if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            axisX = event.getAxisValue(MotionEvent.AXIS_X);
-            axisY = event.getAxisValue(MotionEvent.AXIS_Y);
-            hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
-            hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            pad(device).motion(event.getAxisValue(MotionEvent.AXIS_X),
+                    event.getAxisValue(MotionEvent.AXIS_Y),
+                    event.getAxisValue(MotionEvent.AXIS_HAT_X),
+                    event.getAxisValue(MotionEvent.AXIS_HAT_Y));
             sendGamepad(device);
             return true;
         }
@@ -324,37 +378,52 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (device == null) {
             return;
         }
-        int buttons = 0;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_A)) buttons |= PSP_CIRCLE;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_B)) buttons |= PSP_CROSS;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_X)) buttons |= PSP_SQUARE;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_Y)) buttons |= PSP_TRIANGLE;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_L1) || pressedKeys.get(KeyEvent.KEYCODE_BUTTON_L2)) buttons |= PSP_L;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_R1) || pressedKeys.get(KeyEvent.KEYCODE_BUTTON_R2)) buttons |= PSP_R;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_START)) buttons |= PSP_START;
-        if (pressedKeys.get(KeyEvent.KEYCODE_BUTTON_SELECT)) buttons |= PSP_SELECT;
-        if (pressedKeys.get(KeyEvent.KEYCODE_DPAD_UP) || hatY < -0.5f) buttons |= PSP_UP;
-        if (pressedKeys.get(KeyEvent.KEYCODE_DPAD_DOWN) || hatY > 0.5f) buttons |= PSP_DOWN;
-        if (pressedKeys.get(KeyEvent.KEYCODE_DPAD_LEFT) || hatX < -0.5f) buttons |= PSP_LEFT;
-        if (pressedKeys.get(KeyEvent.KEYCODE_DPAD_RIGHT) || hatX > 0.5f) buttons |= PSP_RIGHT;
-        final int x = axis(axisX);
-        final int y = axis(axisY);
-        nativeGamepad(device.getId(), device.getName(), buttons, x, y, true);
+        // These are physical positions in the same layout that ButtonMap::route
+        // expects. The native GamepadHub applies config/controls.ini once for
+        // InputStyle.Xbox, so mapping the file again here would double-remap.
+        // The Android editor writes [xbox] and leaves this physical path intact.
+        final PadInputState state = pad(device);
+        nativeGamepad(device.getId(), device.getName(), state.buttons(), state.x(), state.y(), true);
+        touchControls.releaseAll();
         touchControls.setVisibility(View.GONE);
     }
 
-    private static int axis(float value) {
-        final float dead = 0.18f;
-        if (Math.abs(value) < dead) {
-            return 128;
+    private PadInputState pad(InputDevice device) {
+        PadInputState state = pads.get(device.getId());
+        if (state == null) {
+            state = new PadInputState();
+            pads.put(device.getId(), state);
         }
-        final int scaled = Math.round(128f + Math.max(-1f, Math.min(1f, value)) * 127f);
-        return Math.max(0, Math.min(255, scaled));
+        return state;
+    }
+
+    private static int button(int key) {
+        switch (key) {
+            case KeyEvent.KEYCODE_BUTTON_A: return PSP_CIRCLE;
+            case KeyEvent.KEYCODE_BUTTON_B: return PSP_CROSS;
+            case KeyEvent.KEYCODE_BUTTON_X: return PSP_SQUARE;
+            case KeyEvent.KEYCODE_BUTTON_Y: return PSP_TRIANGLE;
+            case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_L2: return PSP_L;
+            case KeyEvent.KEYCODE_BUTTON_R1: case KeyEvent.KEYCODE_BUTTON_R2: return PSP_R;
+            case KeyEvent.KEYCODE_BUTTON_START: return PSP_START;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: return PSP_SELECT;
+            case KeyEvent.KEYCODE_DPAD_UP: return PSP_UP;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return PSP_RIGHT;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return PSP_DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return PSP_LEFT;
+            default: return 0;
+        }
     }
 
     /** Called from the native thread when the game asks for text (sceUtilityOsk). */
     public void requestTextInput(final String description, final String initial, final int limit) {
         runOnUiThread(() -> {
+            final AtomicBoolean delivered = new AtomicBoolean(false);
+            final java.util.function.BiConsumer<String, Boolean> deliver = (text, accepted) -> {
+                if (delivered.compareAndSet(false, true) && runtimeLoaded) {
+                    nativeTextResult(text, accepted);
+                }
+            };
             final EditText input = new EditText(this);
             input.setText(initial == null ? "" : initial);
             input.setSelection(input.getText().length());
@@ -365,9 +434,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     .setTitle(description == null || description.isEmpty() ? "Texto" : description)
                     .setView(input)
                     .setPositiveButton("Aceptar", (d, w) ->
-                            nativeTextResult(input.getText().toString(), true))
-                    .setNegativeButton("Cancelar", (d, w) -> nativeTextResult("", false))
+                            deliver.accept(input.getText().toString(), true))
+                    .setNegativeButton("Cancelar", (d, w) -> deliver.accept("", false))
+                    .setOnCancelListener(d -> deliver.accept("", false))
                     .create();
+            dialog.setOnDismissListener(d -> hideSystemUi());
             dialog.show();
             input.requestFocus();
         });
@@ -378,6 +449,40 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     // ---------------------------------------------------------------- native
+
+    /**
+     * Ask the running runtime for video changes; it applies them at the next
+     * vblank. 0 fps/scale and -1 fullscreen/showFps mean "leave unchanged".
+     * Returns false when this build has no runtime (the settings are still
+     * saved for the next start by SettingsActivity).
+     */
+    public static boolean requestVideo(int fps, int scale, int fullscreen, int showFps) {
+        if (!runtimeLoaded) {
+            return false;
+        }
+        try {
+            nativeSetVideo(fps, scale, fullscreen, showFps);
+            return true;
+        } catch (UnsatisfiedLinkError error) {
+            return false;
+        }
+    }
+
+    /** Runtime's actual renderer: vulkan_resident, vulkan, cpu or unknown. */
+    public static String rendererNameOrNull() {
+        if (!runtimeLoaded) {
+            return null;
+        }
+        try {
+            return nativeRendererName();
+        } catch (UnsatisfiedLinkError error) {
+            return null;
+        }
+    }
+
+    private static native String nativeRendererName();
+
+    private static native void nativeSetVideo(int fps, int scale, int fullscreen, int showFps);
 
     private native boolean nativeStart(String root, String language, String module);
 

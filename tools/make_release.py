@@ -53,8 +53,9 @@ INSTALAR Y JUGAR
    Ocupa unos 3-4 GB tras instalar.
 2. Abre "K-On Houkago Live Recompiled.exe".
 3. La primera vez te pide tu ISO (o arrastrala encima del .exe). Vale la
-   japonesa original (ULJM05709) o la traduccion inglesa
-   "K-ON! Houkago Live!! / After School Live!!". Con las dos se puede cambiar
+   japonesa original (ULJM05709) o cualquier variante de la traduccion inglesa
+   "K-ON! Houkago Live!! / After School Live!!" (instalador o parche xdelta)
+   que conserve el ejecutable y sonido originales. Con las dos se puede cambiar
    el idioma en Ajustes (fila Video): para anadir la otra, arrastrala encima
    del .exe.
 4. Despues prepara el juego para tu PC (traduce y compila su codigo): tarda
@@ -144,6 +145,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, default=ROOT / 'dist/release')
     p.add_argument('--no-zip', action='store_true')
+    p.add_argument('--ffmpeg-dir', type=Path,
+                   help='verified FFmpeg component tree (bin/, LICENSE.txt, README.txt); preserves its notices')
     a = p.parse_args()
     ver = version()
     out = (a.out / NAME).resolve()
@@ -173,8 +176,8 @@ def main():
     media = out / 'third_party/ffmpeg/bin'
     media.mkdir(parents=True)
     for dll in ('avutil-60.dll', 'avcodec-62.dll', 'avformat-62.dll', 'swresample-6.dll'):
-        shutil.copy2(ROOT / 'third_party/ffmpeg/bin' / dll, media / dll)
-    shutil.copy2(ROOT / 'third_party/ffmpeg/LICENSE.txt', out / 'third_party/ffmpeg/LICENSE.txt')
+        shutil.copy2((a.ffmpeg_dir or ROOT / 'third_party/ffmpeg') / 'bin' / dll, media / dll)
+    shutil.copy2((a.ffmpeg_dir or ROOT / 'third_party/ffmpeg') / 'LICENSE.txt', out / 'third_party/ffmpeg/LICENSE.txt')
     (out / 'third_party/ffmpeg/README.txt').write_text(
         'FFmpeg shared libraries used by K-On! Houkago Live!! Recompiled.\n\n'
         f'Version: {FFMPEG_VERSION} (8.1 branch)\n'
@@ -184,6 +187,8 @@ def main():
         'Licence: LGPL v3 (see LICENSE.txt in this folder).\n\n'
         'Corresponding source code of these libraries:\n'
         f'  {FFMPEG_SOURCE}\n', encoding='utf-8')
+    if a.ffmpeg_dir:
+        shutil.copy2(a.ffmpeg_dir / 'README.txt', out / 'third_party/ffmpeg/README.txt')
     (out / 'config').mkdir()
     (out / 'LEEME.txt').write_text(README.format(version=ver, ffmpeg=FFMPEG_VERSION,
                                                  ffmpeg_source=FFMPEG_SOURCE).replace('\n', '\r\n'), encoding='utf-8')

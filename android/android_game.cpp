@@ -8,6 +8,7 @@
 #include "native_display_android.hpp"
 #include "game_module_abi.hpp"
 #include "native_gamepads.hpp"
+#include "native_video_settings.hpp"
 #include "kon_version.h"
 
 #include <android/native_window.h>
@@ -28,6 +29,7 @@
 #include <vector>
 
 int kon_main(int argc,char** argv);
+extern "C" const char* kon_renderer_name() noexcept;
 
 extern "C" void (*kon_android_game_register)(psprecomp::Runtime&) = nullptr;
 #define KON_LOG(...) __android_log_print(ANDROID_LOG_INFO,"kon",__VA_ARGS__)
@@ -36,6 +38,8 @@ namespace kon::android_window {
 namespace {
 std::mutex surface_mutex;
 ANativeWindow* window=nullptr;
+unsigned window_w=0,window_h=0;
+std::atomic<bool> first_present_logged{false};
 std::atomic<bool> focused_{true},closed_{false};
 std::atomic<std::uint32_t> keys_{0};
 NativeWindow* active=nullptr;
@@ -90,20 +94,33 @@ void set_surface(ANativeWindow* value){
     std::lock_guard lock(surface_mutex);
     if(window)ANativeWindow_release(window);
     window=value;
-    if(window)ANativeWindow_setBuffersGeometry(window,480,272,WINDOW_FORMAT_RGBA_8888);
+    window_w=0;window_h=0;
+    if(window){
+        ANativeWindow_setBuffersGeometry(window,480,272,WINDOW_FORMAT_RGBA_8888);
+        window_w=480;window_h=272;
+    }
 }
 
 void clear_surface(){
     std::lock_guard lock(surface_mutex);
     if(window){ANativeWindow_release(window);window=nullptr;}
+    window_w=0;window_h=0;
 }
 
 void present(const std::uint32_t* pixels,unsigned width,unsigned height){
     if(!pixels || !width || !height)return;
     std::lock_guard lock(surface_mutex);
     if(!window)return;
+    if(width!=window_w || height!=window_h){
+        ANativeWindow_setBuffersGeometry(window,static_cast<int32_t>(width),static_cast<int32_t>(height),WINDOW_FORMAT_RGBA_8888);
+        window_w=width;window_h=height;
+    }
     ANativeWindow_Buffer buffer{};
     if(ANativeWindow_lock(window,&buffer,nullptr)!=0)return;
+    if(!first_present_logged.exchange(true)){
+        const char* r=kon_renderer_name();
+        KON_LOG("first present %ux%u (buffer %dx%d stride=%d) renderer=%s",width,height,buffer.width,buffer.height,buffer.stride,r?r:"unknown");
+    }
     const unsigned rows=std::min(height,unsigned(buffer.height));
     const unsigned columns=std::min(width,unsigned(buffer.width));
     auto* destination=static_cast<std::uint32_t*>(buffer.bits);
@@ -232,6 +249,7 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
     if(g_root.empty())return JNI_FALSE;
     set_closed(false);
     set_focused(true);
+    first_present_logged.store(false);
     {
         std::lock_guard lock(game_mutex);
         game_thread=std::thread([]{
@@ -288,6 +306,7 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeSurfaceDestroyed(JNIEnv*,jobjec
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_edgx73_konrecompiled_GameActivity_nativeFocus(JNIEnv*,jobject,jboolean focused){
+    if(focused!=JNI_TRUE)kon::GamepadHub::instance().clear();
     set_focused(focused==JNI_TRUE);
 }
 
@@ -326,4 +345,20 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeKey(JNIEnv*,jobject,jint key,jb
 extern "C" JNIEXPORT void JNICALL
 Java_com_edgx73_konrecompiled_GameActivity_nativeTextResult(JNIEnv* env,jobject,jstring text,jboolean accepted){
     deliver_text_result(widen(utf8(env,text)),accepted==JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeSetVideo(JNIEnv*,jobject,jint fps,jint scale,jint fullscreen,jint show_fps){
+    kon::VideoRequest request;
+    if(fps>0)request.fps=static_cast<unsigned>(fps);
+    if(scale>0)request.scale=static_cast<unsigned>(scale);
+    request.fullscreen=fullscreen<0?-1:(fullscreen?1:0);
+    request.show_fps=show_fps<0?-1:(show_fps?1:0);
+    kon::request_video(request);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeRendererName(JNIEnv* env,jobject){
+    const char* name=kon_renderer_name();
+    return env->NewStringUTF(name?name:"unknown");
 }

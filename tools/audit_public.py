@@ -25,7 +25,8 @@ What is checked (rules are listed in RULES below):
   * secrets: tokens and private keys;
   * git metadata (--git-commits): author and committer must use a no-reply
     address (GitHub's or Claude's) and no message may carry personal data.
-Accepted exceptions live in tools/audit_allowlist.json (path + rule + reason).
+Accepted exceptions live in tools/audit_allowlist.json (path + rule + reason;
+optional SHA-256 pins an exception to reviewed content).
 """
 import argparse, fnmatch, functools, hashlib, io, json, os, re, subprocess, sys, zipfile
 from pathlib import Path, PurePosixPath
@@ -148,11 +149,16 @@ class Audit:
         self.allowlist = json.loads(allow.read_text(encoding='utf-8'))['allow'] if allow.is_file() else []
         self.files = 0
         self.where = ''  # shown after the path: the commit of a blob
+        self.content_path = None
+        self.content_digest = None
 
     def report(self, path, rule, detail, warning=False):
         shown = path + self.where
         for entry in self.allowlist:
             if entry['rule'] == rule and fnmatch.fnmatch(path, entry['path']):
+                if entry.get('sha256') and (self.content_path != path
+                        or entry['sha256'].lower() != self.content_digest):
+                    continue
                 self.allowed.append((shown, rule, detail, entry['reason']))
                 return
         (self.warnings if warning else self.findings).append((shown, rule, detail))
@@ -169,6 +175,7 @@ class Audit:
             self.report(path, 'game-extension', suffix)
 
     def check_bytes(self, path, data):
+        self.content_path, self.content_digest = path, hashlib.sha256(data).hexdigest()
         self.files += 1
         if self.word_re:
             hit = self.word_re.search(data)
@@ -180,7 +187,7 @@ class Audit:
         for pattern, name in SECRETS:
             if pattern.search(data):
                 self.report(path, 'secret', name)
-        digest = hashlib.sha256(data).hexdigest()
+        digest = self.content_digest
         if digest in self.hashes:
             self.report(path, 'game-hash', self.hashes[digest])
         head = data[:0x8010]
@@ -220,6 +227,7 @@ class Audit:
 
     def check(self, path, data, where=''):
         self.where = where
+        self.content_path, self.content_digest = path, hashlib.sha256(data).hexdigest()
         self.check_name(path)
         self.check_bytes(path, data)
         if self.mode == 'release' and zipfile.is_zipfile(io.BytesIO(data)) and path.lower().endswith(('.zip', '.apk')):

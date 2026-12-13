@@ -178,14 +178,17 @@ public:
         state.buttons=ButtonMap::instance().route(info.style,state.buttons); // config/controls.ini
         // A short touch or controller tap can fall between two game reads. Keep
         // the rising edge until the next read so the game always sees it.
-        pending_presses_|=state.buttons&~d.state.buttons;
+        d.pending_presses|=state.buttons&~d.state.buttons;
         note_activity(info.style,d.state,state);d.state=state;
     }
     void remove(std::uint64_t device){std::lock_guard lock(mutex_);devices_.erase(device);}
+    void clear(){std::lock_guard lock(mutex_);devices_.clear();}
     PadState read(){
         PadState combined;std::lock_guard lock(mutex_);
-        for(const auto& [id,d]:devices_)if(d.state.valid){combined.buttons|=d.state.buttons;if(d.state.x<64 || d.state.x>192)combined.x=d.state.x;if(d.state.y<64 || d.state.y>192)combined.y=d.state.y;}
-        combined.buttons|=pending_presses_;pending_presses_=0;
+        for(auto& [id,d]:devices_){
+            if(d.state.valid){combined.buttons|=d.state.buttons;if(d.state.x<64 || d.state.x>192)combined.x=d.state.x;if(d.state.y<64 || d.state.y>192)combined.y=d.state.y;}
+            combined.buttons|=d.pending_presses;d.pending_presses=0;
+        }
         combined.valid=true;return combined;
     }
     InputStyle style()const{return style_.load(std::memory_order_relaxed);}
@@ -193,12 +196,12 @@ public:
     std::vector<DeviceInfo> devices(){std::lock_guard lock(mutex_);std::vector<DeviceInfo> out;for(const auto& [id,d]:devices_)out.push_back(d.info);return out;}
     bool xinput_connected()const{return false;}
 private:
-    struct Device {DeviceInfo info;PadState state;};
+    struct Device {DeviceInfo info;PadState state;std::uint32_t pending_presses=0;};
     GamepadHub()=default;
     void note_activity(InputStyle style,const PadState& before,const PadState& after){
         if(gamepad_detail::active(after) && (after.buttons!=before.buttons || !gamepad_detail::active(before)))style_.store(style,std::memory_order_relaxed);
     }
-    std::mutex mutex_;std::map<std::uint64_t,Device> devices_;std::atomic<InputStyle> style_{InputStyle::Keyboard};std::uint32_t pending_presses_=0;
+    std::mutex mutex_;std::map<std::uint64_t,Device> devices_;std::atomic<InputStyle> style_{InputStyle::Keyboard};
 };
 #endif
 }

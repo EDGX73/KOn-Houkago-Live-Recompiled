@@ -24,6 +24,17 @@ int main(){
     kon::NativeLogicRate rate;
     rate.original_frame();
     check(kon_logic_frame_ticks==2 && kon_logic_step30==1 && kon_logic_fps==30 && kon_logic_smooth_factor==0.5f,"30 FPS mode must publish the original constants");
+    // Android mirror: the module's own kon_logic_* copies must receive exactly
+    // what the runtime publishes (otherwise the patched corpus stays at 30).
+    std::uint32_t mirror_ticks=0,mirror_step=0,mirror_fps=0;float mirror_exact=0,mirror_smooth=0;
+    kon::NativeLogicRate mirrored;
+    kon::bind_rate_mirror(&mirror_ticks,&mirror_step,&mirror_fps,&mirror_exact,&mirror_smooth);
+    mirrored.original_frame();
+    check(kon::rate_mirror_bound() && mirror_ticks==2 && mirror_step==1 && mirror_fps==30 && mirror_exact==2.0f && mirror_smooth==0.5f,"Rate mirror did not receive the published constants");
+    mirrored.set_target(60);mirrored.pace(20'000'000);
+    check(mirror_ticks==kon_logic_frame_ticks && mirror_step==kon_logic_step30 && mirror_fps==kon_logic_fps && mirror_exact==kon_logic_frame_ticks_f && mirror_smooth==kon_logic_smooth_factor,"Rate mirror diverged from the runtime globals");
+    kon::bind_rate_mirror(nullptr,nullptr,nullptr,nullptr,nullptr);
+    check(!kon::rate_mirror_bound(),"Rate mirror could not be unbound");
     std::uint64_t now=5'000'000;
     for(const unsigned fps:{60u,120u,144u,165u}){
         // Fast frames: paced at the target rate; 4 s of game time whatever the rate.

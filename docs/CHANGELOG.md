@@ -1,33 +1,46 @@
 # Historial de versiones
 
-Cambios de cada versión. Solo las entradas marcadas como publicadas tienen una
-release en GitHub; el estado comprobado y sus evidencias están en
-[ROADMAP.md](ROADMAP.md).
+Cambios de cada versión publicada. El estado comprobado y sus evidencias están
+en [ROADMAP.md](ROADMAP.md).
 
-## 0.2.0 — en preparación (no publicada)
+## 0.3.0 — 13 de diciembre
 
-- Android arm64: preparación del juego en el dispositivo desde la ISO propia,
-  sin PC ni `game.kon`. Una candidata anterior fue probada por el usuario en un
-  Samsung Galaxy S24: funciona con rendimiento mejorable y menos opciones que
-  la versión Windows. La APK y sus fuentes correspondientes están retenidas
-  hasta cerrar la revisión de licencias y procedencia de terceros.
+- **Compatibilidad de traducciones inglesas (issue #1):** el instalador de
+  Windows y el de Android aceptan cualquier variante válida del parche inglés
+  (instalador con opciones personalizadas o parche xdelta) y `EBOOT.BIN` ya
+  descifrado, verificando `EBOOT.BIN` y `snd.cpk` originales (ULJM05709) más la
+  integridad estructural de `std.cpk` (normalizando mayúsculas y separadores).
+- **Windows:** corregida la reserva de descriptores Vulkan (de 6 a 8),
+  reparación y publicación atómica de extracciones, límites de compilación y
+  claves de caché, y manifiesto `manifest.json` en la release. Canción completa
+  verificada en AMD Radeon 780M (Vulkan residente, 60,00 FPS, RANK S).
+- **Android (ARM64):** compilación completa en el propio teléfono con el nuevo
+  parcheador nativo de FPS (`libkon_logicpatch.so`), liberación inmediata en
+  acordes multitáctiles, aislamiento por mando físico, botones táctiles de alto
+  contraste despejados del contador FPS, `WindowInsets` en Ajustes/Controles y
+  protecciones de ciclo de vida/OSK. Verificado en hardware físico ARM64
+  (actualización 0.2.0 → 0.3.0, compilación en dispositivo y juego real).
+  Detalles completos en [RELEASE_0.3.0.md](RELEASE_0.3.0.md).
+
+## 0.2.0 — 26 de octubre
+
+- Android: primera APK pública base (1,52 MB, firmada, sin datos ni código del
+  juego) con actualizador desde GitHub, exportación/importación de partidas por
+  SAF y diagnóstico del núcleo PSPRecomp. La integración del juego sigue en
+  curso; esta APK base no es jugable. La compilación personal jugable se genera en el PC con la ISO del jugador aciertos verificados (Perfect 1/Great 2) y no se publica.
 - Glifos: CHECK! conserva su aro, la X del cartel «PUSH» queda dentro del
   círculo y los badges se centran; las notas no cambian.
 - Menú de canciones: espera corregida. El contador `[+64] = 1×fps` de
   `0x0886B128` se decrementaba con `kon_logic_step30`; ahora usa 30, así que el
   tramo «PLEASE WAIT» dura ~1 s a cualquier tasa (a 165: lista a 44,5 s frente
-  a 48,5 s antes).
+  a 48,5 s antes). 42/42.
 - Actualizaciones: diálogo propio en el lanzador de Windows (`--check-updates`)
   con descarga e instalación en hilo aparte, y menú Android con verificación
   SHA-256/firma y `PackageInstaller`. Partidas y ajustes se conservan.
 
-No hay release `v0.2.0`. Los paquetes Windows y la APK no se publican hasta
-completar la auditoría del conjunto exacto.
+## 0.1.1 — 25 de octubre
 
-## 0.1.1 — no publicada
-
-Cambios de mantenimiento preparados; no se creó una release `v0.1.1`. Parte de
-estos cambios se incorpora a la rama 0.2.
+Release de mantenimiento: sin cambios en el juego verificado.
 
 - Empaquetado y seguridad: el paquete incluye la versión exacta de FFmpeg y el
   enlace a su código fuente (LGPL), y `tools/make_release.py` ejecuta

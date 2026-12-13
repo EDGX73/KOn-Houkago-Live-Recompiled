@@ -64,7 +64,11 @@ public:
         for(unsigned n=0;n<output.size();++n)output[n]=static_cast<std::int16_t>(std::clamp(sums[n]>>8u,std::int64_t{-32768},std::int64_t{32767}));
     }
     void played(std::uint64_t position){
-        if(position<device_played_)throw std::runtime_error("Native audio device clock moved backwards");device_played_=position;
+        // A device (or a reopened stream) can report a position behind the last
+        // one: clamp instead of aborting, so a transient HAL failure only costs
+        // silence. NativeAudio logs the counter, rate limited.
+        if(position<device_played_){++clock_regressions_;position=device_played_;}
+        device_played_=position;
         for(auto& segment:segments_){if(segment.first>=position)continue;const auto count=static_cast<unsigned>(std::min<std::uint64_t>(segment.frames,position-segment.first));
             if(channels[segment.channel].generation==segment.generation)channels[segment.channel].diagnostics.played_frames+=count-segment.accounted;
             segment.accounted=count;
@@ -74,8 +78,10 @@ public:
     std::uint32_t remaining(unsigned id)const{std::uint64_t remaining=0;for(const auto& b:channels.at(id).queue)remaining+=b.samples.size()/2u-b.cursor;return static_cast<std::uint32_t>(remaining);}
     bool pending()const{for(const auto& c:channels)if(!c.queue.empty())return true;return last_source_end_>device_played_;}
     Diagnostics diagnostics(unsigned id)const{auto d=channels.at(id).diagnostics;d.queued_buffers=static_cast<unsigned>(channels.at(id).queue.size());return d;}
+    // Device positions that went backwards and were clamped (diagnostics).
+    std::uint64_t clock_regressions()const{return clock_regressions_;}
 private:
     struct Segment {std::uint64_t first;unsigned frames,accounted,channel,generation;};
-    std::deque<Segment> segments_;std::uint64_t device_played_=0,last_source_end_=0,next_mix_frame_=0;
+    std::deque<Segment> segments_;std::uint64_t device_played_=0,last_source_end_=0,next_mix_frame_=0,clock_regressions_=0;
 };
 }

@@ -25,6 +25,8 @@
 #include "native_network.hpp"
 #include "native_controls.hpp"
 #include "native_logic_rate.hpp"
+#include "native_renderer_state.hpp"
+#include "native_video_settings.hpp"
 #include "native_settings_fps.hpp"
 #include "native_port_settings.hpp"
 #include "host_headphones.hpp"
@@ -38,6 +40,7 @@
 #endif
 #ifdef __ANDROID__
 #include "../android/game_module_abi.hpp"
+#include <dlfcn.h>
 #endif
 #include <array>
 #include <unordered_map>
@@ -234,6 +237,57 @@ public:
         const auto fps=settings_fps_->rate();logic_rate.set_target(fps);
         const bool saved=kon::write_port_setting(port_settings_file(),"logic_fps",std::to_string(fps));
         calls.push_back("SettingsFps rate="+std::to_string(fps)+" saved="+std::to_string(saved));
+    }
+    // Android video settings (GameActivity.nativeSetVideo -> kon::request_video):
+    // applied at the next logic frame. The PC frame-rate patch only works when
+    // the generated module publishes the runtime's kon_logic_* values; the module
+    // built on the phone links its own copy (android/host_symbols.cpp, 30 FPS), so
+    // raising the rate there would run the game at 2x speed. KON_ANDROID_LOGIC_RATE
+    // forces it for an explicit test once G-CG has fixed the module.
+    void apply_video_request(){
+        kon::VideoRequest request;
+        if(!kon::take_video_request(request))return;
+        if(request.scale){
+#ifdef KON_HAS_NATIVE_VULKAN
+            const auto scale=std::clamp(request.scale,1u,4u);
+            renderer_.request_internal_scale(scale);
+            const bool saved=kon::write_port_setting(port_settings_file(),"internal_scale",std::to_string(scale));
+            calls.push_back("VideoSettings internal_scale="+std::to_string(scale)+" saved="+std::to_string(saved));
+#else
+            // The CPU rasterizer always draws at 480x272 (request_internal_scale
+            // only acts with the Vulkan raster backend), so the value is neither
+            // applied nor saved: the app must hide the option until Vulkan lands.
+            static bool told=false;
+            if(!told || request.scale!=1u){told=true;if(request.scale!=1u)std::cout<<"video_settings_scale_ignored="<<request.scale<<" reason=cpu_renderer (no Vulkan backend)\n";}
+#endif
+        }
+        if(request.show_fps>=0){
+            kon::NativeWindow::show_fps()=request.show_fps!=0;
+            kon::write_port_setting(port_settings_file(),"show_fps",request.show_fps?"1":"0");
+            calls.push_back("VideoSettings show_fps="+std::to_string(request.show_fps));
+        }
+        if(request.fullscreen>=0){
+            display_.set_fullscreen(request.fullscreen!=0);
+            kon::write_port_setting(port_settings_file(),"fullscreen",request.fullscreen?"1":"0");
+            calls.push_back("VideoSettings fullscreen="+std::to_string(request.fullscreen));
+        }
+        if(request.fps){
+            auto fps=std::clamp(request.fps,30u,240u);
+            if(!kon::NativeLogicRate::supported(fps))fps=30;
+#ifdef __ANDROID__
+            if(fps!=30 && !kon::rate_mirror_bound()){
+                static bool told=false;
+                if(!told){told=true;std::cout<<"video_settings_fps_ignored="<<fps<<" reason=module_logic_rate_static (G-CG)\n";}
+                fps=30;
+            }
+            // CPU raster at 480x272 (no Vulkan): above 60 only spends CPU.
+            if(fps>60){static bool told60=false;if(!told60){told60=true;std::cout<<"video_settings_fps_clamped="<<fps<<" max=60 reason=cpu_renderer\n";}fps=60;}
+#endif
+            logic_rate.set_target(fps);
+            std::cout<<"logic_rate_fps="<<fps<<'\n';
+            kon::write_port_setting(port_settings_file(),"logic_fps",std::to_string(fps));
+            calls.push_back("VideoSettings logic_fps="+std::to_string(fps));
+        }
     }
     // Diagnostic (KON_SCALE_SCHEDULE="ms:scale,ms:scale,..."): requests
     // internal scales at those run times, as the Settings row does.
@@ -617,6 +671,10 @@ public:
         if(std::getenv("KON_NO_DRAW_QUEUE")==nullptr && std::getenv("KON_NO_ASYNC_RENDER")==nullptr){
             renderer_.set_async(true);
             display_.set_present_hook([this](const kon::NativeDisplay::Buffer& buffer,bool new_frame){
+#ifdef __ANDROID__
+                static std::atomic<unsigned> log_count{0};const auto n=++log_count;
+                if(n<=3 || n%300==0)std::cout<<"android_vk_present_hook n="<<n<<" address="<<buffer.address<<" stride="<<buffer.stride<<" format="<<buffer.format<<" new="<<new_frame<<std::endl;
+#endif
                 renderer_.enqueue([this,buffer,new_frame]{
                     const auto bytes=std::size_t(buffer.stride)*272u*(buffer.format==3?4u:2u);
                     renderer_.present_when_ready(buffer.address,bytes,[this,buffer,new_frame]{display_.present_buffer(buffer,new_frame);});
@@ -1063,7 +1121,7 @@ public:
             std::uint64_t pc_start=0;
             language_restart_step();
             if(settings_fps_)settings_fps_->frame_end();
-            scale_schedule_step();follow_window_screen_mode();
+            scale_schedule_step();follow_window_screen_mode();apply_video_request();
             controls_.set_frame_interval(logic_rate.original()?0u:1000000u/logic_rate.target());
             display_.set_pc_presentation(!logic_rate.original());
             if(logic_rate.original())logic_rate.original_frame();
@@ -2390,6 +2448,9 @@ extern "C" std::uint32_t kon_smooth_step(std::uint32_t difference){
     if(!step && d)step=d>0?1:-1;
     return static_cast<std::uint32_t>(step);
 }
+// Renderer actually installed, for Android (GameActivity): "unknown" before the
+// backend is chosen, then the same names as native_renderer=… Static strings.
+extern "C" const char* kon_renderer_name() noexcept { return kon::renderer_name(); }
 // Diagnostic for tools/instrument_frame_counters.py: per (site, guest address),
 // how many distinct logic frames executed a +/-1 memory update.
 std::uint64_t kon_logic_frame_index=0;
@@ -2494,6 +2555,37 @@ extern "C" void kon_step_site(std::uint32_t,std::uint32_t,std::uint32_t,std::uin
 void kon_step_summary(std::ostream&){}
 void watch_write_stack(std::uint32_t,std::size_t,std::uint64_t,std::uint64_t){}
 namespace { void watch_write_summary(std::ostream&){} }
+#endif
+#ifdef __ANDROID__
+namespace {
+// The generated module is a separate shared object with its own copy of the
+// kon_logic_* variables (android/host_symbols.cpp). Find the copy the app
+// already loaded (soname first, then /proc/self/maps) and return the exported
+// symbols so NativeLogicRate can mirror every published value into it.
+void* find_loaded_game_module(){
+    if(void* handle=dlopen("libkon_game.so",RTLD_NOW|RTLD_NOLOAD))return handle;
+    std::ifstream maps("/proc/self/maps");std::string line;
+    while(std::getline(maps,line)){
+        const auto slash=line.find('/');if(slash==std::string::npos)continue;
+        const std::string path=line.substr(slash);
+        if(path.find("libkon_game.so")==std::string::npos)continue;
+        if(void* handle=dlopen(path.c_str(),RTLD_NOW|RTLD_NOLOAD))return handle;
+    }
+    return nullptr;
+}
+bool bind_module_rate_mirror(){
+    void* module=find_loaded_game_module();
+    if(!module)return false;
+    auto* ticks=static_cast<std::uint32_t*>(dlsym(module,"kon_logic_frame_ticks"));
+    auto* step30=static_cast<std::uint32_t*>(dlsym(module,"kon_logic_step30"));
+    auto* fps=static_cast<std::uint32_t*>(dlsym(module,"kon_logic_fps"));
+    auto* exact=static_cast<float*>(dlsym(module,"kon_logic_frame_ticks_f"));
+    auto* smooth=static_cast<float*>(dlsym(module,"kon_logic_smooth_factor"));
+    if(!ticks || !step30 || !fps || !exact || !smooth)return false;
+    kon::bind_rate_mirror(ticks,step30,fps,exact,smooth);
+    return true;
+}
+} // namespace
 #endif
 void guest_return(psprecomp::Runtime& rt,psprecomp::AllegrexContext& c) {
     if(active_services) active_services->returned(c); else rt.stop("Guest entry returned");
@@ -2673,6 +2765,10 @@ int main(int argc,char** argv) {
 #ifdef __ANDROID__
         if(!kon_android_game_register)throw std::runtime_error("Android game module is not loaded");
         kon_android_game_register(runtime);
+        // The module carries its own kon_logic_* copies (android/host_symbols.cpp):
+        // bind them so the runtime can mirror the published rate. Without the
+        // mirror a target above 30 FPS stays ignored (see apply_video_request).
+        std::cout<<"logic_rate_mirror="<<(bind_module_rate_mirror()?"ok":"unavailable")<<'\n';
 #else
         psprecomp::register_generated_functions(runtime);
 #endif
@@ -2695,6 +2791,7 @@ int main(int argc,char** argv) {
             catch(const std::exception& error){std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';}
         }
         std::cout<<"native_renderer="<<(vulkan_raster?(resident_gpu_ownership?"vulkan_resident":"vulkan"):"cpu")<<" raster_threads="<<raster_threads<<'\n';
+        kon::set_renderer_kind(vulkan_raster?(resident_gpu_ownership?kon::RendererKind::VulkanResident:kon::RendererKind::Vulkan):kon::RendererKind::Cpu);
         std::unique_ptr<kon::NativeVulkanClear> gpu_clear,frame_verification_gpu;
         if(verify_frames)frame_verification_gpu=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);
         if(vulkan_clear || vulkan_triangles || vulkan_raster){gpu_clear=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);kon::NativeWindow::preferred_adapter()=gpu_clear->adapter();std::cout<<"native_vulkan_clear_adapter="<<gpu_clear->adapter()<<" (experimental; optional native clear, flat and textured raster passes)\n";std::cout<<"native_vulkan_staging_memory_flags="<<gpu_clear->memory_flags()<<'\n';}
@@ -2702,12 +2799,15 @@ int main(int argc,char** argv) {
         if(vulkan_clear || vulkan_triangles || vulkan_raster)throw std::runtime_error("This build does not include the native Vulkan clear backend");
 #endif
         BootstrapServices services(runtime,module->gp,arena_begin,image,content,window,storage,persistent_texture_cache,raster_threads);
-#ifdef KON_HAS_NATIVE_VULKAN
-        if(verify_frames){services.enable_frame_verification(verify_frames,frame_verification_gpu.get());services.verify_render_after_us=std::uint64_t(verify_after_ms)*1000;services.frame_dump=frame_dump;}
-        services.profile_ge_only=sample_ge_only;services.logic_vblank_cycles=logic_cycles;services.port_settings_path=settings_file;
+        // Shared by every backend: the settings path and the audio block size.
+        // They used to sit inside the Vulkan block, so Android ignored both.
+        services.port_settings_path=settings_file;
         // Audio output buffering (settings.ini audio_block_ms; KON_AUDIO_BLOCK_FRAMES wins).
         if(!std::getenv("KON_AUDIO_BLOCK_FRAMES"))if(const auto saved=kon::read_port_setting(services.port_settings_file(),"audio_block_ms")){
             try{kon::NativeAudio::block_frames()=kon::NativeAudio::clamp_block(unsigned(std::stod(*saved)*44.1));}catch(const std::exception&){}}
+#ifdef KON_HAS_NATIVE_VULKAN
+        if(verify_frames){services.enable_frame_verification(verify_frames,frame_verification_gpu.get());services.verify_render_after_us=std::uint64_t(verify_after_ms)*1000;services.frame_dump=frame_dump;}
+        services.profile_ge_only=sample_ge_only;services.logic_vblank_cycles=logic_cycles;
         services.running_language_=content.language();if(services.settings_fps_){services.settings_fps_->set_language(content.language());
             // One disc installed: the language column stays on it.
             const auto langs=content.available_languages();services.settings_fps_->set_language_choice(std::count(langs.begin(),langs.end(),"ja") && std::count(langs.begin(),langs.end(),"en"));}
@@ -2730,12 +2830,32 @@ int main(int argc,char** argv) {
             services.set_sync_show(internal_scale>1 && std::getenv("KON_SYNC_HIRES_SHOW"));
             // Settings offers the multiples of 272 lines up to the screen's height (nearest).
             if(services.settings_fps_ && gpu_clear->set_internal_scale(internal_scale)){
-                DEVMODEW mode{};mode.dmSize=sizeof(mode);unsigned limit=4;
+                unsigned limit=4;
+#ifdef _WIN32
+                DEVMODEW mode{};mode.dmSize=sizeof(mode);
                 if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&mode) && mode.dmPelsHeight)limit=std::clamp((unsigned(mode.dmPelsHeight)+136u)/272u,1u,4u);
+#endif
                 services.settings_fps_->set_scale_limit(std::max(limit,internal_scale));services.settings_fps_->set_scale(internal_scale);}
             std::cout<<"internal_scale="<<internal_scale<<'\n';}
         if(vulkan_clear)services.set_gpu_clear(gpu_clear.get());
         if(vulkan_triangles)services.set_gpu_triangles(gpu_clear.get());
+#endif
+#ifndef KON_HAS_NATIVE_VULKAN
+        // Android: the in-game Video row is a stub, so the saved values come from
+        // the app (nativeSetVideo -> kon::request_video) or config/settings.ini.
+        // Same keys Windows reads; the frame rate still needs the patched module
+        // (see apply_video_request).
+        {
+            kon::VideoRequest saved;
+            // internal_scale is deliberately not read: the CPU renderer ignores it
+            // (see apply_video_request), so a saved value would have no effect.
+            if(const auto value=kon::read_port_setting(services.port_settings_file(),"show_fps"))if(*value=="0" || *value=="1")saved.show_fps=*value=="1";
+            if(const auto value=kon::read_port_setting(services.port_settings_file(),"fullscreen"))if(*value=="0" || *value=="1")saved.fullscreen=*value=="1";
+            if(const auto value=kon::read_port_setting(services.port_settings_file(),"logic_fps")){try{saved.fps=static_cast<unsigned>(std::stoul(*value));}catch(const std::exception&){}}
+            if(logic_fps)saved.fps=logic_fps; // --logic-fps wins over settings, as on Windows
+            kon::request_video(saved);
+            services.apply_video_request();
+        }
 #endif
         std::cout<<"persistent_texture_cache="<<persistent_texture_cache<<" (experimental; whole-game speed benefit unverified)\n";
         if(window && !show_test_window)services.calls.stream=&interactive_log;

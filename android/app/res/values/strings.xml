@@ -56,7 +56,7 @@
     <string name="diagnostics_description">Comprueba el decodificador PSPRecomp incluido (solo código del runtime, sin datos del juego). Debe mostrar PASS en todas las líneas.</string>
     <string name="button_diagnostics">Ejecutar diagnóstico</string>
 
-    <string name="footer_no_game_data">Este APK no contiene la ISO, std.cpk, snd.cpk, EBOOT, el corpus recompilado ni partidas. Es la base pública de la 0.2: el juego se integra en una fase posterior.</string>
+    <string name="footer_no_game_data">Esta aplicación incluye el port y las herramientas de preparación. Necesitas tu propia copia del juego para jugar.</string>
 
     <string name="status_idle">Listo.</string>
     <string name="status_checking">Consultando las releases de GitHub…</string>
@@ -89,4 +89,80 @@
     <string name="import_confirm_title">Importar partidas</string>
     <string name="import_confirm_message">Importar reemplazará todas las partidas y ajustes actuales de la app.\n\nAntes de reemplazarlos se guardará una copia de seguridad en la caché de la app.\n\n¿Quieres continuar?</string>
     <string name="button_import_confirm">Importar y reemplazar</string>
+
+    <string name="section_settings">Ajustes</string>
+    <string name="settings_description">Idioma, vídeo y ayuda de controles. Los cambios de vídeo se aplican al iniciar el juego o en el siguiente frame si está abierto.</string>
+    <string name="button_settings">Ajustes del juego</string>
+    <string name="button_controls_help">Guía de controles</string>
+    <string name="button_controls_remap">Remapear mando</string>
+    <string name="controls_remap_title">Remapear mando</string>
+    <string name="controls_remap_description">Asigna cada botón PSP a un botón físico del mando. Se guarda en config/controls.ini y el runtime lo aplica al iniciar el juego.</string>
+    <string name="controls_action_cross">Cruz (X)</string>
+    <string name="controls_action_circle">Círculo (O)</string>
+    <string name="controls_action_square">Cuadrado (□)</string>
+    <string name="controls_action_triangle">Triángulo (△)</string>
+    <string name="controls_action_l">L</string>
+    <string name="controls_action_r">R</string>
+    <string name="controls_action_start">START</string>
+    <string name="controls_action_select">SELECT</string>
+    <string name="controls_save">Guardar remapeo</string>
+    <string name="controls_reset">Restaurar valores por defecto</string>
+    <string name="controls_saved">Remapeo guardado. Se aplicará al iniciar el juego.</string>
+    <string name="controls_reset_done">Remapeo restaurado.</string>
+    <string name="controls_save_error">No se pudo guardar controls.ini: %1$s</string>
+    <string name="controls_remap_note">El toque conserva su mapa actual; el mando aplica la sección [xbox] al iniciar el juego.</string>
+    <string name="settings_title">Ajustes del juego</string>
+    <string name="settings_language_title">Idioma del juego</string>
+    <string name="settings_language_description">Se guarda en config/settings.ini y se aplica al volver a iniciar el juego. Si solo tienes un disco, el idioma queda fijado por esa ISO.</string>
+    <string name="settings_language_en">English</string>
+    <string name="settings_language_ja">日本語</string>
+    <string name="settings_language_installed">(instalado)</string>
+    <string name="settings_language_missing">(no instalado)</string>
+    <string name="settings_no_disc">Instala primero una ISO japonesa o inglesa.</string>
+    <string name="settings_no_disc_short">ninguno</string>
+    <string name="settings_one_disc">Solo hay un disco instalado: el idioma se queda en el de esa ISO.</string>
+    <string name="settings_save">Guardar ajustes</string>
+    <string name="settings_saved">Idioma guardado: %1$s. Se aplicará al iniciar el juego.</string>
+    <string name="settings_save_error">No se pudo guardar el idioma: %1$s</string>
+    <string name="settings_write_error">no se pudo escribir config/settings.ini</string>
+    <string name="settings_no_selection">Elige un idioma instalado.</string>
+    <string name="settings_summary">Idioma actual: %1$s. Discos: %2$s.</string>
+    <string name="settings_video_title">Vídeo</string>
+    <string name="settings_video_description">FPS y pantalla completa se aplican en el siguiente vblank; el runtime guarda en settings.ini solo lo que aplica.</string>
+    <string name="settings_scale_title">Resolución interna</string>
+    <string name="settings_scale_1">1× 272p</string>
+    <string name="settings_scale_2">2× 544p</string>
+    <string name="settings_scale_3">3× 816p</string>
+    <string name="settings_scale_4">4× 1088p</string>
+    <string name="settings_fps_title">FPS de lógica</string>
+    <string name="settings_fps_30">30 (original)</string>
+    <string name="settings_fps_60">60</string>
+    <string name="settings_fps_note">30 es la velocidad original. Para usar 60, el juego debe estar preparado con un parche compatible. Con el render por CPU puede no aportar más fluidez.</string>
+    <string name="settings_show_fps">Mostrar FPS</string>
+    <string name="settings_fullscreen">Pantalla completa</string>
+    <string name="settings_saved_applied">Ajustes guardados y solicitados al juego.</string>
+    <string name="settings_saved_next_start">Ajustes guardados. Se aplicarán al iniciar el juego.</string>
+    <string name="controls_title">Controles</string>
+    <string name="controls_help">Toque (sin mando):
+- Cruceta: mover.
+- T, O, X y S: triángulo, círculo, cruz y cuadrado.
+- L y R: botones laterales.
+- SELECT y START: botones del sistema PSP.
+
+Mando o teclado físico:
+- A = O (círculo), B = X (cruz), X = S (cuadrado), Y = T (triángulo).
+- L1/L2 = L; R1/R2 = R.
+- Menú/Start = START; Ver/Select = SELECT.
+- Cruceta o stick izquierdo = movimiento.
+
+El botón de confirmar/volver lo indica la barra inferior de cada pantalla del juego. F1 o el botón ? abre esta ayuda.</string>
+    <string name="help_button">?</string>
+    <string name="help_description">Abrir la ayuda de controles</string>
+    <string name="error_unknown">No se pudo completar la operación. Revisa el archivo y vuelve a intentarlo.</string>
+    <string name="error_access">Android bloqueó el acceso al archivo. Vuelve a elegirlo o concede el permiso necesario.</string>
+    <string name="error_missing_file">No se encontró el archivo. Vuelve a elegirlo.</string>
+    <string name="error_no_space">No hay espacio suficiente. Libera espacio en el teléfono y vuelve a intentarlo.</string>
+    <string name="error_read_only">El archivo es de solo lectura. Elige otra copia o vuelve a preparar el juego.</string>
+    <string name="error_memory">La operación necesita más memoria. Cierra otras apps y vuelve a intentarlo.</string>
+    <string name="error_runtime">No se pudo cargar el runtime del juego. Reinstala la APK.</string>
 </resources>

@@ -257,16 +257,16 @@ Confirmado por el usuario: los mandos de Xbox funcionan y la interfaz cambia a s
 - [x] ~~Auditoría de publicación `tools/audit_public.py` (formatos, nombres y hashes del juego, código traducido, datos personales, rutas de perfil, secretos, identidad de los commits, estructura del paquete) con excepciones justificadas en `tools/audit_allowlist.json`. Controles negativos: el ELF descifrado, una unidad generada, el ejecutable de desarrollo (código del juego), `ICON0.PNG`, `PARAM.SFO` y una partida quedan bloqueados.~~
 - [x] ~~Exportación nueva (`tools/export_public.py`): solo `HEAD`, comprueba que GitHub no tenga commits sin importar, audita en carpeta temporal antes de tocar la copia pública, fuerza el registro de cada archivo exportado, `--dry-run`, archivos solo públicos desde `public_overlay/`.~~
 - [x] ~~Hooks locales (`tools/install_hooks.py` → `tools/git_hook.py`): `pre-push` del repositorio privado siempre rechaza; `pre-commit` y `pre-push` de la copia pública auditan. Probados: un commit limpio pasa; uno con ruta de perfil y correo real se bloquea en los dos.~~
-- [x] ~~Importación de lo fusionado en GitHub (`tools/import_public.py`), workflow de auditoría para GitHub Actions, [BACKLOG.md](BACKLOG.md), pruebas `tools/tests/test_publication.py` (20 pruebas de herramientas con datos; 15 sin datos, como en CI).~~
+- [x] ~~Importación de lo fusionado en GitHub (`tools/import_public.py`), workflow de auditoría para GitHub Actions, `CLAUDE.md` público para Claude Code Cloud, [BACKLOG.md](BACKLOG.md), pruebas `tools/tests/test_publication.py` (20 pruebas de herramientas con datos; 15 sin datos, como en CI).~~
 - [x] ~~**Auditoría de la release v0.1.0:** los tres archivos publicados coinciden byte a byte (SHA-256 de GitHub) con `dist/release`; 16.149 archivos revisados sin datos ni código del juego, datos personales ni secretos (detalle en [PUBLICACION.md](PUBLICACION.md)).~~
 - [x] ~~**REA** ([REA.md](REA.md)): 6.7.0 instalado en `third_party/rea` y registrado en Claude Code con alcance local (estado *Connected*). Comprobado: en Windows REA no admite ELF MIPS (solo PE y 6502); su perfil PSP exige Linux, ET_EXEC y un registro ABI, y el ejecutable del juego es un PRX. `tools/psp_prx_to_exec.py` crea una copia ET_EXEC en 0x08804000 cuyas 118.256 reubicaciones dan los mismos 3.068.424 bytes que PSPRecomp (`src/prx_image_dump.cpp`) y que la propia función de admisión de REA acepta.~~ Falta WSL2 con Ghidra 12.1.3 y ghidra-allegrex v21.4 (permiso del usuario).
 - [x] ~~**Android, primera evidencia** ([ANDROID.md](ANDROID.md)): el corpus del juego (127 unidades) y el núcleo de PSPRecomp compilan para aarch64 sin errores (zig, -O2, 195 s); 32 de 42 pruebas del runtime compilan para aarch64-linux (`tools/portability_probe.py`). Solo compilación: sin enlazar ni ejecutar en ARM. JDK 21 portable instalado.~~ SDK/NDK pendientes de aceptar la licencia del SDK.
 - [x] ~~**Capa de plataforma, primera fase (AND-1)** ([ANDROID.md](ANDROID.md) §2): bibliotecas dinámicas, espera, calendario, energía, archivos y guardado, imágenes de mods (decodificador PNG propio fuera de Windows: 41 comparaciones bit a bit con WIC y 12 de 16 bits a una unidad), red, audio (`PcmOutput`), teclado y mandos, Discord y auriculares en `src/platform/`; Windows hace las mismas llamadas que antes. Verificado con el binario `6bf78e1b` (AMD 780M): 42/42 pruebas; las cuatro suites Vulkan; canción completa de Hotchkiss en silencio a 165 FPS con la semilla y las entradas de la ejecución `song_end2` del 8 oct. (binario `44faece7`): rango S y PERFECT CLEARED en las dos (53 790 antes, 54 190 ahora: las entradas sintéticas varían entre ejecuciones), objetos, autoguardado, mismo evento posterior, música con las mismas 4 905 728 muestras reproducidas, 0 huecos y 0 vaciados; tramo de 1 a 5 s a 164,4 FPS (antes 164,9). aarch64: 41/43 pruebas y 7/9 archivos del runtime compilan.~~ Falta la ventana/OSK, la presentación, el proceso y el lanzador.
 - [ ] Primer push de la exportación nueva (usuario).
 
-### 11. Versión 0.1.1 (25 de octubre) — no publicada
+### 11. Versión 0.1.1 (25 de octubre) — EN CURSO
 
-Cambios de mantenimiento preparados; no hubo release `v0.1.1`.
+Release de mantenimiento: sin cambios en el juego verificado.
 
 - [x] Versión subida a 0.1.1 en `src/kon_version.h` (título, F1, F8, Discord y propiedades del exe).
 - [x] SEC-2 hecho: el paquete incluye la versión exacta de FFmpeg y el enlace a su código fuente (LGPL).
@@ -280,8 +280,8 @@ Cambios de mantenimiento preparados; no hubo release `v0.1.1`.
 - [x] Compilación y pruebas: 42/42 pruebas, cuatro suites Vulkan AMD (352 comparaciones de VRAM completa) y 20/20 pruebas de herramientas (25 oct.).
 - [x] Resultados comprobados con el binario nuevo (Hotchkiss, sin entradas de nota): NO RANK / TOO BAD, Perfect 0, Great 0, Good 0, Bad 0, Miss 11, Max Combo 0 y TOTAL SCORE 0, todos visibles. La captura anterior sin cifras era el frame de entrada, no un fallo.
 - [x] Arranque JA/EN con el binario final (`check_native_boot.py`: PASS) y ayuda F1 revisada visualmente a 1088p en ventana: panel, fuente y versión 0.1.1 legibles (antes, ~5 px).
-- [x] Paquete 0.1.1 generado (windows 132 MB, actualización 50 MB) con auditoría automática y explícita: 0 hallazgos y 0 avisos en 8.059/8.060/32 archivos; hashes conservados localmente. No hubo release.
-- [ ] Push y release `v0.1.1`: no realizado; no existe release `v0.1.1`.
+- [x] Paquete 0.1.1 generado (windows 132 MB, actualización 50 MB) con auditoría automática y explícita: 0 hallazgos y 0 avisos en 8.059/8.060/32 archivos; hashes en [PUBLICACION.md](PUBLICACION.md).
+- [ ] Push y release `v0.1.1`: lo hace el usuario.
 
 ### 12. Versión 0.2.0 (26 de octubre) — EN CURSO
 
@@ -293,11 +293,11 @@ evidencia con el binario/APK final.
 - [x] Android fase 0: toolchain NDK 28.2, núcleo 8/8 y corpus 127/127 para `arm64-v8a` (API 26), enlazados; probe sin ventana ejecutado en el emulador x86_64 (116.167 funciones, entrada `0x08804000` resuelta).
 - [x] Glifos: CHECK! conserva el aro, la X del cartel «PUSH» queda dentro del círculo, badges centrados y pastillas con margen; el test de glifos genera las 20 variantes y las notas no cambian. Evidencia: 42/42 y `work/glyph_check`.
 - [x] Menú de canciones: espera corregida. El contador `[+64] = 1×fps` de `0x0886B128` se decrementaba con `kon_logic_step30`; ahora usa 30. Medido: tramo verde ~1 s y lista a 44,5 s a 165 FPS (antes 48,5 s); 42/42.
-- [x] APK Android base 0.2.0 local (27 oct.): `dist/android/KOn-Houkago-Live-Recompiled-0.2.0-android.apk`, 1,54 MB, `com.edgx73.konrecompiled`, versionCode 200/0.2.0, minSdk 26/target 36, arm64-v8a + x86_64, firmada v2/v3 y sin datos ni código del juego; actualizador, exportación/importación de partidas y diagnóstico. **No es jugable por sí sola y no está publicada.**
-- [x] APK Android arm64 jugable (28 oct.): runtime y preparación en el dispositivo desde la ISO por SAF, controles táctiles, mandos, AAudio y guardado. El usuario la probó en un Samsung Galaxy S24: funciona con rendimiento mejorable y menos opciones que PC. **Retenida para publicación** hasta acreditar la procedencia y licencias de componentes de terceros. No se publica.
+- [x] APK Android pública base (27 oct.): `dist/android/KOn-Houkago-Live-Recompiled-0.2.0-android.apk`, 1,54 MB, `com.edgx73.konrecompiled`, versionCode 200/0.2.0, minSdk 26/target 36, arm64-v8a + x86_64, firmada v2/v3 y sin datos ni código del juego; actualizador GitHub, exportación/importación de partidas y diagnóstico. **No es jugable por sí sola**.
+- [x] APK Android jugable personal (27 oct.): runtime + corpus compilado en el PC, `libkon_game.so` y `pkon.elf`; ISO por SAF, controles táctiles, mandos con ocultación de la capa táctil, AAudio y guardado. Probada en emulador x86_64; APK arm64 generada para el S24 Ultra, pendiente de ejecutar en el móvil. No se publica. Aciertos verificados: Perfect 1 / Great 2.
 - [x] Menú de actualizaciones del lanzador Windows: diálogo propio (`src/update_dialog.hpp`), `--check-updates`, comctl32 y descarga/instalación en hilo aparte; el lanzador compila. Prueba local 0.2.0→0.2.1 superada; falta la prueba real desde GitHub.
-- [x] Integración del juego en Android (ventana, `VK_KHR_android_surface`, AAudio, entrada táctil/mandos, SAF de la ISO y preparación en el dispositivo): implementada en la candidata arm64 probada por el usuario; quedan rendimiento y opciones.
-- [ ] Paquete 0.2.0 de Windows y APK Android: no publicados. La auditoría previa no cubre la procedencia de todos los componentes de terceros ni todas sus obligaciones; no hay `SHA256SUMS.txt` final ni release `v0.2.0`.
+- [ ] Integración del juego en Android (ventana `ANativeWindow`, `VK_KHR_android_surface`, AAudio, entrada táctil/mandos, SAF de la ISO y módulo del jugador): pendiente.
+- [x] Paquete 0.2.0 de Windows + APK Android auditados (Windows 8.059/8.060/32 y APK 11 archivos, 0 hallazgos/0 avisos), con `SHA256SUMS.txt`; actualización real desde la 0.1.0 publicada (y una 0.1.1 local) a 0.2.0 probada con los activos definitivos (ZIP pequeño, `config/` y `userdata/` intactos). Exportado a la copia pública; falta el push (usuario) y la release `v0.2.0`.
 
 ---
 

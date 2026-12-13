@@ -68,7 +68,11 @@ final class GithubReleases {
 
     /** Newest stable release that has both Android assets, or null. */
     static Release findLatest() throws IOException, JSONException {
-        final String body = httpText(API, MAX_RELEASES_JSON);
+        return parseLatest(httpText(API, MAX_RELEASES_JSON));
+    }
+
+    /** Same selection for a captured response, without making a network request. */
+    static Release parseLatest(String body) throws JSONException {
         final JSONArray releases = new JSONArray(body);
         for (int i = 0; i < releases.length(); i++) {
             final JSONObject release = releases.optJSONObject(i);

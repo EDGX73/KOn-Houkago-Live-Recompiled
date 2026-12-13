@@ -18,6 +18,27 @@ extern std::uint32_t kon_logic_frame_ticks,kon_logic_step30,kon_logic_fps;
 extern float kon_logic_frame_ticks_f,kon_logic_smooth_factor;
 }
 namespace kon {
+// Optional mirror of the published rate. Android needs it because the game
+// module is a separate shared object with its own copy of the kon_logic_*
+// symbols (android/host_symbols.cpp): the runtime writes both, so the patched
+// corpus inside the module sees the same ticks/steps as the runtime.
+namespace detail {
+struct RateMirror {
+    std::uint32_t* ticks{};
+    std::uint32_t* step30{};
+    std::uint32_t* fps{};
+    float* exact{};
+    float* smooth{};
+};
+inline RateMirror& rate_mirror() noexcept { static RateMirror mirror; return mirror; }
+} // namespace detail
+inline void bind_rate_mirror(std::uint32_t* ticks,std::uint32_t* step30,std::uint32_t* fps,float* exact,float* smooth) noexcept {
+    auto& mirror=detail::rate_mirror();
+    mirror={ticks,step30,fps,exact,smooth};
+}
+inline bool rate_mirror_bound() noexcept { return detail::rate_mirror().ticks!=nullptr; }
+} // namespace kon
+namespace kon {
 class NativeLogicRate {
 public:
     static constexpr unsigned kOriginal=30;
@@ -67,6 +88,10 @@ private:
     static void publish(std::uint32_t ticks,double exact,std::uint32_t step30,std::uint32_t fps){
         kon_logic_frame_ticks=ticks;kon_logic_frame_ticks_f=static_cast<float>(exact);kon_logic_step30=step30;kon_logic_fps=fps;
         kon_logic_smooth_factor=static_cast<float>(1.0-std::pow(0.5,exact*0.5));
+        if(auto& mirror=detail::rate_mirror();mirror.ticks){
+            *mirror.ticks=ticks;*mirror.exact=kon_logic_frame_ticks_f;*mirror.step30=step30;
+            *mirror.fps=fps;*mirror.smooth=kon_logic_smooth_factor;
+        }
     }
     unsigned target_=kOriginal;double last_start_=0.0,due_=0.0;bool have_last_=false,fixed_step_=false,jitter_=false,flip_=false;double acc60_=0.0,acc30_=0.0;
 };

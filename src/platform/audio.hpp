@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include "audio_timestamp.hpp"
 #include <deque>
 #include <memory>
 #include <span>
@@ -70,6 +71,7 @@ private:
 // block and the write call paces it; frames played come from the device
 // timestamp, so the game's audio clock is the real hardware clock.
 #include <aaudio/AAudio.h>
+#include <android/log.h>
 #include <time.h>
 class PcmOutput {
 public:
@@ -104,25 +106,58 @@ public:
         std::int32_t written=0;
         while(written<frames){
             const auto n=AAudioStream_write(stream_,samples.data()+std::size_t(written)*2u,frames-written,100000000);
-            if(n<0)throw std::runtime_error("Android AAudio write failed");
+            if(n<0){note_write_failure(n);submitted_+=std::uint64_t(written);return;}
             if(!n)continue;
             written+=n;
         }
         submitted_+=std::uint64_t(frames);
+        failed_writes_=0;
     }
     void retire(){}
     std::size_t queued()const{return 0;}
     std::uint64_t played_frames(){
         if(fallback_)return submitted_;
-        if(!stream_)return 0;
+        if(!stream_)return base_+last_position_;
         int64_t position=0,nanoseconds=0;
-        if(AAudioStream_getTimestamp(stream_,CLOCK_MONOTONIC,&position,&nanoseconds)!=AAUDIO_OK || position<0)return 0;
-        return std::uint64_t(position);
+        const auto result=AAudioStream_getTimestamp(stream_,CLOCK_MONOTONIC,&position,&nanoseconds);
+        const bool had_mark=timestamps_.seen;
+        if(!timestamps_.accept(result,static_cast<long long>(position))){
+            // Warm-up (INVALID_STATE before the first mark): expected, no warning;
+            // keep the estimate. A real error holds the last position.
+            if(!timestamps_.seen)return submitted_;
+            note_clock_failure();return base_+last_position_;
+        }
+        if(!had_mark && submitted_>std::uint64_t(position))base_+=submitted_-std::uint64_t(position); // continue from the estimate, no jump back
+        const auto current=std::uint64_t(position);
+        if(current>last_position_)last_position_=current;
+        const auto total=base_+last_position_;
+        return std::min(total,submitted_);
     }
     void stop(){if(stream_)AAudioStream_requestStop(stream_);}
 private:
+    void note_write_failure(std::int32_t error){
+        ++failed_writes_;++write_errors_;
+        if(failed_writes_==1 || failed_writes_%64==0)
+            __android_log_print(ANDROID_LOG_WARN,"kon","native_audio_write_failed error=%d consecutive=%u (game keeps running, silent block)",int(error),failed_writes_);
+        // A transient error is skipped; a persistent one means the stream died.
+        if(failed_writes_>=3)reopen();
+    }
+    void note_clock_failure(){
+        if(clock_failures_++%64==0)
+            __android_log_print(ANDROID_LOG_WARN,"kon","native_audio_timestamp_failed failures=%llu (holding last played frame)",static_cast<unsigned long long>(clock_failures_));
+    }
+    // Reopens after a persistent failure. The new stream starts near frame 0, so
+    // the frames already played are kept as a base: the game clock stays monotonic.
+    void reopen(){
+        if(stream_){AAudioStream_requestStop(stream_);AAudioStream_close(stream_);stream_=nullptr;}
+        base_+=last_position_;last_position_=0;failed_writes_=0;timestamps_=TimestampGate{}; // the new stream warms up again
+        __android_log_print(ANDROID_LOG_WARN,"kon","native_audio_reopen base=%llu",static_cast<unsigned long long>(base_));
+        open();
+    }
     AAudioStream* stream_=nullptr;
-    std::uint64_t submitted_=0;
+    TimestampGate timestamps_;
+    std::uint64_t submitted_=0,base_=0,last_position_=0,write_errors_=0,clock_failures_=0;
+    unsigned failed_writes_=0;
     bool fallback_=false,open_=false;
 };
 #else

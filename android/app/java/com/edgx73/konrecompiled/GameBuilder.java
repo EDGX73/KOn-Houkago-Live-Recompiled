@@ -1,5 +1,6 @@
 package com.edgx73.konrecompiled;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
@@ -37,13 +38,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * compile (clang, one process per unit) and link/install. Everything runs from
  * {@code nativeLibraryDir} because Android denies exec from {@code files/}.
  *
- * <p>The frame-rate patch is <b>not</b> applied: Android runs the original
- * 30 FPS logic, where that patch is a no-op (tools/apply_logic_rate_patch.py).
- * Consequently host_symbols.cpp is not compiled either.
+ * <p>The logic-rate patch runs on staging before the corpus is installed.
  *
  * <p>One build at a time. Cancelling keeps finished objects; the next run skips
- * units whose {@code .key} still matches (same cache design as
- * src/native_build.hpp).
+ * units whose {@code .key} still matches. TuCache ports the Toolchain key
+ * (compiler + flags + source + .d headers), writes .o/.d atomically and records
+ * journal.jsonl; jobs are auto (cores, free RAM, 8).
  */
 final class GameBuilder {
     interface Listener {
@@ -51,6 +51,7 @@ final class GameBuilder {
     }
 
     static final String MODULE_ABI = "kon-android-game-v1";
+    static final String LOGIC_PATCH_VERSION = "logic-rate-v1+sha256:23731fb7e0adc01b49bc7e6c74f6dd6b650681de2d2f3734fb30e67fd1ed4da1";
     /** sha256 of the decrypted pkon.elf (src/boot_probe.cpp, kElfHash). */
     static final String ELF_SHA256 =
             "eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1";
@@ -64,6 +65,7 @@ final class GameBuilder {
     private final File cache;
     private final File corpus;
     private final File objects;
+    private final File tuCache;
     private File toolsDir;
     private final File logFile;
     private final File statusFile;
@@ -86,6 +88,7 @@ final class GameBuilder {
         this.cache = new File(gameRoot, "recomp_cache");
         this.corpus = new File(cache, "corpus");
         this.objects = new File(cache, "obj");
+        this.tuCache = new File(cache, "tucache");
         this.toolsDir = new File(this.context.getFilesDir(), "toolchain");
         this.logFile = new File(cache, "compilacion.log");
         this.statusFile = new File(cache, "status.json");
@@ -114,12 +117,55 @@ final class GameBuilder {
         return arch + "-linux-android29";
     }
 
+    /** Auto jobs: min(cores-1, free RAM/300 MB, 8), ported from tu_cache.py. */
+    private int autoJobs() {
+        long availableMb = 2048L;
+        try {
+            final ActivityManager manager =
+                    (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager != null) {
+                final ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+                manager.getMemoryInfo(info);
+                if (info.availMem > 0) {
+                    availableMb = info.availMem / (1024L * 1024L);
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return TuCache.autoJobs(Runtime.getRuntime().availableProcessors(), availableMb);
+    }
+
+    /** Flags in the same order/text as tu_cache.py, so the cache key matches. */
+    private List<String> compileFlags() {
+        final List<String> flags = new ArrayList<>();
+        flags.add("--target=" + triple());
+        flags.add("--sysroot=" + new File(toolsDir, "sysroot").getAbsolutePath());
+        flags.add("-resource-dir=" + clangResourceDir().getAbsolutePath());
+        Collections.addAll(flags, "-O2", "-DNDEBUG", "-std=c++20",
+                "-fno-sanitize=undefined", "-g0", "-fPIC", "-fvisibility=default", "-nostdinc++");
+        for (String include : compileIncludes()) {
+            flags.add("-isystem" + include);
+        }
+        return flags;
+    }
+
+    private List<String> compileIncludes() {
+        final List<String> includes = new ArrayList<>();
+        includes.add(new File(toolsDir, "sysroot/usr/include/c++/v1").getAbsolutePath());
+        includes.add(new File(toolsDir, "sysroot/usr/include/" + arch + "-linux-android")
+                .getAbsolutePath());
+        includes.add(new File(toolsDir, "sysroot/usr/include").getAbsolutePath());
+        includes.add(new File(toolsDir, "psprecomp/include").getAbsolutePath());
+        includes.add(corpus.getAbsolutePath());
+        return includes;
+    }
+
     /** Missing executable names, or null when the APK carries them all. */
     static String missingBinaries(Context context) {
         final File dir = new File(context.getApplicationInfo().nativeLibraryDir);
         final List<String> missing = new ArrayList<>();
         for (String name : new String[]{"libkon_pspdecrypt.so", "libkon_psprecomp.so",
-                "libclang.so", "libld.lld.so"}) {
+                "libclang.so", "libld.lld.so", "libkon_logicpatch.so"}) {
             final File file = new File(dir, name);
             if (!file.isFile()) {
                 missing.add(name);
@@ -217,7 +263,7 @@ final class GameBuilder {
 
     private void ensureDirectories() throws IOException {
         for (File dir : new File[]{cache, corpus, objects, modules,
-                new File(gameRoot, "analysis/executables"), new File(cache, "tmp")}) {
+                new File(gameRoot, "analysis/executables"), new File(cache, "tmp"), tuCache}) {
             if (!dir.isDirectory() && !dir.mkdirs()) {
                 throw new IOException("no se pudo crear " + dir);
             }
@@ -279,6 +325,7 @@ final class GameBuilder {
         return resourceDir(dir) != null
                 && new File(dir, "sysroot/usr/include").isDirectory()
                 && new File(dir, "psprecomp/include").isDirectory()
+                && new File(dir, "host_symbols.cpp").isFile()
                 && new File(dir, "lib/" + abi).isDirectory();
     }
 
@@ -359,9 +406,13 @@ final class GameBuilder {
                 "Descifrando EBOOT.BIN");
         final File part = new File(elf.getPath() + ".part");
         part.delete();
-        runProcess("decrypt", new String[]{
-                binary("libkon_pspdecrypt.so").getAbsolutePath(),
-                eboot.getAbsolutePath(), "-o", part.getAbsolutePath()}, null, status);
+        if (ELF_SHA256.equalsIgnoreCase(sha256(eboot))) {
+            copyFile(eboot, part);
+        } else {
+            runProcess("decrypt", new String[]{
+                    binary("libkon_pspdecrypt.so").getAbsolutePath(),
+                    eboot.getAbsolutePath(), "-o", part.getAbsolutePath()}, null, status);
+        }
         if (!part.isFile() || part.length() < 1024L * 1024L) {
             part.delete();
             throw new IOException("el descifrado no produjo un ELF");
@@ -394,7 +445,7 @@ final class GameBuilder {
     // ---------------------------------------------------------------- codegen
 
     private void prepareCorpus(BuildStatus status, File elf, String elfSha) throws Exception {
-        final String identity = elfSha + " " + sha256(binary("libkon_psprecomp.so"));
+        final String identity = CorpusPatch.identity(elfSha, sha256(binary("libkon_psprecomp.so")), LOGIC_PATCH_VERSION);
         if (isCorpusCurrent(identity)) {
             publish(status, BuildStatus.PHASE_CODEGEN, 1, 1, "código ya traducido");
             return;
@@ -432,11 +483,16 @@ final class GameBuilder {
         if (!report.contains("\"import_wrappers\": 238")) {
             throw new IOException("la traducción no es la esperada (import_wrappers != 238)");
         }
-        writeText(new File(staging, ".identity"), identity);
-        deleteTree(corpus);
-        if (!staging.renameTo(corpus)) {
-            throw new IOException("no se pudo instalar el corpus generado");
-        }
+        CorpusPatch.patchThenInstall(
+                () -> runProcess("parche logic rate", new String[]{
+                        binary("libkon_logicpatch.so").getAbsolutePath(), staging.getAbsolutePath()}, env(), status),
+                () -> {
+                    writeText(new File(staging, ".identity"), identity);
+                    deleteTree(corpus);
+                    if (!staging.renameTo(corpus)) {
+                        throw new IOException("no se pudo instalar el corpus generado");
+                    }
+                });
         final int units = countGenerated(corpus);
         publish(status, BuildStatus.PHASE_CODEGEN, units, units,
                 "Código traducido (" + units + " unidades)");
@@ -462,21 +518,22 @@ final class GameBuilder {
             expected.add(stem(source));
         }
         cleanStaleObjects(expected);
+        TuCache.cleanTemporary(objects);
+        TuCache.cleanTemporary(tuCache);
 
-        final String flagsKey = "-O2 -DNDEBUG -std=c++20 -fno-sanitize=undefined -g0 -fPIC "
-                + "-nostdinc++ " + triple();
-        final String headerKey = hashTree(new File[]{
-                new File(toolsDir, "psprecomp/include"),
-                new File(clangResourceDir(), "include"),
-                new File(toolsDir, "sysroot/usr/include/c++/v1"),
-                new File(toolsDir, "sysroot/usr/include/" + arch + "-linux-android"),
-                new File(toolsDir, "sysroot/usr/include")});
-
-        final int jobs = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
-        publish(status, BuildStatus.PHASE_COMPILE, 0, sources.size(), "Compilando (0/" + sources.size() + ")");
+        final File compiler = binary("libclang.so");
+        final String compilerHash = CorpusPatch.identity(TuCache.sha256(compiler), "", LOGIC_PATCH_VERSION);
+        final List<String> flags = compileFlags();
+        final String flagsString = String.join(" ", flags);
+        final int jobs = autoJobs();
+        final long started = System.currentTimeMillis();
+        publish(status, BuildStatus.PHASE_COMPILE, 0, sources.size(),
+                "Compilando (0/" + sources.size() + ")");
 
         final AtomicInteger done = new AtomicInteger(0);
         final AtomicInteger failed = new AtomicInteger(0);
+        final AtomicInteger compiled = new AtomicInteger(0);
+        final AtomicInteger cached = new AtomicInteger(0);
         final String[] failure = new String[1];
         final ExecutorService pool = Executors.newFixedThreadPool(jobs);
         try {
@@ -487,60 +544,67 @@ final class GameBuilder {
                     }
                     final String stem = stem(source);
                     final File object = new File(objects, stem + ".o");
+                    final File dependency = new File(objects, stem + ".d");
                     final File keyFile = new File(objects, stem + ".key");
-                    final String key;
+                    File objectTmp = null;
+                    File dependencyTmp = null;
                     try {
-                        key = sha256(sha256(source) + flagsKey + headerKey);
-                    } catch (IOException error) {
-                        failure[0] = describe(error);
-                        failed.incrementAndGet();
-                        return;
-                    }
-                    if (object.isFile() && key.equals(readText(keyFile).trim())) {
-                        publish(status, BuildStatus.PHASE_COMPILE, done.incrementAndGet(), sources.size(),
-                                "Compilando");
-                        return;
-                    }
-                    try {
-                        keyFile.delete();
+                        final List<String> deps = TuCache.parseDepfile(dependency);
+                        final String key = TuCache.key(compilerHash, flagsString, source, deps);
+                        if (object.isFile() && key.equals(readText(keyFile).trim())) {
+                            cached.incrementAndGet();
+                            final int progress = done.incrementAndGet();
+                            publish(status, BuildStatus.PHASE_COMPILE, progress, sources.size(),
+                                    "Compilando (" + progress + "/" + sources.size() + ", caché)");
+                            logUnitProgress(source.getName(), progress, sources.size(), "cached");
+                            return;
+                        }
+                        final String suffix = ".tmp-" + Thread.currentThread().getId();
+                        objectTmp = new File(objects, stem + ".o" + suffix);
+                        dependencyTmp = new File(objects, stem + ".d" + suffix);
                         final List<String> command = new ArrayList<>();
-                        command.add(binary("libclang.so").getAbsolutePath());
-                        command.add("--target=" + triple());
-                        command.add("--sysroot=" + new File(toolsDir, "sysroot").getAbsolutePath());
-                        command.add("-resource-dir");
-                        command.add(clangResourceDir().getAbsolutePath());
-                        for (String flag : new String[]{"-O2", "-DNDEBUG", "-std=c++20",
-                                "-fno-sanitize=undefined", "-g0", "-fPIC"}) {
-                            command.add(flag);
-                        }
-                        command.add("-nostdinc++");
-                        for (String include : new String[]{
-                                new File(toolsDir, "sysroot/usr/include/c++/v1").getAbsolutePath(),
-                                new File(toolsDir, "sysroot/usr/include/" + arch + "-linux-android").getAbsolutePath(),
-                                new File(toolsDir, "sysroot/usr/include").getAbsolutePath()}) {
-                            command.add("-isystem");
-                            command.add(include);
-                        }
-                        command.add("-I");
-                        command.add(new File(toolsDir, "psprecomp/include").getAbsolutePath());
-                        command.add("-I");
-                        command.add(corpus.getAbsolutePath());
+                        command.add(compiler.getAbsolutePath());
+                        command.addAll(flags);
+                        command.add("-MD");
+                        command.add("-MF");
+                        command.add(dependencyTmp.getAbsolutePath());
                         command.add("-c");
                         command.add(source.getAbsolutePath());
                         command.add("-o");
-                        command.add(object.getAbsolutePath());
+                        command.add(objectTmp.getAbsolutePath());
                         runProcess("compile " + stem, command.toArray(new String[0]), env(), status);
-                        if (!object.isFile()) {
+                        if (!objectTmp.isFile() || objectTmp.length() == 0) {
                             throw new IOException("no se generó " + object.getName());
                         }
-                        writeText(keyFile, key);
-                        publish(status, BuildStatus.PHASE_COMPILE, done.incrementAndGet(), sources.size(),
-                                "Compilando");
+                        TuCache.atomicMove(objectTmp, object);
+                        objectTmp = null;
+                        TuCache.atomicMove(dependencyTmp, dependency);
+                        dependencyTmp = null;
+                        final List<String> newDeps = TuCache.parseDepfile(dependency);
+                        final String newKey = TuCache.key(compilerHash, flagsString, source, newDeps);
+                        TuCache.atomicWrite(keyFile,
+                                (newKey + "\n").getBytes(StandardCharsets.UTF_8));
+                        TuCache.appendJournal(new File(tuCache, "journal.jsonl"),
+                                source.getName(), newKey, newDeps, object.getName());
+                        compiled.incrementAndGet();
+                        final int progress = done.incrementAndGet();
+                        publish(status, BuildStatus.PHASE_COMPILE, progress, sources.size(),
+                                "Compilando (" + progress + "/" + sources.size() + ")");
+                        logUnitProgress(source.getName(), progress, sources.size(), "compiled");
                     } catch (CancelledException error) {
                         // cancel() already reported the final state
                     } catch (Throwable error) {
                         failure[0] = describe(error);
                         failed.incrementAndGet();
+                        BuildStatus.appendLog(logFile,
+                                "error_unit " + stem + ": " + describe(error) + "\n");
+                    } finally {
+                        if (objectTmp != null && objectTmp.isFile()) {
+                            objectTmp.delete();
+                        }
+                        if (dependencyTmp != null && dependencyTmp.isFile()) {
+                            dependencyTmp.delete();
+                        }
                     }
                 });
             }
@@ -561,7 +625,20 @@ final class GameBuilder {
         if (done.get() < sources.size()) {
             throw new IOException("faltan unidades compiladas (" + done.get() + "/" + sources.size() + ")");
         }
-        publish(status, BuildStatus.PHASE_COMPILE, sources.size(), sources.size(), "Compilado");
+        final long elapsed = (System.currentTimeMillis() - started) / 1000L;
+        BuildStatus.appendLog(logFile, "result compiled=" + compiled.get()
+                + " cached=" + cached.get() + " errors=" + failed.get()
+                + " total=" + sources.size() + " jobs=" + jobs
+                + " elapsed_s=" + elapsed + "\n");
+        publish(status, BuildStatus.PHASE_COMPILE, sources.size(), sources.size(),
+                "Compilado (" + compiled.get() + " nuevas, " + cached.get() + " en caché)");
+    }
+
+    private void logUnitProgress(String unit, int done, int total, String status) {
+        synchronized (logLock) {
+            BuildStatus.appendLog(logFile, "progress done=" + done + " total=" + total
+                    + " unit=" + unit + " status=" + status + "\n");
+        }
     }
 
     /** Corpus + psprecomp core + the module entry point, in a stable order. */
@@ -580,6 +657,7 @@ final class GameBuilder {
             throw new IOException("faltan las fuentes de psprecomp_core");
         }
         Collections.addAll(sources, core);
+        sources.add(new File(toolsDir, "host_symbols.cpp"));
         sources.add(moduleSource);
         sources.sort((a, b) -> a.getName().compareTo(b.getName()));
         return sources;
@@ -602,7 +680,8 @@ final class GameBuilder {
                 continue;
             }
             final String extension = name.substring(dot + 1);
-            if (!"o".equals(extension) && !"key".equals(extension)) {
+            if (!"o".equals(extension) && !"key".equals(extension)
+                    && !"d".equals(extension)) {
                 continue;
             }
             if (!expected.contains(name.substring(0, dot))) {
@@ -694,7 +773,8 @@ final class GameBuilder {
         metadata.put("toolchain_id", toolchainId);
         metadata.put("app_version", appVersion);
         metadata.put("built_at", System.currentTimeMillis() / 1000L);
-        metadata.put("fps_patch", false);
+        metadata.put("fps_patch", true);
+        metadata.put("fps_patch_version", LOGIC_PATCH_VERSION);
         writeText(new File(modules, "libkon_game.json.tmp"), metadata.toString(2));
         final File metadataFile = new File(modules, "libkon_game.json");
         final File temporary = new File(modules, "libkon_game.json.tmp");

@@ -270,6 +270,10 @@ private:
     std::function<void()> pending_show_;std::atomic<bool> show_pending_{false};
     void run_pending_show(){
         if(!pending_show_)return;
+#ifdef __ANDROID__
+        static unsigned log_resolved=0;const auto n=++log_resolved;
+        if(n<=3 || n%300==0)std::cout<<"android_vk_present_resolved n="<<n<<std::endl;
+#endif
         auto show=std::move(pending_show_);pending_show_=nullptr;
         struct Done {NativeRenderer& r;~Done(){{std::lock_guard lock(r.command_mutex_);r.show_pending_=false;}r.command_done_.notify_all();}} done{*this};
         NativeVramInternalScope ownership;show();
@@ -310,7 +314,12 @@ public:
             // Deferred until the batch is collected (later draws to other
             // buffers are recorded meanwhile); KON_SYNC_HIRES_SHOW waits here
             // instead at internal resolution (diagnostic).
-            if(gpu_inflight_){if(sync_show_)collect_gpu_batch_now();else{pending_show_=std::move(show);show_pending_=true;return;}}
+            if(gpu_inflight_){if(sync_show_)collect_gpu_batch_now();else{
+#ifdef __ANDROID__
+                static unsigned log_pending=0;const auto n=++log_pending;
+                if(n<=3 || n%300==0)std::cout<<"android_vk_present_pending n="<<n<<" address="<<address<<" bytes="<<bytes<<std::endl;
+#endif
+                pending_show_=std::move(show);show_pending_=true;return;}}
         }
         NativeVramInternalScope ownership;show();
     }

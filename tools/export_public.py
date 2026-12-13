@@ -30,7 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'dist/github/KOn-Houkago-Live-Recompiled'
 OVERLAY = 'public_overlay/'
 # Internal notes, local shortcuts and what is published in another form.
-EXCLUDE = ['AGENTS.md', 'CLAUDE.md', 'CONTEXTO_PARA_CLAUDE.md', 'PROMPT_PARA_CLAUDE.txt', 'ROADMAP.txt',
+EXCLUDE = ['AGENTS.md', 'CLAUDE.md', 'CONTEXTO_PARA_CLAUDE.md', 'ORGANIZACION_DEL_PROYECTO.md',
+           'PROMPT_PARA_CLAUDE.txt', 'ROADMAP.txt',
            'docs/GIT_CHANGES.md', 'docs/INFORME_PROGRESO_2026-10-05.md', 'Probar *.cmd',
            'third_party/*']  # PSPRecomp is published as patches/psprecomp/kon-port.patch
 AUTHOR = ['-c', 'user.name=EDGX73', '-c', 'user.email=92487113+EDGX73@users.noreply.github.com']

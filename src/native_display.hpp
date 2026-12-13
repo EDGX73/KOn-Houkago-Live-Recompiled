@@ -5,8 +5,11 @@
 #include "native_gamepads.hpp"
 #include "native_memory_view.hpp"
 #include "kon_version.h"
-#ifdef KON_HAS_NATIVE_VULKAN
+#if defined(KON_HAS_NATIVE_VULKAN) && defined(_WIN32)
 #include "native_vulkan_present.hpp"
+#endif
+#ifdef __ANDROID__
+#include <iostream>
 #endif
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -576,7 +579,11 @@ public:
             if(pending_update_){current_=pending_;pending_update_=false;}
             present(new_frame);
         }
-        if(microseconds>=fps_sample_us_+1000000ull){fps_=double(submitted_frames_-fps_sample_frames_)*1000000.0/double(microseconds-fps_sample_us_);fps_sample_us_=microseconds;fps_sample_frames_=submitted_frames_;fps_available_=true;}
+        if(microseconds>=fps_sample_us_+1000000ull){fps_=double(submitted_frames_-fps_sample_frames_)*1000000.0/double(microseconds-fps_sample_us_);fps_sample_us_=microseconds;fps_sample_frames_=submitted_frames_;fps_available_=true;
+#ifdef __ANDROID__
+            NativeWindow::fps_value().store(fps_); // presenter overlay (no GDI text on Android)
+#endif
+        }
         if(window_)window_->pump();
     }
     double measured_fps()const{return fps_;}
@@ -605,6 +612,10 @@ public:
     // shows the buffer once its draws are done (present_buffer).
     void set_present_hook(std::function<void(const Buffer&,bool)> hook){present_hook_=std::move(hook);}
     void present_buffer(const Buffer& buffer,bool new_frame){
+#ifdef __ANDROID__
+        static std::atomic<unsigned> log_count{0};const auto n=++log_count;
+        if(n<=3 || n%300==0)std::cout<<"android_vk_present_buffer n="<<n<<" address="<<buffer.address<<" stride="<<buffer.stride<<" format="<<buffer.format<<" window="<<bool(window_)<<" new="<<new_frame<<std::endl;
+#endif
         if(!window_)return;
         const auto start=std::chrono::steady_clock::now();
         static const char* capture_dir=std::getenv("KON_PRESENT_CAPTURE_DIR"); // diagnostic: presented image once per second

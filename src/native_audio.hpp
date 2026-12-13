@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdlib>
+#include <iostream>
 #include "platform/audio.hpp"
 #include "native_audio_mixer.hpp"
 #include "native_wait.hpp"
@@ -74,11 +75,27 @@ private:
     std::uint32_t volume(unsigned channel,int left,int right){if(channel>=8)return invalid_channel;if(left>0xFFFF || right>0xFFFF)return 0x8026000Bu;auto& c=mixer_.channels[channel];if(!c.reserved)return not_reserved;if(left>=0)c.left=left;if(right>=0)c.right=right;return 0;}
     void run(){
         std::vector<std::int16_t> silence;
-        const auto retire=[&]{device_.retire();};
-        const auto send=[&](std::span<const std::int16_t> samples){
-            if(muted()){silence.assign(samples.size(),0);device_.submit(silence);}else device_.submit(samples);
+        // A transient device error must not end the game: warn (at most once per
+        // second), clamp the clock and keep the worker alive. The outer catch is
+        // only a last resort now.
+        std::uint64_t last_warning_us=0,device_errors=0;
+        const auto warn=[&](const char* what){
+            const auto now=now_us();
+            if(now-last_warning_us<1000000u)return;
+            last_warning_us=now;std::cerr<<"native_audio_error="<<what<<" count="<<device_errors<<'\n';
         };
-        const auto playback=[&]{const auto played=device_.played_frames();std::lock_guard lock(mutex_);mixer_.played(played);};
+        const auto retire=[&]{try{device_.retire();}catch(const std::exception& error){++device_errors;warn(error.what());}};
+        const auto send=[&](std::span<const std::int16_t> samples){
+            try{if(muted()){silence.assign(samples.size(),0);device_.submit(silence);}else device_.submit(samples);}
+            catch(const std::exception& error){++device_errors;warn(error.what());}
+        };
+        const auto playback=[&]{
+            try{
+                const auto played=device_.played_frames();bool clamped=false;
+                {std::lock_guard lock(mutex_);const auto before=mixer_.clock_regressions();mixer_.played(played);clamped=mixer_.clock_regressions()!=before;}
+                if(clamped){++device_errors;warn("device clock moved backwards (clamped)");}
+            }catch(const std::exception& error){++device_errors;warn(error.what());}
+        };
         try{
             NativeWait wait;const unsigned block=block_frames();std::vector<std::int16_t> staging(block*2u,0);
             // Prime two host blocks (output latency ~2 blocks: 46 ms at 1024

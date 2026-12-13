@@ -31,7 +31,7 @@ ABI_DIRS = {"arm64-v8a": "android_arm64", "x86_64": "android_x86_64"}
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--abi", required=True, choices=sorted(ABI_DIRS))
-    parser.add_argument("--version-code", type=int, default=200)
+    parser.add_argument("--version-code", type=int, default=base.DEFAULT_VERSION_CODE)
     parser.add_argument("--out", default=str(PLAYABLE_OUT))
     parser.add_argument("--skip-build", action="store_true",
                         help="reuse build/android_<abi>/libkon_*.so")
@@ -114,6 +114,7 @@ def build(args: argparse.Namespace) -> int:
         "-R", compiled, "-A", licenses, "--java", BUILD / "gen", "--auto-add-overlay",
     ])
     classes_jar, _ = base.compile_java(javac_exe, android_jar, BUILD)
+    base.normalize_unsigned_apk(base_apk)
     dex = base.make_dex(java_exe, d8_jar, android_jar, BUILD, classes_jar)
     unsigned = BUILD / "unsigned.apk"
     package(base_apk, dex, abi, runtime, module, probe, elf, unsigned)

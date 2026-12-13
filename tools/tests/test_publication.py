@@ -2,6 +2,7 @@
 secrets, and the public-to-private path mapping is exact. Synthetic data only;
 runs on any machine (also a public clone or a CI runner)."""
 import importlib.util
+import hashlib
 import os
 from pathlib import Path
 import struct
@@ -35,6 +36,18 @@ def findings(data, path="src/sample.cpp", mode="source"):
 
 
 class AuditTests(unittest.TestCase):
+    def test_content_pinned_exception_rejects_changed_payload(self):
+        payload = (LABEL + b':\n') * 10
+        audit = audit_public.Audit('source')
+        audit.allowlist = [{'path': 'tools/patch.cpp', 'rule': 'game-code',
+                            'reason': 'synthetic reviewed fixture',
+                            'sha256': hashlib.sha256(payload).hexdigest()}]
+        audit.check('tools/patch.cpp', payload)
+        self.assertEqual(len(audit.allowed), 1)
+        self.assertEqual(audit.findings, [])
+        audit.check('tools/patch.cpp', payload + b'changed')
+        self.assertIn('game-code', {rule for _, rule, _ in audit.findings})
+
     def test_plain_source_passes(self):
         self.assertEqual(findings(b"int main() { return 0; }\n"), set())
 

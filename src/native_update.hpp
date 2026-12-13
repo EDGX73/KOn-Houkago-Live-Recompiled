@@ -157,7 +157,8 @@ inline bool install_update(const std::filesystem::path& root,const ReleaseInfo& 
     if(!info.update_url.empty() && !info.manifest_url.empty())try{
         const auto remote=https_get(widen(info.manifest_url),10000);
         std::ifstream in(root/"manifest.json",std::ios::binary);std::string local((std::istreambuf_iterator<char>(in)),{});
-        if(!local.empty() && json_field(remote,"toolchain")==json_field(local,"toolchain"))url=info.update_url;
+        const auto toolchain=json_field(remote,"toolchain");
+        if(!toolchain.empty() && !local.empty() && toolchain==json_field(local,"toolchain"))url=info.update_url;
     }catch(const std::exception&){}
     const bool console=!progress;  // console mode keeps its messages; the dialog has its own progress
     if(console)std::cout<<"Descargando "<<info.tag<<"...\n"<<std::flush;

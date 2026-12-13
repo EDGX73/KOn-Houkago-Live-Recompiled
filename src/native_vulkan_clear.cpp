@@ -2,6 +2,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "native_vulkan_clear.hpp"
+#include "native_vulkan_storage.hpp"
 #include "native_bytes.hpp"
 #include "native_gpu_selection.hpp"
 #include "native_fixed_raster.hpp"
@@ -162,7 +163,12 @@ struct NativeVulkanClear::Impl {
         if(!get_instance)throw std::runtime_error("Missing Vulkan loader entry point");
         const auto entry=[&](const char* symbol){auto result=get_instance(instance,symbol);if(!result)throw std::runtime_error(std::string("Missing Vulkan entry ")+symbol);return result;};
         const auto create_instance=reinterpret_cast<PFN_vkCreateInstance>(entry("vkCreateInstance"));
-        VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};application.pApplicationName="K-On native clear backend";application.apiVersion=VK_API_VERSION_1_0;
+        VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};application.pApplicationName="K-On native clear backend";
+        // Ask for 1.1 only when the loader has it: Properties2 is core there. On
+        // 1.0 the driver entry behind the loader trampoline is null (SIGSEGV).
+        std::uint32_t instance_api=VK_API_VERSION_1_0;
+        if(auto enumerate_version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(get_instance(nullptr,"vkEnumerateInstanceVersion"))){std::uint32_t available=VK_API_VERSION_1_0;if(enumerate_version(&available)==VK_SUCCESS && available>=VK_API_VERSION_1_1)instance_api=VK_API_VERSION_1_1;}
+        application.apiVersion=instance_api;
         VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};instance_info.pApplicationInfo=&application;
         checked(create_instance(&instance_info,nullptr,&instance),"Create native clear instance");
         vkDestroyInstance=reinterpret_cast<PFN_vkDestroyInstance>(entry("vkDestroyInstance"));
@@ -186,7 +192,33 @@ struct NativeVulkanClear::Impl {
             }
         }
         if(selected==~0u)throw std::runtime_error("No Vulkan compute adapter matches requested selector: "+selector);
-        if(selected_properties.limits.maxStorageBufferRange<capacity*4u || selected_properties.limits.maxComputeWorkGroupInvocations<64u || selected_properties.limits.maxComputeWorkGroupSize[0]<64u || selected_properties.limits.maxComputeWorkGroupCount[0]<(1024u*1024u+63u)/64u || selected_properties.limits.maxPushConstantsSize<48u)throw std::runtime_error("Vulkan adapter cannot support bounded clear kernel");
+        const auto& limits=selected_properties.limits;
+        const std::uint64_t host_offset=std::uint64_t(kBgraBase)*4u;
+        std::uint64_t max_allocation=0;std::string allocation_source="unavailable";
+        auto get2=(instance_api>=VK_API_VERSION_1_1 && selected_properties.apiVersion>=VK_API_VERSION_1_1)?reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get_instance(instance,"vkGetPhysicalDeviceProperties2")):nullptr;
+        if(get2){
+            VkPhysicalDeviceMaintenance3Properties maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+            VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};properties2.pNext=&maintenance;
+            get2(physical[selected],&properties2);max_allocation=maintenance.maxMemoryAllocationSize;allocation_source="maintenance3";
+        }else allocation_source="unavailable";
+        const bool host_aligned=limits.minStorageBufferOffsetAlignment==0u || host_offset%limits.minStorageBufferOffsetAlignment==0u;
+        const bool allocation_ok=max_allocation==0u || max_allocation>=std::uint64_t(capacity)*4u;
+        const bool fits=host_aligned && allocation_ok
+            && limits.maxStorageBufferRange>=kon::vulkan_storage::kChunkBytes
+            && limits.maxPerStageDescriptorStorageBuffers>=4u
+            && limits.maxComputeWorkGroupInvocations>=64u
+            && limits.maxComputeWorkGroupSize[0]>=64u
+            && limits.maxComputeWorkGroupCount[0]>=(1024u*1024u+63u)/64u
+            && limits.maxPushConstantsSize>=48u;
+        std::cout<<"native_vulkan_limits fit="<<(fits?1:0)<<" instance_api="<<VK_VERSION_MAJOR(instance_api)<<"."<<VK_VERSION_MINOR(instance_api)<<" device_api="<<VK_VERSION_MAJOR(selected_properties.apiVersion)<<"."<<VK_VERSION_MINOR(selected_properties.apiVersion)
+                 <<" storage_bytes="<<std::uint64_t(capacity)*4u<<" chunk_bytes="<<kon::vulkan_storage::kChunkBytes
+                 <<" maxStorageBufferRange="<<limits.maxStorageBufferRange
+                 <<" storage_buffers=4 maxPerStageDescriptorStorageBuffers="<<limits.maxPerStageDescriptorStorageBuffers
+                 <<" host_offset="<<host_offset<<" minStorageBufferOffsetAlignment="<<limits.minStorageBufferOffsetAlignment<<" host_aligned="<<(host_aligned?1:0)
+                 <<" maxMemoryAllocationSize="<<max_allocation<<" allocation_source="<<allocation_source<<" allocation_ok="<<(allocation_ok?1:0)
+                 <<" maxComputeWorkGroupInvocations="<<limits.maxComputeWorkGroupInvocations<<" maxComputeWorkGroupSize0="<<limits.maxComputeWorkGroupSize[0]
+                 <<" maxComputeWorkGroupCount0="<<limits.maxComputeWorkGroupCount[0]<<" maxPushConstantsSize="<<limits.maxPushConstantsSize<<'\n'<<std::flush;
+        if(!fits)throw std::runtime_error("Vulkan adapter cannot support bounded clear kernel: chunk "+std::to_string(kon::vulkan_storage::kChunkBytes)+" B maxStorageBufferRange "+std::to_string(limits.maxStorageBufferRange)+", storage buffers 4 max "+std::to_string(limits.maxPerStageDescriptorStorageBuffers)+", host offset "+std::to_string(host_offset)+" alignment "+std::to_string(limits.minStorageBufferOffsetAlignment)+", maxMemoryAllocationSize "+std::to_string(max_allocation)+" ("+allocation_source+"), storage "+std::to_string(std::uint64_t(capacity)*4u)+" B");
         name=selected_properties.deviceName;timestamp_period=selected_properties.limits.timestampPeriod;
         const float priority=1;VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};queue_info.queueFamilyIndex=queue_family;queue_info.queueCount=1;queue_info.pQueuePriorities=&priority;
         VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};device_info.queueCreateInfoCount=1;device_info.pQueueCreateInfos=&queue_info;
@@ -244,11 +276,9 @@ struct NativeVulkanClear::Impl {
         }
         VkShaderModuleCreateInfo shader_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};shader_info.codeSize=sizeof(native_clear_shader);shader_info.pCode=native_clear_shader;
         checked(vkCreateShaderModule(device,&shader_info,nullptr,&shader),"Create embedded own clear shader");
-        // Binding 0: the working storage; binding 1: the host-visible copy (the
-        // raster shader writes presentable images there directly).
-        // Binding 2: the working storage again, read only in the raster shader.
-        std::array<VkDescriptorSetLayoutBinding,3> bindings{};for(unsigned n=0;n<3;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
-        VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor_info.bindingCount=3;descriptor_info.pBindings=bindings.data();
+        // Three working-storage chunks plus the host-visible scanout buffer.
+        std::array<VkDescriptorSetLayoutBinding,4> bindings{};for(unsigned n=0;n<4;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
+        VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor_info.bindingCount=4;descriptor_info.pBindings=bindings.data();
         checked(vkCreateDescriptorSetLayout(device,&descriptor_info,nullptr,&descriptor_layout),"Create clear binding layout");
         VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,48};VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout_info.setLayoutCount=1;layout_info.pSetLayouts=&descriptor_layout;layout_info.pushConstantRangeCount=1;layout_info.pPushConstantRanges=&push;
         checked(vkCreatePipelineLayout(device,&layout_info,nullptr,&pipeline_layout),"Create clear parameter layout");
@@ -276,14 +306,24 @@ struct NativeVulkanClear::Impl {
                     std::cout<<(pipe==raster_pipeline?"shader_info raster vgprs=":"shader_info blocks vgprs=")<<stats.resourceUsage.numUsedVgprs<<"/"<<stats.numAvailableVgprs<<" sgprs="<<stats.resourceUsage.numUsedSgprs<<"/"<<stats.numAvailableSgprs<<" lds="<<stats.resourceUsage.ldsUsageSizeInBytes<<" scratch="<<stats.resourceUsage.scratchMemUsageInBytes<<" physical_vgprs="<<stats.numPhysicalVgprs<<std::endl;}
 
         }
-        VkDescriptorPoolSize descriptor_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,6};VkDescriptorPoolCreateInfo descriptor_pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};descriptor_pool_info.maxSets=2;descriptor_pool_info.poolSizeCount=1;descriptor_pool_info.pPoolSizes=&descriptor_size;
+        constexpr unsigned descriptor_sets=2;
+        VkDescriptorPoolSize descriptor_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            static_cast<std::uint32_t>(bindings.size())*descriptor_sets};
+        VkDescriptorPoolCreateInfo descriptor_pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};descriptor_pool_info.maxSets=descriptor_sets;descriptor_pool_info.poolSizeCount=1;descriptor_pool_info.pPoolSizes=&descriptor_size;
         checked(vkCreateDescriptorPool(device,&descriptor_pool_info,nullptr,&descriptor_pool),"Create persistent clear descriptor pool");
         VkDescriptorSetAllocateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};set_info.descriptorPool=descriptor_pool;set_info.descriptorSetCount=1;set_info.pSetLayouts=&descriptor_layout;
         checked(vkAllocateDescriptorSets(device,&set_info,&descriptor_set),"Allocate persistent clear descriptor");
         const auto bind=[&](VkDescriptorSet set,VkBuffer working){
-            const std::array<VkDescriptorBufferInfo,3> buffers{{{working,0,capacity*4u},{buffer,0,capacity*4u},{working,0,capacity*4u}}};std::array<VkWriteDescriptorSet,3> writes{};
-            for(unsigned n=0;n<3;++n){writes[n]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[n].dstSet=set;writes[n].dstBinding=n;writes[n].descriptorCount=1;writes[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[n].pBufferInfo=&buffers[n];}
-            vkUpdateDescriptorSets(device,3,writes.data(),0,nullptr);
+            // Three ranges of the same working buffer (each <= maxStorageBufferRange, the
+            // shader indexes the chunk) plus the host-visible copy from its BGRA base.
+            const std::array<VkDescriptorBufferInfo,4> buffers{{
+                {working,VkDeviceSize(kon::vulkan_storage::kChunkBytes)*0u,VkDeviceSize(kon::vulkan_storage::chunk_words(capacity,0))*4u},
+                {working,VkDeviceSize(kon::vulkan_storage::kChunkBytes)*1u,VkDeviceSize(kon::vulkan_storage::chunk_words(capacity,1))*4u},
+                {working,VkDeviceSize(kon::vulkan_storage::kChunkBytes)*2u,VkDeviceSize(kon::vulkan_storage::chunk_words(capacity,2))*4u},
+                {buffer,VkDeviceSize(kBgraBase)*4u,VkDeviceSize(3u*kPlanes*kPlaneWords)*4u}}};
+            std::array<VkWriteDescriptorSet,4> writes{};
+            for(unsigned n=0;n<4;++n){writes[n]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[n].dstSet=set;writes[n].dstBinding=n;writes[n].descriptorCount=1;writes[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[n].pBufferInfo=&buffers[n];}
+            vkUpdateDescriptorSets(device,4,writes.data(),0,nullptr);
         };
         bind(descriptor_set,buffer);
         if(precise_raster){

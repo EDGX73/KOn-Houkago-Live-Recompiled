@@ -39,11 +39,12 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Public 0.2 base of K-On! Houkago Live!! Recompiled for Android.
+ * Launcher activity of K-On! Houkago Live!! Recompiled for Android.
  *
- * <p>It contains no game data: only the updater (GitHub releases, SHA-256 and
- * signature checks, PackageInstaller), SAF export/import of userdata/config,
- * and the native PSPRecomp decoder diagnostic.
+ * <p>It contains no game data: ISO extraction, on-device module preparation (or
+ * game.kon import), settings, updater (GitHub releases, SHA-256 and signature
+ * checks, PackageInstaller), SAF export/import of userdata/config, and the
+ * native PSPRecomp decoder diagnostic.
  */
 public final class MainActivity extends Activity {
     private static final int REQUEST_EXPORT = 1001;
@@ -72,8 +73,10 @@ public final class MainActivity extends Activity {
     private final List<Button> actionButtons = new ArrayList<>();
 
     private TextView statusView;
+    private ScrollView scrollView;
     private TextView diagnosticsView;
     private TextView playStatusView;
+    private TextView settingsSummaryView;
     private ProgressBar progressBar;
     private Button playButton;
     private Button installIsoButton;
@@ -153,7 +156,8 @@ public final class MainActivity extends Activity {
 
     private View buildUi() {
         final int pad = dp(20);
-        final ScrollView scroll = new ScrollView(this);
+        scrollView = new ScrollView(this);
+        final ScrollView scroll = scrollView;
         scroll.setFillViewport(true);
 
         final LinearLayout root = new LinearLayout(this);
@@ -216,6 +220,18 @@ public final class MainActivity extends Activity {
         playStatusView.setBackground(rounded(0xFFFFE4EE, dp(10)));
         refreshPlayState();
 
+        statusView = addText(root, getString(R.string.status_idle), 14, COLOR_TEXT, false);
+        statusView.setPadding(dp(12), dp(12), dp(12), dp(12));
+        statusView.setBackground(rounded(0xFFFFE4EE, dp(10)));
+
+        addSection(root, R.string.section_settings);
+        addText(root, getString(R.string.settings_description), 14, COLOR_TEXT, false);
+        settingsSummaryView = addText(root, "", 13, COLOR_MUTED, false);
+        actionButtons.add(addButton(root, R.string.button_settings, view -> openSettings()));
+        actionButtons.add(addButton(root, R.string.button_controls_help,
+                view -> HelpDialog.show(this)));
+        refreshSettingsSummary();
+
         addSection(root, R.string.section_updates);
         addText(root, getString(R.string.updates_description), 14, COLOR_TEXT, false);
         actionButtons.add(addButton(root, R.string.button_check_updates, view -> checkForUpdates()));
@@ -237,10 +253,6 @@ public final class MainActivity extends Activity {
                         ViewGroup.LayoutParams.WRAP_CONTENT);
         progressParams.topMargin = dp(12);
         root.addView(progressBar, progressParams);
-
-        statusView = addText(root, getString(R.string.status_idle), 14, COLOR_TEXT, false);
-        statusView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        statusView.setBackground(rounded(0xFFFFE4EE, dp(10)));
 
         diagnosticsView = addText(root, "", 12, COLOR_TEXT, false);
         diagnosticsView.setTypeface(Typeface.MONOSPACE);
@@ -300,6 +312,9 @@ public final class MainActivity extends Activity {
         progressBar.setVisibility(value ? View.VISIBLE : View.GONE);
         progressBar.setIndeterminate(value);
         progressBar.setProgress(0);
+        if (!value) {
+            refreshPlayState();
+        }
     }
 
     private void setStatus(int text) {
@@ -309,6 +324,7 @@ public final class MainActivity extends Activity {
     private void setStatus(CharSequence text) {
         statusView.setText(text);
         statusView.setTextColor(COLOR_TEXT);
+        statusView.announceForAccessibility(text);
     }
 
     private void ui(Runnable action) {
@@ -321,17 +337,7 @@ public final class MainActivity extends Activity {
         if (busy) {
             return;
         }
-        if (gameLibraryLoaded) {
-            new AlertDialog.Builder(this)
-                    .setTitle(R.string.section_updates)
-                    .setMessage("Esta es la APK jugable personal. Se actualiza reinstalando "
-                            + "una nueva APK jugable generada en el PC; la actualización "
-                            + "pública no incluye el juego y lo desactivaría. Descarga la "
-                            + "nueva APK personal cuando exista.")
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show();
-            return;
-        }
+        // The shared runtime is also present in public APKs; loading it must not block updates.
         setBusy(true);
         setStatus(R.string.status_checking);
         new Thread(() -> {
@@ -610,8 +616,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isoInstalled() {
-        return new File(gameRoot, "analysis/extracted/en/PSP_GAME/USRDIR/std.cpk").isFile()
-                || new File(gameRoot, "analysis/extracted/jp/PSP_GAME/USRDIR/std.cpk").isFile();
+        return !GameSettings.installedLanguages(gameRoot).isEmpty();
     }
 
     private boolean moduleInstalled() {
@@ -624,50 +629,56 @@ public final class MainActivity extends Activity {
     }
 
     private String gameLanguage() {
-        final File settings = new File(gameRoot, "config/settings.ini");
-        if (settings.isFile()) {
-            try {
-                final List<String> lines = java.nio.file.Files.readAllLines(settings.toPath());
-                for (String line : lines) {
-                    if (line.startsWith("language=")) {
-                        final String value = line.substring("language=".length()).trim();
-                        if ("ja".equals(value) || "en".equals(value)) {
-                            return value;
-                        }
-                    }
-                }
-            } catch (IOException ignored) {
-            }
+        final String saved = GameSettings.language(gameRoot);
+        final List<String> installed = GameSettings.installedLanguages(gameRoot);
+        if (saved != null && installed.contains(saved)) {
+            return saved;
         }
-        return new File(gameRoot, "analysis/extracted/en/PSP_GAME/USRDIR/std.cpk").isFile() ? "en" : "ja";
+        if (installed.contains(GameSettings.EN)) {
+            return GameSettings.EN;
+        }
+        return installed.isEmpty() ? GameSettings.JA : installed.get(0);
     }
 
-    private void writeLanguage(String language) {
-        final File config = new File(gameRoot, "config");
-        config.mkdirs();
-        final File settings = new File(config, "settings.ini");
-        final StringBuilder text = new StringBuilder();
-        if (settings.isFile()) {
-            try {
-                for (String line : java.nio.file.Files.readAllLines(settings.toPath())) {
-                    if (!line.startsWith("language=")) {
-                        text.append(line).append('\n');
-                    }
-                }
-            } catch (IOException ignored) {
-            }
+    private String languageLabel(String language) {
+        if (GameSettings.JA.equals(language)) {
+            return getString(R.string.settings_language_ja);
         }
-        text.append("language=").append(language).append('\n');
-        try {
-            java.nio.file.Files.write(settings.toPath(), text.toString().getBytes("UTF-8"));
-        } catch (IOException ignored) {
+        if (GameSettings.EN.equals(language)) {
+            return getString(R.string.settings_language_en);
         }
+        return language;
+    }
+
+    private String installedDiscsLabel() {
+        final List<String> installed = GameSettings.installedLanguages(gameRoot);
+        if (installed.isEmpty()) {
+            return getString(R.string.settings_no_disc_short);
+        }
+        final List<String> labels = new ArrayList<>();
+        for (String language : installed) {
+            labels.add(languageLabel(language));
+        }
+        return String.join(", ", labels);
+    }
+
+    private void refreshSettingsSummary() {
+        if (settingsSummaryView == null) {
+            return;
+        }
+        settingsSummaryView.setText(getString(R.string.settings_summary,
+                languageLabel(gameLanguage()), installedDiscsLabel()));
+    }
+
+    private void openSettings() {
+        startActivity(new Intent(this, SettingsActivity.class));
     }
 
     private void refreshPlayState() {
         if (playStatusView == null) {
             return;
         }
+        refreshSettingsSummary();
         if (!gameLibraryLoaded) {
             playStatusView.setText(R.string.play_no_library);
             playButton.setEnabled(false);
@@ -999,8 +1010,9 @@ public final class MainActivity extends Activity {
                     if (result != null && result.startsWith("ERROR:")) {
                         setStatus(getString(R.string.iso_error, result.substring(6).trim()));
                     } else {
-                        writeLanguage(result == null ? "en" : result);
+                        GameSettings.ensureLanguage(gameRoot, result == null ? "en" : result);
                         setStatus(getString(R.string.iso_installed, result));
+                        refreshSettingsSummary();
                         refreshPlayState();
                     }
                 });
@@ -1030,11 +1042,7 @@ public final class MainActivity extends Activity {
         return String.format(Locale.ROOT, "%d KB", Math.max(1L, bytes / 1024L));
     }
 
-    private static String describe(Throwable error) {
-        String message = error.getMessage();
-        if (message == null || message.trim().isEmpty()) {
-            message = error.getClass().getSimpleName();
-        }
-        return message;
+    private String describe(Throwable error) {
+        return ErrorText.describe(this, error);
     }
 }

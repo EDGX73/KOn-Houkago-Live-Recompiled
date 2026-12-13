@@ -1,4 +1,5 @@
 #include "native_audio_mixer.hpp"
+#include "platform/audio_timestamp.hpp"
 #include <iostream>
 void require(bool value,const char* why){if(!value)throw std::runtime_error(why);}
 int main(){try{
@@ -28,5 +29,21 @@ int main(){try{
     for(unsigned n=0;n<64;++n){stereo[n*2]=1;stereo[n*2+1]=-1;}
     quiet.submit(0,stereo,100);quiet.submit(1,stereo,100);quiet.mix(out,0,200);
     for(unsigned n=0;n<32;++n)require(out[n*2]==1 && out[n*2+1]==-1,"Quiet mixing discarded gain fractions or changed signed rounding");
-    std::cout<<"PASS: owned PCM mixer, mono/stereo volume, ordered tokens, partial copies, saturation, independent device accounting and channel generations\n";return 0;
+    // Device-clock robustness: a HAL error or a reopened stream reports a
+    // position behind the last one. It must clamp (no exception) and playback
+    // must continue from the clamped position, keeping game time monotonic.
+    kon::NativeAudioMixer flaky;flaky.reserve(0,64,0);flaky.channels[0].left=flaky.channels[0].right=0x10000;
+    flaky.submit(0,stereo,100);flaky.mix(out,0,100);flaky.played(32);
+    require(flaky.diagnostics(0).played_frames==32 && flaky.clock_regressions()==0,"Fresh device accounting changed");
+    flaky.played(16);require(flaky.clock_regressions()==1 && flaky.diagnostics(0).played_frames==32,"Backwards device clock was not clamped");
+    flaky.played(0);require(flaky.clock_regressions()==2 && flaky.diagnostics(0).played_frames==32,"Restarted stream was not clamped");
+    flaky.mix(out,32,200);flaky.played(64);require(flaky.diagnostics(0).played_frames==64,"Playback did not resume after the clamped clock");
+    // AAudio warm-up: INVALID_STATE before the first valid mark is expected and
+    // must not be counted; every other timestamp error still is.
+    kon::platform::TimestampGate gate;
+    require(!gate.accept(kon::platform::kTimestampInvalidState,-1) && !gate.seen && gate.failures==0 && gate.invalid_state_ignored,"Expected INVALID_STATE warm-up was counted as a clock failure");
+    require(!gate.accept(-895,-1) && gate.failures==1,"A real timestamp error was not counted");
+    require(gate.accept(0,0) && gate.seen,"The first valid timestamp was rejected");
+    require(!gate.accept(kon::platform::kTimestampInvalidState,-1) && gate.failures==2,"INVALID_STATE after a valid mark must be a failure");
+    std::cout<<"PASS: owned PCM mixer, mono/stereo volume, ordered tokens, partial copies, saturation, independent device accounting, channel generations and clamped device clock\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

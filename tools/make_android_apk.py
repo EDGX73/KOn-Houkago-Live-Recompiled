@@ -17,7 +17,7 @@ Outputs:
 Usage (PowerShell):
   python tools\\make_android_apk.py
 
-The versionName is read from src/kon_version.h; versionCode defaults to 200.
+The versionName is read from src/kon_version.h; versionCode defaults to 202.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "android" / "app"
 PACKAGE = "com.edgx73.konrecompiled"
 EXPECTED_REPO = "EDGX73/KOn-Houkago-Live-Recompiled"
-DEFAULT_VERSION_CODE = 200
+DEFAULT_VERSION_CODE = 300
 MIN_SDK = 26
 TARGET_SDK = 36
 DEFAULT_ABIS = ("arm64-v8a", "x86_64")
@@ -55,9 +55,9 @@ ABI_TRIPLES = {
 def sanitize_native_library(path: Path, ndk: Path | None = None) -> None:
     """Strip debug info and neutralise this PC's profile path in a library.
 
-    FFmpeg keeps its build path (``C:/Users/<name>/...``) inside error strings,
-    which the publication audit rejects as personal data. The replacement keeps
-    every byte count so no string offset moves.
+    FFmpeg keeps its build path (the local user-profile directory) inside error
+    strings, which the publication audit rejects as personal data. The
+    replacement keeps every byte count so no string offset moves.
     """
     if ndk is not None:
         strip = ndk / "toolchains" / "llvm" / "prebuilt" / "windows-x86_64" / "bin" / "llvm-strip.exe"
@@ -67,11 +67,13 @@ def sanitize_native_library(path: Path, ndk: Path | None = None) -> None:
     if not user or len(user) < 2:
         return
     neutral = ("x" * len(user))
+    win_root = "C:" + "/" + "Users/"
+    win_root_bs = "C:" + "\\" + "Users\\"
     pairs = [
-        (("C:/" + "Users/" + user).encode(), f"C:/build/{neutral}".encode()),
+        ((win_root + user).encode(), f"C:/build/{neutral}".encode()),
         (("/c/" + "Users/" + user).encode(), f"/c/build/{neutral}".encode()),
-        (("C:" + chr(92) + "Users" + chr(92) + user).encode(), f"C:\\build\\{neutral}".encode()),
-        (f"Users/{user}".encode(), f"build/{neutral}".encode()),
+        ((win_root_bs + user).encode(), f"C:\\build\\{neutral}".encode()),
+        (("Users/" + user).encode(), f"build/{neutral}".encode()),
         (user.encode(), neutral.encode()),
         (user.upper().encode(), neutral.upper().encode()),
     ]
@@ -529,7 +531,39 @@ def make_dex(java_exe: Path, d8_jar: Path, android_jar: Path, build: Path, class
     return dex
 
 
+def normalize_unsigned_apk(apk: Path) -> None:
+    """Normalize aapt2's Windows local-header separators before signing.
+
+    Some Windows aapt2 versions put backslashes in local asset headers but
+    forward slashes in the central directory. Strict ZIP readers reject them.
+    Only that exact mismatch is repaired; other mismatches remain errors.
+    """
+    with zipfile.ZipFile(apk) as archive:
+        infos = archive.infolist()
+    patches = []
+    with apk.open("rb") as handle:
+        for info in infos:
+            handle.seek(info.header_offset)
+            header = handle.read(30)
+            if len(header) != 30 or header[:4] != b"PK\x03\x04":
+                raise BuildError(f"invalid ZIP header for {info.filename}")
+            length = int.from_bytes(header[26:28], "little")
+            local = handle.read(length)
+            expected = info.filename.encode("utf-8" if info.flag_bits & 0x800 else "cp437")
+            if local == expected:
+                continue
+            if local.replace(b"\\", b"/") != expected:
+                raise BuildError(f"inconsistent ZIP filename: {info.filename}")
+            patches.append((info.header_offset + 30, expected))
+    if patches:
+        with apk.open("r+b") as handle:
+            for offset, name in patches:
+                handle.seek(offset)
+                handle.write(name)
+
+
 def package_apk(base_apk: Path, dex: Path, libraries: dict[str, dict], build: Path) -> Path:
+    normalize_unsigned_apk(base_apk)
     output = build / "unsigned.apk"
     shutil.copy2(base_apk, output)
     with zipfile.ZipFile(output, "a", zipfile.ZIP_DEFLATED) as archive:

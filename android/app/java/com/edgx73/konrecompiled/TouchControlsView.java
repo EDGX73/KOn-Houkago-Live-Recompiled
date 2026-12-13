@@ -61,6 +61,15 @@ final class TouchControlsView extends View {
         callback = value;
     }
 
+    /** Release touches when focus is lost or a controller hides this view. */
+    void releaseAll() {
+        buttons = 0;
+        analogX = analogY = 128;
+        active = false;
+        invalidate();
+        if (callback != null) callback.onState(0, 128, 128, false);
+    }
+
     private float dp(float value) {
         return value * getResources().getDisplayMetrics().density;
     }
@@ -80,16 +89,17 @@ final class TouchControlsView extends View {
         selectX = w * 0.44f;
         startY = selectY = h * 0.90f;
         final float bar = min * 0.07f;
-        lRect.set(w * 0.06f, h * 0.06f, w * 0.06f + bar * 1.7f, h * 0.06f + bar);
-        rRect.set(w * 0.94f - bar * 1.7f, h * 0.06f, w * 0.94f, h * 0.06f + bar);
+        lRect.set(w * 0.03f, h * 0.14f, w * 0.03f + bar * 1.7f, h * 0.14f + bar);
+        rRect.set(w * 0.97f - bar * 1.7f, h * 0.14f, w * 0.97f, h * 0.14f + bar);
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        // d-pad
-        fill.setColor(0x33FFFFFF);
+        // d-pad (dark translucent backing + light outline stays readable on bright & dark screens)
+        fill.setColor(0x66000000);
         canvas.drawCircle(dpadX, dpadY, dpadRadius, fill);
+        canvas.drawCircle(dpadX, dpadY, dpadRadius, stroke);
         drawDirection(canvas, "UP", dpadX, dpadY - dpadRadius * 0.62f, PSP_UP);
         drawDirection(canvas, "DN", dpadX, dpadY + dpadRadius * 0.62f, PSP_DOWN);
         drawDirection(canvas, "<", dpadX - dpadRadius * 0.62f, dpadY, PSP_LEFT);
@@ -100,12 +110,16 @@ final class TouchControlsView extends View {
         drawFace(canvas, "X", faceX, faceY + faceRadius * 1.25f, PSP_CROSS);
         drawFace(canvas, "S", faceX - faceRadius * 1.25f, faceY, PSP_SQUARE);
         // shoulders
-        fill.setColor((buttons & PSP_L) != 0 ? 0x99FFFFFF : 0x33FFFFFF);
+        fill.setColor((buttons & PSP_L) != 0 ? 0xCCFFFFFF : 0x66000000);
         canvas.drawRoundRect(lRect, dp(8), dp(8), fill);
-        fill.setColor((buttons & PSP_R) != 0 ? 0x99FFFFFF : 0x33FFFFFF);
+        canvas.drawRoundRect(lRect, dp(8), dp(8), stroke);
+        fill.setColor((buttons & PSP_R) != 0 ? 0xCCFFFFFF : 0x66000000);
         canvas.drawRoundRect(rRect, dp(8), dp(8), fill);
+        canvas.drawRoundRect(rRect, dp(8), dp(8), stroke);
         text.setTextSize(dp(13));
+        text.setColor((buttons & PSP_L) != 0 ? Color.BLACK : Color.WHITE);
         canvas.drawText("L", lRect.centerX(), lRect.centerY() + dp(5), text);
+        text.setColor((buttons & PSP_R) != 0 ? Color.BLACK : Color.WHITE);
         canvas.drawText("R", rRect.centerX(), rRect.centerY() + dp(5), text);
         // start/select
         drawSmall(canvas, "SELECT", selectX, selectY, PSP_SELECT);
@@ -114,21 +128,23 @@ final class TouchControlsView extends View {
 
     private void drawDirection(Canvas canvas, String label, float x, float y, int bit) {
         text.setTextSize(dp(17));
-        text.setColor((buttons & bit) != 0 ? Color.WHITE : 0xAAFFFFFF);
+        text.setColor((buttons & bit) != 0 ? 0xFFFFEB3B : Color.WHITE);
         canvas.drawText(label, x, y + dp(6), text);
     }
 
     private void drawFace(Canvas canvas, String label, float x, float y, int bit) {
-        fill.setColor((buttons & bit) != 0 ? 0xAAFFFFFF : 0x33FFFFFF);
+        fill.setColor((buttons & bit) != 0 ? 0xCCFFFFFF : 0x66000000);
         canvas.drawCircle(x, y, faceRadius, fill);
+        canvas.drawCircle(x, y, faceRadius, stroke);
         text.setTextSize(dp(20));
         text.setColor((buttons & bit) != 0 ? Color.BLACK : Color.WHITE);
         canvas.drawText(label, x, y + dp(7), text);
     }
 
     private void drawSmall(Canvas canvas, String label, float x, float y, int bit) {
-        fill.setColor((buttons & bit) != 0 ? 0xAAFFFFFF : 0x33FFFFFF);
+        fill.setColor((buttons & bit) != 0 ? 0xCCFFFFFF : 0x66000000);
         canvas.drawCircle(x, y, smallRadius, fill);
+        canvas.drawCircle(x, y, smallRadius, stroke);
         text.setTextSize(dp(8));
         text.setColor((buttons & bit) != 0 ? Color.BLACK : Color.WHITE);
         canvas.drawText(label, x, y + dp(3), text);
@@ -144,15 +160,17 @@ final class TouchControlsView extends View {
         }
         buttons = 0;
         analogX = analogY = 128;
-        active = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL
-                && event.getPointerCount() > 0;
-        for (int i = 0; i < event.getPointerCount(); i++) {
-            hit(event.getX(i), event.getY(i), i == 0);
-        }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            buttons = 0;
-            analogX = analogY = 128;
-            active = false;
+            releaseAll();
+            return true;
+        }
+        // POINTER_UP still contains the lifted pointer. Reprocessing it leaves
+        // its button held until another event, especially while holding chords.
+        final int lifted = action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+        active = event.getPointerCount() > (lifted >= 0 ? 1 : 0);
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            if (i == lifted) continue;
+            hit(event.getX(i), event.getY(i), i == 0);
         }
         invalidate();
         if (callback != null) {

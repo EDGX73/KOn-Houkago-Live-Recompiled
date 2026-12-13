@@ -114,7 +114,7 @@ int wmain(int argc,wchar_t** argv){
         kon::GameBuild build{root};
         if(check_updates){check_updates_manually(root,argc,argv);return 0;}
         if(launch && offer_update(root,argc,argv))return 0;
-        if(!std::filesystem::is_regular_file(build.elf()) || !isos.empty()){
+        if(!std::filesystem::is_regular_file(build.elf()) || !kon::installed_content_available(root) || !isos.empty()){
             open_console();
             std::cout<<"Instalación: solo necesitas tu ISO de K-On! Houkago Live!! (japonesa o la traducción inglesa).\n";
             if(kon::install_from_isos(root,isos)){wait_key();return 1;}

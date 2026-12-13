@@ -82,6 +82,8 @@ final class GamePack {
         final File elf = new File(executables, "pkon.elf");
         replace(modulePart, module);
         replace(elfPart, elf);
+        // Remove stale on-device build metadata so MainActivity accepts the imported pack.
+        new File(modules, "libkon_game.json").delete();
         module.setReadOnly();
         elf.setReadOnly();
         return files;

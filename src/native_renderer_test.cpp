@@ -1,5 +1,8 @@
 #include "native_renderer.hpp"
+#include "native_renderer_state.hpp"
+#include "native_vulkan_storage.hpp"
 #include <iostream>
+#include <string>
 #include <stdexcept>
 void check(bool c,const char* message){if(!c)throw std::runtime_error(message);}
 int main(){try{
@@ -102,5 +105,26 @@ int main(){try{
         s.registers[0xD2]=format;mem.store16(frame,format==0?0x220Cu:0xA246u);s.vertex_address=vertices;
         check(draw.draw(s,3,3) && mem.load16(frame)==(format==0?0x221Fu:0xA24Fu),"Additive RGB565/4444 packing or preserved stencil failed");
     }
-    std::cout<<"PASS: clear formats/masks, flat triangle strips, shared-edge coverage, blend/stencil, culling, alpha/depth and scissor\n";return 0;
+    // Renderer name published to Android (kon_renderer_name): "unknown" before
+    // the backend is chosen, then the same strings as native_renderer=….
+    check(std::string(kon::renderer_name())=="unknown","Renderer name must start as unknown");
+    kon::set_renderer_kind(kon::RendererKind::Cpu);check(std::string(kon::renderer_name())=="cpu","CPU renderer name");
+    kon::set_renderer_kind(kon::RendererKind::Vulkan);check(std::string(kon::renderer_name())=="vulkan","Vulkan renderer name");
+    kon::set_renderer_kind(kon::RendererKind::VulkanResident);check(std::string(kon::renderer_name())=="vulkan_resident","Resident Vulkan renderer name");
+    check(kon::renderer_name()==kon::renderer_name(),"Renderer name pointer must be static");
+    // Vulkan storage chunking: a descriptor maps at most 128 MiB, so the state
+    // splits at kChunkWords. The boundary word belongs to the next chunk, and a
+    // word never straddles two chunks (each is 32-bit, the unit of access).
+    using namespace kon::vulkan_storage;
+    check(chunk_of(kChunkWords-1)==0 && offset_in_chunk(kChunkWords-1)==kChunkWords-1,"Last word of a chunk belongs to it");
+    check(chunk_of(kChunkWords)==1 && offset_in_chunk(kChunkWords)==0 && chunk_of(2u*kChunkWords)==2,"Chunk boundary is off by one");
+    check(chunk_of(0)==0 && offset_in_chunk(0)==0,"First word is not chunk 0 offset 0");
+    constexpr std::uint64_t kState=85'983'232u; // words actually used by the backend
+    check(chunk_count(kState)==3,"State must split into three ranges");
+    check(chunk_words(kState,0)==kChunkWords && chunk_words(kState,1)==kChunkWords && chunk_words(kState,2)==kState-2u*kChunkWords,"Range sizes are wrong");
+    check(chunk_words(kState,0)+chunk_words(kState,1)+chunk_words(kState,2)==kState,"Ranges do not cover the state");
+    check(chunk_words(kState,2)<=kChunkWords && chunk_words(kState,3)==0,"Range exceeds the limit or invents a fourth chunk");
+    check(chunk_count(2u*kState)==6,"Two buffers need six ranges");
+    check(chunk_offset_aligned(1,256) && chunk_offset_aligned(2,4096) && !chunk_offset_aligned(1,268435456),"Chunk offsets do not respect minStorageBufferOffsetAlignment");
+    std::cout<<"PASS: clear formats/masks, flat triangle strips, shared-edge coverage, blend/stencil, culling, alpha/depth and scissor, renderer name, storage chunks\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

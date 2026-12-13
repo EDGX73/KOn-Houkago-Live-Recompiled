@@ -9,6 +9,10 @@ and imported as game.kon.
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
+import json
+import re
 import shutil
 import sys
 import zipfile
@@ -24,7 +28,7 @@ OUT = ROOT / "dist" / "android-public"
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--abis", default="arm64-v8a,x86_64")
-    parser.add_argument("--version-code", type=int, default=200)
+    parser.add_argument("--version-code", type=int, default=base.DEFAULT_VERSION_CODE)
     parser.add_argument("--out", default=str(OUT))
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--toolchain", help="bundle with lib/<abi>/, toolchain_id.txt, sysroot/ and headers")
@@ -67,7 +71,7 @@ def probes(abis: tuple[str, ...]) -> dict[str, Path]:
     return result
 
 
-NATIVE_EXECUTABLES = ("libclang.so", "libld.lld.so", "libkon_psprecomp.so", "libkon_pspdecrypt.so")
+NATIVE_EXECUTABLES = ("libclang.so", "libld.lld.so", "libkon_psprecomp.so", "libkon_pspdecrypt.so", "libkon_logicpatch.so")
 
 
 def toolchain_files(toolchain: Path, abis: tuple[str, ...]) -> tuple[str, dict[str, Path]]:
@@ -100,6 +104,7 @@ def stage_toolchain_assets(toolchain: Path, assets: Path) -> None:
     """Full runtime toolchain extracted to files/toolchain on first use."""
     target = assets / "toolchain"
     target.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "android" / "host_symbols.cpp", target / "host_symbols.cpp")
     clang = toolchain / "include" / "clang"
     if clang.is_dir():
         shutil.copytree(clang, target / "clang", dirs_exist_ok=True)
@@ -122,6 +127,7 @@ def stage_toolchain_assets(toolchain: Path, assets: Path) -> None:
 
 def package_apk(base_apk: Path, dex: Path, runtime: dict[str, Path], probe: dict[str, Path],
                 extras: dict[str, Path], output: Path) -> None:
+    base.normalize_unsigned_apk(base_apk)
     shutil.copy2(base_apk, output)
     with zipfile.ZipFile(output, "a", zipfile.ZIP_DEFLATED) as archive:
         archive.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
@@ -133,6 +139,101 @@ def package_apk(base_apk: Path, dex: Path, runtime: dict[str, Path], probe: dict
             # Deflated: the installer extracts compressed native entries, while
             # STORED ones are left as-is (and non-.so names are then missing).
             archive.write(library, name, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def finalize_payload_inventory(apk: Path, version_name: str, version_code: int,
+                               abis: tuple[str, ...]) -> Path:
+    """Describe this payload and hash every member; never embed the APK's own hash."""
+    inventory_name = "assets/licenses/INVENTORY.md"
+    checksums_name = "assets/licenses/MANIFEST.sha256"
+    with zipfile.ZipFile(apk) as archive:
+        infos = archive.infolist()
+        if len({info.filename for info in infos}) != len(infos):
+            raise base.BuildError("cannot inventory duplicate APK entries")
+        data = {info.filename: archive.read(info) for info in infos if not info.is_dir()}
+    payload = {name for name in data if not name.startswith("META-INF/")}
+    payload.update((inventory_name, checksums_name))
+    native = sorted(name for name in data if name.endswith((".so", ".so.1", ".so.5", ".so.16")))
+    native_rows = "\n".join(
+        f"| `{name}` | {len(data[name])} | `{hashlib.sha256(data[name]).hexdigest()}` |"
+        for name in native)
+    licenses = sorted(name for name in data if name.startswith("assets/licenses/")
+                      and name not in (inventory_name, checksums_name))
+    source_archives = sorted(name for name in data if name.startswith("assets/toolchain/SOURCES/")
+                             and name.endswith((".tar.gz", ".tar.xz", ".zip")))
+    sources = "\n".join(f"- `{name}`" for name in source_archives)
+    notices = "\n".join(f"- `{name}`" for name in licenses)
+    text = (
+        "# Inventario del payload de esta APK\n\n"
+        f"applicationId: `{base.PACKAGE}`; versionName: `{version_name}`; "
+        f"versionCode: **{version_code}**; ABI: `{', '.join(abis)}`.\n\n"
+        f"Payload: **{len(payload)} archivos**, sin entradas de firma `META-INF/`. "
+        f"Incluye {len(licenses) + 2} archivos bajo `assets/licenses/`.\n\n"
+        "Este documento describe los miembros de esta APK, no una APK histórica. "
+        "El tamaño y SHA-256 del contenedor firmado y su certificado se publican "
+        "en el `manifest-android.json` externo y se verifican con apksigner. "
+        "No se incrusta aquí el hash ni el tamaño final de la propia APK, "
+        "para evitar una referencia circular.\n\n"
+        "## Integridad y rutas\n\n"
+        "`assets/licenses/MANIFEST.sha256` usa rutas exactas relativas a la raíz "
+        "del ZIP y cubre todos los archivos del payload excepto ese manifiesto. "
+        "Su propio hash queda cubierto por la firma y el SHA-256 externo del APK. "
+        "No hay rutas relativas al árbol privado de fuentes ni referencias a "
+        "herramientas que no se distribuyen.\n\n"
+        "## Bibliotecas y ejecutables nativos\n\n"
+        "Los tamaños y hashes se calculan de los miembros realmente empaquetados.\n\n"
+        "| Entrada APK | Bytes | SHA-256 |\n| --- | ---: | --- |\n"
+        + native_rows + "\n\n## Avisos y documentación incluidos\n\n"
+        + notices + "\n\n## Fuentes comprimidas incluidas\n\n" + sources + "\n\n"
+        "Las recetas y los hashes correspondientes están en "
+        "`assets/toolchain/SOURCES/SOURCES.md` cuando se incluye el toolchain. "
+        "Las versiones, procedencia y obligaciones se documentan en los avisos "
+        "listados; este inventario de contenido no sustituye esa revisión.\n"
+    )
+    data[inventory_name] = text.encode("utf-8")
+    data[checksums_name] = (
+        "# SHA-256 de archivos del payload; rutas relativas a la raíz del APK.\n"
+        "# Excluye este manifiesto y META-INF/ (firmas).\n"
+        + "".join(f"{hashlib.sha256(data[name]).hexdigest()}  {name}\n"
+                  for name in sorted(payload) if name != checksums_name)
+    ).encode("utf-8")
+    output = apk.with_name(apk.stem + "-inventory.apk")
+    if output.exists():
+        raise base.BuildError(f"inventory output already exists: {output}")
+    written = set()
+    with zipfile.ZipFile(output, "w") as archive:
+        for info in infos:
+            archive.writestr(info, data.get(info.filename, b""), compresslevel=9)
+            written.add(info.filename)
+        for name in (inventory_name, checksums_name):
+            if name not in written:
+                archive.writestr(name, data[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    return output
+
+
+def write_update_manifest(output: Path, version_name: str, version_code: int,
+                          abis: tuple[str, ...], signature: str, schemes: list[str]) -> Path:
+    """Write the metadata required by GithubReleases next to the signed APK."""
+    if version_code <= 0 or not re.fullmatch(r"[0-9a-fA-F]{64}", signature):
+        raise base.BuildError("update manifest requires a positive versionCode and full certificate SHA-256")
+    manifest = {
+        "schema": 1,
+        "versionCode": version_code,
+        "versionName": version_name,
+        "applicationId": base.PACKAGE,
+        "apk": output.name,
+        "sha256": base.sha256_file(output),
+        "signature": signature.lower(),
+        "size": output.stat().st_size,
+        "abi": list(abis),
+        "signatureSchemes": schemes,
+        "generator": "tools/make_android_public.py",
+        "generatedAt": datetime.datetime.now(datetime.timezone.utc)
+            .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    }
+    path = output.parent / "manifest-android.json"
+    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
 
 
 def build(args: argparse.Namespace) -> int:
@@ -211,6 +312,7 @@ def build(args: argparse.Namespace) -> int:
     dex = base.make_dex(java_exe, d8_jar, android_jar, BUILD, classes_jar)
     unsigned = BUILD / "unsigned.apk"
     package_apk(base_apk, dex, runtime, probe, extras, unsigned)
+    unsigned = finalize_payload_inventory(unsigned, version_name, version_code, abis)
     aligned = BUILD / "aligned.apk"
     base.run([zipalign, "-p", "-f", "4", unsigned, aligned])
     password_file = base.ensure_keystore(keytool, None)
@@ -220,11 +322,14 @@ def build(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     output = out / signed.name
     shutil.copy2(signed, output)
+    base.verify_badging(aapt2, output, version_name, version_code, abis)
+    manifest_path = write_update_manifest(output, version_name, version_code, abis, signature, schemes)
     print("")
     print(f"Public APK: {output}")
     print(f"size:       {output.stat().st_size} bytes")
     print(f"sha256:     {base.sha256_file(output)}")
     print(f"signature:  {signature} ({', '.join(schemes)})")
+    print(f"manifest:   {manifest_path}")
     return 0
 
 

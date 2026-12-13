@@ -4,38 +4,41 @@
 
 Port nativo para Windows y Android de **K-On! Hōkago Live!!** (PSP), hecho por
 recompilación estática: el código del juego original se traduce a C++ y se
-compila en el dispositivo del jugador. Las opciones avanzadas de PC pertenecen a la versión Windows.
+compila en el dispositivo del jugador. En Windows incluye gráficos Vulkan, FPS
+altos y resoluciones de PC; en Android funciona con compilación en el propio
+teléfono (ARM64).
 
 **Este proyecto no incluye el juego.** Ni sus datos ni su código: todo se crea
 en tu dispositivo a partir de tu propia ISO, igual que Ship of Harkinian o los
 "Recomp" de N64.
 
-*English: native Windows and Android port of K-On! Houkago Live!! (PSP).
-Bring your own ISO. Android arm64 0.2.0 is a beta with on-device preparation,
-performance limitations and fewer settings than the Windows version.*
+*English: native Windows and Android port of K-On! Houkago Live!! (PSP) by
+static recompilation. No game data or code is included: bring your own ISO
+(Japanese ULJM05709 or any valid English fan translation patch — custom
+installer or xdelta — that keeps the original executable and sound bank).
+Updates install themselves from this repository's releases.*
 
-Versión propuesta: **0.2.0 beta**. Windows y Android tienen paquetes distintos.
-Consulta las [notas beta](docs/RELEASE_NOTES_0.2.0.md).
+Versión actual: **0.3.0 beta**. Notas completas en
+[docs/RELEASE_0.3.0.md](docs/RELEASE_0.3.0.md) e historial en
+[docs/CHANGELOG.md](docs/CHANGELOG.md).
 
-## Android arm64 — beta 0.2.0
+## Descargar y jugar en Android (ARM64)
 
-Descarga `KOn-Houkago-Live-Recompiled-0.2.0-android.apk` desde la
-[release v0.2.0](../../releases/tag/v0.2.0) cuando esté publicada.
-Instala la APK, selecciona tu propia ISO mediante el selector de archivos de
-Android (SAF), pulsa «Preparar juego» y, al finalizar, «Jugar».
-El proceso genera y compila localmente el módulo necesario para jugar,
-sin requerir un PC ni importar un archivo `game.kon`.
-No compartas la ISO ni el módulo generado.
+1. Descarga `KOn-Houkago-Live-Recompiled-0.3.0-android.apk` desde la
+   [última release](../../releases/latest) e instálala (si ya tenías 0.2.0,
+   instálala encima sin desinstalar para conservar tus datos y partidas).
+2. Pulsa **Elegir ISO…** y selecciona tu propia ISO (japonesa ULJM05709 o
+   traducción inglesa, tanto instalador como parche xdelta).
+3. Pulsa **Preparar juego en el teléfono…** para traducir y compilar el módulo
+   localmente en el dispositivo (tarda unos minutos y funciona en segundo plano;
+   solo se hace una vez o tras actualizar). Como alternativa puedes importar un
+   `game.kon` generado en tu PC con esa misma ISO.
+4. Pulsa **Jugar**. No compartas tu ISO ni el módulo generado.
 
-El equipo técnico estima 20–40 minutos de preparación y aproximadamente 1 GB
-libre; son estimaciones, no medidas verificadas en el S24 por el publicador.
-
-El usuario comunicó que la candidata anterior funciona en su Samsung Galaxy S24,
-con rendimiento mejorable. Faltan opciones/mejoras de PC en los ajustes Android.
-Ese comentario no verifica la futura build corregida: requiere un nuevo test.
-No se han acreditado aquí métricas de rendimiento, audio correcto, una partida
-completa ni funcionamiento en otros dispositivos. Solo se ofrece `arm64-v8a`.
-Consulta [instalación y compatibilidad](docs/INSTALACION_COMPATIBILIDAD_0.2.md).
+Estado Android 0.3.0: beta (`arm64-v8a`, renderizador CPU, audio AAudio de baja
+latencia, controles táctiles de alto contraste y mandos físicos). El rendimiento
+3D en móvil está limitado por CPU en esta versión; consulta
+[docs/RELEASE_0.3.0.md](docs/RELEASE_0.3.0.md) y [docs/ANDROID.md](docs/ANDROID.md).
 
 ## Descargar y jugar en Windows
 
@@ -45,9 +48,9 @@ Consulta [instalación y compatibilidad](docs/INSTALACION_COMPATIBILIDAD_0.2.md)
    instalado): se puede mover o copiar entera.
 2. Abre `K-On Houkago Live Recompiled.exe`.
 3. La primera vez te pide tu ISO (o arrástrala encima del .exe). Vale la
-   japonesa original (ULJM05709) o la traducción inglesa *K-ON! Houkago
-   Live!! / After School Live!!*. Con las dos se puede cambiar el idioma en
-   Ajustes (fila «Video»).
+   japonesa original (ULJM05709) o cualquier variante válida de la traducción
+   inglesa *K-ON! Houkago Live!! / After School Live!!* (instalador o parche
+   xdelta). Con las dos se puede cambiar el idioma en Ajustes (fila «Video»).
 4. Después prepara el juego para tu PC: traduce y compila su código. Tarda
    unos minutos y solo pasa la primera vez y tras cada actualización.
 5. A partir de ahí, abrir el .exe abre el juego directamente.
@@ -58,7 +61,7 @@ conservan). `updates=0` en `config/settings.ini` lo desactiva.
 
 Requisitos: Windows 10 u 11 de 64 bits, una GPU con Vulkan y unos 4 GB libres.
 
-## Qué incluye (Windows)
+## Qué incluye
 
 - 30, 60, 120 y 165 FPS reales con la lógica a la velocidad original, y
   resolución interna hasta 1088p; interfaz 2D nítida (las texturas 3D siguen a
@@ -75,7 +78,7 @@ Estado: beta. Probado en AMD Radeon 780M y, en pruebas puntuales, NVIDIA RTX
 5050; la revisión final de NVIDIA está pendiente. Intel no se ha probado. Ver
 el [roadmap](docs/ROADMAP.md) para lo comprobado y lo pendiente.
 
-## Mandos y teclado (Windows)
+## Mandos y teclado
 
 Teclado: flechas, Z (✕), X (○), A (□), S (△), Q/W (L/R), Intro (START),
 Retroceso (SELECT). F1: ayuda. F3: mostrar/ocultar FPS. F8: jugar online.
@@ -95,7 +98,7 @@ como `circle=K` o `cross=A`.
 
 - [Guía completa de controles](docs/CONTROLES.md)
 
-## Jugar online (Windows)
+## Jugar online
 
 Pulsa **F8** dentro del juego para abrir «Jugar online».
 
@@ -118,7 +121,7 @@ IP pública (CG-NAT), la ventana lo indica y ofrece alternativas:
   con el nombre de esa VPN.
 - **Abrir el puerto a mano:** el TCP 41700 en el router.
 
-## Discord (Windows)
+## Discord
 
 Con Discord abierto en el PC, tu estado muestra que juegas a K-On! Houkago
 Live!!, la canción que tocas, la parte, si estás en solitario o con la banda,
@@ -126,13 +129,13 @@ y los resultados. No hay que configurar nada. Para desactivarlo: `discord=0`
 en `config/settings.ini`. En Discord tiene que estar activado *Ajustes de
 usuario → Privacidad de actividad → Compartir tu actividad detectada*.
 
-## Latencia de audio (Windows)
+## Latencia de audio
 
 El sonido sale con unos 46 ms de búfer. Si se oyen cortes, sube
 `audio_block_ms` en `config/settings.ini` (por ejemplo `audio_block_ms=46`);
 para menos latencia, `audio_block_ms=12`.
 
-## Mods (Windows)
+## Mods
 
 Cada mod es una carpeta dentro de `mods/` junto al juego:
 
@@ -146,7 +149,7 @@ Cada mod es una carpeta dentro de `mods/` junto al juego:
 Las carpetas se aplican por orden de nombre y la última gana (usa prefijos:
 `10-...`, `20-...`). Para desactivar un mod, pon `-` delante de su nombre.
 
-## Problemas (Windows)
+## Problemas
 
 - Si el juego se cuelga, deja `ultimo_fallo.txt` en su carpeta: adjúntalo en
   un [issue](../../issues).
@@ -190,9 +193,13 @@ en [docs/PUBLICACION.md](docs/PUBLICACION.md).
 
 ## Licencia
 
-El código propio del port usa [MIT](LICENSE). Los componentes de terceros conservan sus licencias y avisos respectivos; MIT no sustituye GPL/LGPL ni otras obligaciones.
+El código propio del port usa la [licencia MIT](LICENSE). Los componentes de
+terceros conservan sus licencias y avisos respectivos (`licenses/android/` y
+`licenses/pspdecrypt/`); MIT no sustituye GPL/LGPL ni otras obligaciones.
 Componentes de terceros: PSPRecomp (MIT), zig (MIT), CPython (PSF), FFmpeg
-(LGPL), pspdecrypt (GPLv3). Los paquetes de Windows y la APK incluyen el binario de `pspdecrypt`; su código fuente completo (commit c156627, SHA-256 5c371659…) está en `licenses/pspdecrypt/source/`.
+(LGPL), LLVM/Clang y Android NDK (Apache-2.0 WITH LLVM-exception), pspdecrypt
+(GPLv3). Los paquetes de Windows y la APK incluyen el binario de `pspdecrypt`;
+su código fuente completo (commit `c156627`) está en `licenses/pspdecrypt/source/`.
 
 K-On! y Houkago Live!! son marcas y obras de sus respectivos propietarios.
 Este es un proyecto de aficionados sin relación con ellos y no incluye ningún

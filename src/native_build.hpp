@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "kon_version.h"
+#include "native_build_policy.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -135,6 +136,7 @@ private:
         static const std::wstring flags=L"-target x86_64-windows-gnu -O2 -DNDEBUG -std=c++20 -fno-sanitize=undefined -g0";
         std::string headers;for(const auto& e:std::filesystem::recursive_directory_iterator(kit()/"include"))if(e.is_regular_file())headers+=sha256_of_file(e.path());
         headers+=read_text_or_empty(kit()/"zig"/"version.txt");headers+=sha256_of_file(corpus/"generated_units.hpp");
+        headers.append(flags.begin(),flags.end());
         const auto header_key=sha256_bytes(headers.data(),headers.size());
         const auto obj=cache()/"obj";std::filesystem::create_directories(obj);
         struct Job{std::filesystem::path source,object,key_file;std::string key;};
@@ -151,7 +153,9 @@ private:
         else{
             std::cout<<"  Compilando el juego ("<<todo.size()<<" partes; la primera vez tarda varios minutos)...\n"<<std::flush;
             std::atomic<std::size_t> next=0,done=0;std::atomic<bool> failed=false;std::mutex print;
-            const unsigned workers=std::max(1u,std::min<unsigned>(std::thread::hardware_concurrency(),unsigned(todo.size())));
+            MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+            const auto available=GlobalMemoryStatusEx(&memory)?memory.ullAvailPhys:0;
+            const unsigned workers=native_build_workers(std::thread::hardware_concurrency(),todo.size(),available);
             std::vector<std::thread> pool;
             for(unsigned w=0;w<workers;++w)pool.emplace_back([&]{
                 for(std::size_t i;!failed && (i=next++)<todo.size();){
