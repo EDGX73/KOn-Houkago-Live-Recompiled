@@ -41,6 +41,11 @@ int main(){try{
     // AAudio warm-up: INVALID_STATE before the first valid mark is expected and
     // must not be counted; every other timestamp error still is.
     kon::platform::TimestampGate gate;
+    using kon::platform::timestamp_base;
+    require(timestamp_base(0,2048,512)==1536,"Initial stream anchor");
+    require(timestamp_base(1536,4096,2560)==1536,"Resume counted the old offset twice");
+    require(timestamp_base(4096,4608,128)==4480,"Reopened stream anchor");
+    require(timestamp_base(4096,4608,4800)==4096,"Position ahead of submission underflowed");
     require(!gate.accept(kon::platform::kTimestampInvalidState,-1) && !gate.seen && gate.failures==0 && gate.invalid_state_ignored,"Expected INVALID_STATE warm-up was counted as a clock failure");
     require(!gate.accept(-895,-1) && gate.failures==1,"A real timestamp error was not counted");
     require(gate.accept(0,0) && gate.seen,"The first valid timestamp was rejected");

@@ -1,6 +1,7 @@
-// Executable icon (tools/make_icon.py) and version information (kon_version.h).
+// Executable icon (tools/make_icon.py), manifest (Common Controls v6 + DPI) and version information.
 #include "kon_version.h"
 1 ICON "../assets/branding/icon.ico"
+1 24 "app.manifest"
 1 VERSIONINFO
 FILEVERSION KON_VERSION_MAJOR,KON_VERSION_MINOR,KON_VERSION_PATCH,0
 PRODUCTVERSION KON_VERSION_MAJOR,KON_VERSION_MINOR,KON_VERSION_PATCH,0

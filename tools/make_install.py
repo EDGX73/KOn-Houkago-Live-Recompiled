@@ -73,7 +73,7 @@ def main():
         'K-On! Houkago Live!! Recompiled - para Windows\r\n\r\n'
         'Abre "Jugar.cmd" (o el .exe con doble clic). La primera vez que uses el modo\r\n'
         'local (multijugador por la red), Windows puede pedir permiso al Cortafuegos.\r\n'
-        'FPS, resolucion, pantalla completa e idioma: Ajustes > fila "Video".\r\n'
+        'FPS, resolucion, pantalla completa e idioma: config\\settings.ini o el lanzador.\r\n'
         'Partidas guardadas: carpeta userdata. Registro: analysis\\native_interactive_*.log\r\n\r\n'
         + '\r\n\r\n'.join('## ' + s.strip().replace('\n', '\r\n') for s in keep) + '\r\n', encoding='utf-8')
     print(f'Installed in {out}')

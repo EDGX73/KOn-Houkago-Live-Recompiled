@@ -78,6 +78,8 @@ public final class SettingsSelectionTest {
                 "no discs leaves language untouched");
         check(SettingsSelection.choose(true, "ja", -1, 30).fps == 30,
                 "missing fps keeps current");
+        check(SettingsSelection.choose(true, "ja", 120, 60).fps == 120,
+                "120 fps supported");
         check(SettingsSelection.normalFps(45, 60) == 60, "invalid fps keeps current");
 
         // Source contract for the 020920 cause: unique ids and checked via group.

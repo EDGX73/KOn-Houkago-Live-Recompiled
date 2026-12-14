@@ -63,17 +63,21 @@ public:
         if(!blocking && !c.queue.empty())return {busy};const auto previous=mixer_.submit(channel,source,now_us());return {c.frames,blocking?previous:0u};
     }
     void poll(){std::lock_guard lock(mutex_);check_failure();}
+    void set_paused(bool paused){paused_.store(paused,std::memory_order_release);}
     bool completed(unsigned channel,std::uint32_t token){std::lock_guard lock(mutex_);check_failure();return channel<8 && mixer_.channels[channel].completed>=token;}
     bool has_pending()const{std::lock_guard lock(mutex_);check_failure();return mixer_.pending();}
     std::uint32_t rest_frames(unsigned channel){std::lock_guard lock(mutex_);check_failure();if(channel>=8)return invalid_channel;if(!mixer_.channels[channel].reserved)return not_reserved;return mixer_.remaining(channel);}
     Diagnostics diagnostics(unsigned channel)const{std::lock_guard lock(mutex_);check_failure();return mixer_.diagnostics(channel);}
 private:
-    mutable std::mutex mutex_;NativeAudioMixer mixer_;platform::PcmOutput device_;std::thread worker_;std::atomic<bool> stopping_{false};std::exception_ptr failure_;std::atomic<std::uint64_t> underruns_{0};
+    mutable std::mutex mutex_;NativeAudioMixer mixer_;platform::PcmOutput device_;std::thread worker_;std::atomic<bool> stopping_{false},paused_{false};std::exception_ptr failure_;std::atomic<std::uint64_t> underruns_{0};
     static std::uint64_t now_us(){return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
     static bool valid_frames(unsigned n){return n>0 && n<=65472 && !(n&63u);}
     void check_failure()const{if(failure_)std::rethrow_exception(failure_);}
     std::uint32_t volume(unsigned channel,int left,int right){if(channel>=8)return invalid_channel;if(left>0xFFFF || right>0xFFFF)return 0x8026000Bu;auto& c=mixer_.channels[channel];if(!c.reserved)return not_reserved;if(left>=0)c.left=left;if(right>=0)c.right=right;return 0;}
     void run(){
+#ifdef _WIN32
+        platform::AudioThreadPriority audio_priority;
+#endif
         std::vector<std::int16_t> silence;
         // A transient device error must not end the game: warn (at most once per
         // second), clamp the clock and keep the worker alive. The outer catch is
@@ -100,8 +104,16 @@ private:
             NativeWait wait;const unsigned block=block_frames();std::vector<std::int16_t> staging(block*2u,0);
             // Prime two host blocks (output latency ~2 blocks: 46 ms at 1024
             // frames); original PCM keeps its exact sample order.
-            send(staging);send(staging);std::uint64_t timeline=2u*block,steps=0;unsigned cursor=0;const auto start=now_us();
+            send(staging);send(staging);std::uint64_t timeline=2u*block,steps=0;unsigned cursor=0;auto start=now_us();
             while(!stopping_.load()){
+                if(paused_.load(std::memory_order_acquire)){
+                    device_.set_paused(true);
+                    const auto pause_begin=now_us();
+                    while(paused_.load(std::memory_order_acquire) && !stopping_.load())wait.wait_for(10000);
+                    start+=now_us()-pause_begin;
+                    if(!stopping_.load())device_.set_paused(false);
+                    continue;
+                }
                 retire();playback();const auto next=start+(steps+1u)*64000000ull/44100u;const auto now=now_us();
                 if(now<next){wait.wait_for(std::min<std::uint64_t>(next-now,1000u));continue;}
                 {std::lock_guard lock(mutex_);mixer_.mix(std::span(staging).subspan(cursor*2u,128u),timeline+cursor,now);}

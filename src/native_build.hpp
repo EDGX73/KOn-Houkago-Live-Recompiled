@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -85,45 +86,54 @@ inline void embed_resources(const std::filesystem::path& res,const std::filesyst
 }
 
 struct GameBuild {
+    using BuildProgress = std::function<void(const std::string& phase,unsigned percent)>;
     std::filesystem::path root;
     std::filesystem::path kit()const{return root/"recomp";}
     std::filesystem::path cache()const{return root/"recomp_cache";}
     std::filesystem::path game()const{return root/"bin"/"K-On Houkago Live Recompiled (juego).exe";}
     std::filesystem::path elf()const{return root/"analysis"/"executables"/"pkon.elf";}
     std::filesystem::path log()const{return cache()/"compilacion.log";}
+    bool has_toolkit()const{return std::filesystem::is_regular_file(kit()/"zig"/"zig.exe");}
     // The package's identity (written by tools/make_release.py): when it differs
     // from the one the game was built with, something has to be rebuilt.
     std::string kit_id()const{return read_text_or_empty(kit()/"kit_id.txt");}
     bool up_to_date()const{
         return std::filesystem::is_regular_file(game()) && !kit_id().empty() && read_text_or_empty(cache()/"built_with.txt")==kit_id();
     }
-    void build(){
-        if(!std::filesystem::is_regular_file(kit()/"zig"/"zig.exe"))throw std::runtime_error("Falta la carpeta recomp junto al juego (vuelve a descomprimir el paquete)");
+    void build(BuildProgress progress={}){
+        if(!has_toolkit())throw std::runtime_error("Falta la carpeta recomp junto al juego (vuelve a descomprimir el paquete)");
         std::filesystem::create_directories(cache());
         write_text(log(),"K-On! Houkago Live!! Recompiled " KON_VERSION_STRING "\n");
         // zig keeps its caches inside the installation folder too.
         SetEnvironmentVariableW(L"ZIG_GLOBAL_CACHE_DIR",(cache()/"zig-global").wstring().c_str());
         SetEnvironmentVariableW(L"ZIG_LOCAL_CACHE_DIR",(cache()/"zig-local").wstring().c_str());
-        const auto corpus=generate();
-        const auto objects=compile(corpus);
-        link(objects);
+        const auto corpus=generate(progress);
+        const auto objects=compile(corpus,progress);
+        link(objects,progress);
         write_text(cache()/"built_with.txt",kit_id());
+        if(progress)progress("Juego preparado.",100);
     }
 private:
     // 1. Translation: regenerated when the disc, the translator or the patch changes.
-    std::filesystem::path generate(){
+    std::filesystem::path generate(const BuildProgress& progress){
         const auto corpus=cache()/"corpus";
         std::string identity=sha256_of_file(elf())+" "+sha256_of_file(kit()/"psp_recomp.exe");
         for(const auto& e:std::filesystem::directory_iterator(kit()/"patches"))if(e.path().extension()==".py")identity+=" "+e.path().filename().string()+"="+sha256_of_file(e.path());
-        if(std::filesystem::is_regular_file(corpus/"generated_registry.cpp") && read_text_or_empty(corpus/".identity")==identity){std::cout<<"  Traducción del juego: ya hecha.\n";return corpus;}
-        std::cout<<"  Traduciendo el código del juego a PC (1-3 minutos)...\n"<<std::flush;
+        if(std::filesystem::is_regular_file(corpus/"generated_registry.cpp") && read_text_or_empty(corpus/".identity")==identity){
+            if(progress)progress("Traducción del juego: ya hecha.",25);
+            else std::cout<<"  Traducción del juego: ya hecha.\n";
+            return corpus;
+        }
+        if(progress)progress("Traduciendo el código del juego a PC (1-3 minutos)...",8);
+        else std::cout<<"  Traduciendo el código del juego a PC (1-3 minutos)...\n"<<std::flush;
         const auto staging=cache()/"corpus.nuevo";std::filesystem::remove_all(staging);std::filesystem::create_directories(staging);
         SetEnvironmentVariableW(L"PSPRECOMP_PLAIN_AUTO",L"1");
         if(run_hidden(quoted(kit()/"psp_recomp.exe")+L" "+quoted(elf())+L" --auto "+quoted(staging)+L" 0x08804000 16384",root,log()))
             throw std::runtime_error("La traducción del juego ha fallado (mira recomp_cache\\compilacion.log)");
         if(read_text_or_empty(staging/"auto_codegen_report.json").find("\"import_wrappers\": 238")==std::string::npos)
             throw std::runtime_error("La traducción no es la esperada (mira recomp_cache\\compilacion.log)");
-        std::cout<<"  Aplicando el parche de FPS de PC...\n"<<std::flush;
+        if(progress)progress("Aplicando el parche de FPS de PC...",22);
+        else std::cout<<"  Aplicando el parche de FPS de PC...\n"<<std::flush;
         if(run_hidden(quoted(kit()/"python"/"python.exe")+L" -I "+quoted(kit()/"patches"/"apply_logic_rate_patch.py")+L" "+quoted(staging),root,log()))
             throw std::runtime_error("El parche de FPS ha fallado (mira recomp_cache\\compilacion.log)");
         write_text(staging/".identity",identity);
@@ -132,7 +142,7 @@ private:
     }
     // 2. Compilation: one object per unit, recompiled only when its source,
     // the runtime headers or the flags change.
-    std::vector<std::filesystem::path> compile(const std::filesystem::path& corpus){
+    std::vector<std::filesystem::path> compile(const std::filesystem::path& corpus,const BuildProgress& progress){
         static const std::wstring flags=L"-target x86_64-windows-gnu -O2 -DNDEBUG -std=c++20 -fno-sanitize=undefined -g0";
         std::string headers;for(const auto& e:std::filesystem::recursive_directory_iterator(kit()/"include"))if(e.is_regular_file())headers+=sha256_of_file(e.path());
         headers+=read_text_or_empty(kit()/"zig"/"version.txt");headers+=sha256_of_file(corpus/"generated_units.hpp");
@@ -149,9 +159,12 @@ private:
             all.push_back(job);
         }
         std::sort(all.begin(),all.end(),[](const Job& a,const Job& b){return a.object<b.object;});
-        if(todo.empty())std::cout<<"  Compilación: ya hecha.\n";
-        else{
-            std::cout<<"  Compilando el juego ("<<todo.size()<<" partes; la primera vez tarda varios minutos)...\n"<<std::flush;
+        if(todo.empty()){
+            if(progress)progress("Compilación: ya hecha.",92);
+            else std::cout<<"  Compilación: ya hecha.\n";
+        }else{
+            if(progress)progress("Compilando el juego (0 / "+std::to_string(todo.size())+")...",26);
+            else std::cout<<"  Compilando el juego ("<<todo.size()<<" partes; la primera vez tarda varios minutos)...\n"<<std::flush;
             std::atomic<std::size_t> next=0,done=0;std::atomic<bool> failed=false;std::mutex print;
             MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
             const auto available=GlobalMemoryStatusEx(&memory)?memory.ullAvailPhys:0;
@@ -163,19 +176,24 @@ private:
                     const auto command=quoted(kit()/"zig"/"zig.exe")+L" c++ "+flags+L" -I"+quoted(corpus)+L" -isystem "+quoted(kit()/"include")+L" -c "+quoted(job.source)+L" -o "+quoted(job.object);
                     if(run_hidden(command,root,log())){failed=true;break;}
                     write_text(job.key_file,job.key);
-                    const auto n=++done;std::lock_guard lock(print);std::cout<<"\r  "<<n*100/todo.size()<<" %   "<<std::flush;
+                    const auto n=++done;std::lock_guard lock(print);
+                    if(progress){
+                        const unsigned pct=26u+unsigned((n*66u)/todo.size());
+                        progress("Compilando el juego ("+std::to_string(n)+" / "+std::to_string(todo.size())+")...",pct);
+                    }else std::cout<<"\r  "<<n*100/todo.size()<<" %   "<<std::flush;
                 }
             });
             for(auto& t:pool)t.join();
-            std::cout<<"\n";
+            if(!progress)std::cout<<"\n";
             if(failed)throw std::runtime_error("La compilación ha fallado (mira recomp_cache\\compilacion.log)");
         }
         std::vector<std::filesystem::path> objects;for(const auto& j:all)objects.push_back(j.object);
         return objects;
     }
     // 3. Linking with the port's runtime (recomp/lib), then the icon.
-    void link(const std::vector<std::filesystem::path>& objects){
-        std::cout<<"  Montando el ejecutable...\n"<<std::flush;
+    void link(const std::vector<std::filesystem::path>& objects,const BuildProgress& progress){
+        if(progress)progress("Montando el ejecutable del juego...",95);
+        else std::cout<<"  Montando el ejecutable...\n"<<std::flush;
         std::filesystem::create_directories(game().parent_path());
         auto slash=[](std::filesystem::path p){auto s=p.generic_string();return "\""+s+"\"";};
         std::string rsp;for(const auto& o:objects)rsp+=slash(o)+"\n";

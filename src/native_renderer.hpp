@@ -19,7 +19,9 @@
 #include <stdexcept>
 #include <optional>
 #include "native_fixed_raster.hpp"
+#include "native_wait.hpp"
 #include <chrono>
+#include <memory>
 namespace kon {
 // Initial native drawing backend. Only exact supported operations are accepted;
 // other primitive/state combinations remain explicit incomplete-port stops.
@@ -215,6 +217,18 @@ private:
         if(render_thread_.joinable())return;
         render_thread_=std::thread([this]{
             auto last_fence_poll=std::chrono::steady_clock::now();
+#ifdef _WIN32
+            // libc++ on Windows rounds a timed condition wait down to whole
+            // milliseconds, so the 100 us wait below returned at once and the
+            // render thread spun on the fence for as long as the GPU worked
+            // (a whole core lost on 4-thread CPUs). A high-resolution timer
+            // sleeps for real; new commands are picked up within ~0.5 ms.
+            std::unique_ptr<NativeWait> idle_wait;
+            try{
+                idle_wait=std::make_unique<NativeWait>();
+                if(!idle_wait->high_resolution())idle_wait.reset();
+            }catch(const std::runtime_error&){}
+#endif
             for(;;){
                 Command command;
                 // Show a finished frame as soon as its GPU work is done; with
@@ -235,6 +249,14 @@ private:
                     }
                 }
                 {std::unique_lock lock(command_mutex_);
+#ifdef _WIN32
+                 if(pending_show_ && idle_wait && !render_stop_ && commands_.empty()){
+                     lock.unlock();
+                     try{idle_wait->wait_for(200);}
+                     catch(const std::runtime_error&){idle_wait.reset();}
+                     continue;
+                 }
+#endif
                  if(!render_stop_ && commands_.empty()){render_waiting_=true;command_ready_.wait_for(lock,std::chrono::microseconds(pending_show_?100:1000000),[this]{return render_stop_ || !commands_.empty();});render_waiting_=false;}
                  if(commands_.empty() && !render_stop_)continue;
                  if(commands_.empty())return;command=std::move(commands_.front());commands_.pop_front();render_busy_=true;}
@@ -1021,7 +1043,9 @@ private:
                 }
             }
         }
-        if(prepared_raster_enabled_){
+        const bool parallel_draw=work_area>=parallel_threshold_;
+        const bool use_prepared=prepared_raster_enabled_ || (parallel_draw && raster_triangles.size()>=2u);
+        if(use_prepared){
             auto& prepared=prepared_triangle_scratch_;prepared.clear();prepared.reserve(raster_triangles.size());
             for(const auto& triangle:raster_triangles){prepared.emplace_back();if(!prepare_triangle(triangle,prepared.back()))prepared.pop_back();}
         }
@@ -1068,10 +1092,10 @@ private:
             }else rasterize.template operator()<false,false>(triangle,strip_top,strip_bottom,result);
         };
         const auto draw_rows=[&](int strip_top,int strip_bottom,Stats& result){
-            if(prepared_raster_enabled_){for(const auto& triangle:prepared_triangle_scratch_)if(triangle.top<strip_bottom && triangle.bottom>strip_top)raster_one(triangle,strip_top,strip_bottom,result);}
+            if(use_prepared){for(const auto& triangle:prepared_triangle_scratch_)if(triangle.top<strip_bottom && triangle.bottom>strip_top)raster_one(triangle,strip_top,strip_bottom,result);}
             else {for(const auto& triangle:raster_triangles){PreparedTriangle prepared;if(prepare_triangle(triangle,prepared))raster_one(prepared,strip_top,strip_bottom,result);}}
         };
-        if(work_area>=parallel_threshold_){
+        if(parallel_draw){
             const auto lanes=raster_pool_.lanes();
             const auto first_row=balanced_rows_?work_top:top,last_row=balanced_rows_?work_bottom:bottom;
             // Partition only rows intersecting the validated geometry. Workers

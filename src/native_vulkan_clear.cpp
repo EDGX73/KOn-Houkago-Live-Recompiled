@@ -19,11 +19,17 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 #include <limits>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 namespace kon {
 namespace {
+std::filesystem::path& vk_pipeline_cache_file(){static std::filesystem::path p;return p;}
 void checked(VkResult result,const char* operation){
     if(result!=VK_SUCCESS)throw std::runtime_error(std::string(operation)+" VkResult="+std::to_string(result));
 }
@@ -57,7 +63,11 @@ struct NativeVulkanClear::Impl {
     VkInstance instance=nullptr;VkDevice device=nullptr;VkQueue queue=nullptr;
     VkBuffer buffer=nullptr,raster_buffer=nullptr;VkDeviceMemory memory=nullptr,raster_memory=nullptr;
     VkCommandPool pool=nullptr;VkCommandBuffer command=nullptr;VkFence fence=nullptr;
-    VkShaderModule raster_shader=nullptr;VkPipeline raster_pipeline=nullptr,raster_blocks_pipeline=nullptr,raster_samples_pipeline=nullptr,raster_blocks3_pipeline=nullptr;std::uint64_t completed_raster=0;bool precise_raster=false;
+    VkShaderModule raster_shader=nullptr,raster_fast_shader=nullptr;
+    VkPipeline raster_pipeline=nullptr,raster_blocks_pipeline=nullptr,raster_samples_pipeline=nullptr,raster_blocks3_pipeline=nullptr;
+    std::array<VkPipeline,6> fast_pipelines{};
+    VkPipelineCache pipeline_cache=VK_NULL_HANDLE;
+    std::uint64_t completed_raster=0;bool precise_raster=false,fast_raster=false,uma_shared=false;
     VkShaderModule triangle_shader=nullptr;VkPipeline triangle_pipeline=nullptr;std::uint64_t completed_triangles=0;
     VkShaderModule shader=nullptr;VkDescriptorSetLayout descriptor_layout=nullptr;
     VkPipelineLayout pipeline_layout=nullptr;VkPipeline pipeline=nullptr;
@@ -119,6 +129,8 @@ struct NativeVulkanClear::Impl {
     FN(vkDestroyFence);FN(vkUnmapMemory);FN(vkDestroyShaderModule);
     FN(vkDestroyDescriptorSetLayout);FN(vkDestroyPipelineLayout);
     FN(vkDestroyPipeline);FN(vkDestroyDescriptorPool);
+    FN(vkCreateShaderModule);FN(vkCreateComputePipelines);
+    FN(vkCreatePipelineCache);FN(vkDestroyPipelineCache);FN(vkGetPipelineCacheData);
     FN(vkResetCommandPool);FN(vkResetFences);FN(vkBeginCommandBuffer);
     FN(vkCmdPipelineBarrier);FN(vkCmdBindPipeline);FN(vkCmdBindDescriptorSets);
     FN(vkCmdCopyBuffer);FN(vkCmdPushConstants);FN(vkCmdDispatch);FN(vkEndCommandBuffer);
@@ -140,14 +152,17 @@ struct NativeVulkanClear::Impl {
             if(raster_blocks_pipeline && vkDestroyPipeline)vkDestroyPipeline(device,raster_blocks_pipeline,nullptr);
             if(raster_samples_pipeline && vkDestroyPipeline)vkDestroyPipeline(device,raster_samples_pipeline,nullptr);
             if(raster_blocks3_pipeline && vkDestroyPipeline)vkDestroyPipeline(device,raster_blocks3_pipeline,nullptr);
+            for(auto p:fast_pipelines)if(p && vkDestroyPipeline)vkDestroyPipeline(device,p,nullptr);
             if(raster_shader && vkDestroyShaderModule)vkDestroyShaderModule(device,raster_shader,nullptr);
+            if(raster_fast_shader && vkDestroyShaderModule)vkDestroyShaderModule(device,raster_fast_shader,nullptr);
             if(triangle_pipeline && vkDestroyPipeline)vkDestroyPipeline(device,triangle_pipeline,nullptr);
             if(triangle_shader && vkDestroyShaderModule)vkDestroyShaderModule(device,triangle_shader,nullptr);
             if(pipeline && vkDestroyPipeline)vkDestroyPipeline(device,pipeline,nullptr);
+            if(pipeline_cache && vkDestroyPipelineCache)vkDestroyPipelineCache(device,pipeline_cache,nullptr);
             if(pipeline_layout && vkDestroyPipelineLayout)vkDestroyPipelineLayout(device,pipeline_layout,nullptr);
             if(descriptor_layout && vkDestroyDescriptorSetLayout)vkDestroyDescriptorSetLayout(device,descriptor_layout,nullptr);
             if(shader && vkDestroyShaderModule)vkDestroyShaderModule(device,shader,nullptr);
-            if(raster_buffer && vkDestroyBuffer)vkDestroyBuffer(device,raster_buffer,nullptr);
+            if(raster_buffer && raster_buffer!=buffer && vkDestroyBuffer)vkDestroyBuffer(device,raster_buffer,nullptr);
             if(raster_memory && vkFreeMemory)vkFreeMemory(device,raster_memory,nullptr);
             if(buffer && vkDestroyBuffer)vkDestroyBuffer(device,buffer,nullptr);
             if(memory && vkFreeMemory)vkFreeMemory(device,memory,nullptr);
@@ -155,6 +170,84 @@ struct NativeVulkanClear::Impl {
         }
         if(instance && vkDestroyInstance)vkDestroyInstance(instance,nullptr);
         loader.close();
+    }
+    void load_pipeline_cache(){
+        if(!vkCreatePipelineCache)return;
+        std::vector<char> bytes;
+        const auto& path=vk_pipeline_cache_file();
+        if(!path.empty()){
+            std::ifstream in(path,std::ios::binary|std::ios::ate);
+            if(in){
+                const auto size=in.tellg();
+                if(size>0 && size<(32ll<<20)){bytes.resize(static_cast<std::size_t>(size));in.seekg(0);if(!in.read(bytes.data(),size))bytes.clear();}
+            }
+        }
+        VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        info.initialDataSize=bytes.size();info.pInitialData=bytes.empty()?nullptr:bytes.data();
+        if(vkCreatePipelineCache(device,&info,nullptr,&pipeline_cache)!=VK_SUCCESS)pipeline_cache=VK_NULL_HANDLE;
+    }
+    void save_pipeline_cache(){
+        if(!pipeline_cache || !vkGetPipelineCacheData)return;
+        const auto& path=vk_pipeline_cache_file();
+        if(path.empty())return;
+        std::size_t size=0;
+        if(vkGetPipelineCacheData(device,pipeline_cache,&size,nullptr)!=VK_SUCCESS || !size || size>(32u<<20))return;
+        std::vector<char> bytes(size);
+        if(vkGetPipelineCacheData(device,pipeline_cache,&size,bytes.data())!=VK_SUCCESS || !size)return;
+        std::error_code ec;
+        if(!path.parent_path().empty())std::filesystem::create_directories(path.parent_path(),ec);
+        auto tmp=path;tmp+=".tmp";
+        {std::ofstream out(tmp,std::ios::binary|std::ios::trunc);if(!out)return;out.write(bytes.data(),static_cast<std::streamsize>(size));out.flush();if(!out)return;}
+        std::filesystem::rename(tmp,path,ec);
+    }
+    VkPipeline create_compute(VkShaderModule module,const std::uint32_t* spec_value,const char* what){
+        const auto t0=std::chrono::steady_clock::now();
+        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        info.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;info.stage.module=module;info.stage.pName="main";
+        info.layout=pipeline_layout;
+        const VkSpecializationMapEntry entry_map{0,0,4};
+        VkSpecializationInfo special{1,&entry_map,4,spec_value};
+        if(spec_value)info.stage.pSpecializationInfo=&special;
+        VkPipeline created=VK_NULL_HANDLE;
+        checked(vkCreateComputePipelines(device,pipeline_cache,1,&info,nullptr,&created),what);
+        save_pipeline_cache();
+#ifdef __ANDROID__
+        const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count();
+        __android_log_print(ANDROID_LOG_INFO,"kon","vk_pipeline %s compiled in %lld ms",what,static_cast<long long>(ms));
+#else
+        (void)t0;
+#endif
+        return created;
+    }
+    VkPipeline ensure_clear_pipeline(){
+        if(pipeline)return pipeline;
+        if(!shader){VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=sizeof(native_clear_shader);info.pCode=native_clear_shader;checked(vkCreateShaderModule(device,&info,nullptr,&shader),"Create embedded own clear shader");}
+        pipeline=create_compute(shader,nullptr,"Compile persistent GPU clear pipeline");
+        return pipeline;
+    }
+    VkPipeline ensure_triangle_pipeline(){
+        if(triangle_pipeline)return triangle_pipeline;
+        if(!triangle_shader){VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=sizeof(native_triangle_shader);info.pCode=native_triangle_shader;checked(vkCreateShaderModule(device,&info,nullptr,&triangle_shader),"Create own flat triangle shader");}
+        triangle_pipeline=create_compute(triangle_shader,nullptr,"Compile native flat triangle pipeline");
+        return triangle_pipeline;
+    }
+    VkPipeline ensure_raster_exact_pipeline(unsigned variant=0){
+        if(!precise_raster)throw std::runtime_error("Exact native raster needs Vulkan shaderInt64 support");
+        if(!raster_shader){VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=sizeof(native_raster_shader);info.pCode=native_raster_shader;checked(vkCreateShaderModule(device,&info,nullptr,&raster_shader),"Create embedded own raster shader");}
+        if(variant==0){if(!raster_pipeline)raster_pipeline=create_compute(raster_shader,nullptr,"Create exact ordered raster pipeline");return raster_pipeline;}
+        if(variant==1){if(!raster_blocks_pipeline){const std::uint32_t v=1;raster_blocks_pipeline=create_compute(raster_shader,&v,"Create 4x block raster pipeline");}return raster_blocks_pipeline;}
+        if(variant==2){if(!raster_samples_pipeline){const std::uint32_t v=2;raster_samples_pipeline=create_compute(raster_shader,&v,"Create per-sample enlarged raster pipeline");}return raster_samples_pipeline;}
+        if(!raster_blocks3_pipeline){const std::uint32_t v=3;raster_blocks3_pipeline=create_compute(raster_shader,&v,"Create 3x block raster pipeline");}
+        return raster_blocks3_pipeline;
+    }
+    VkPipeline ensure_raster_fast_pipeline(unsigned mode){
+        if(fast_pipelines[mode])return fast_pipelines[mode];
+        if(!raster_fast_shader){VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=sizeof(native_raster_fast_shader);info.pCode=native_raster_fast_shader;checked(vkCreateShaderModule(device,&info,nullptr,&raster_fast_shader),"Create embedded fast raster shader");}
+        static constexpr const char* kNames[6]={"fast_1x","fast_hires","fast_blocks4","fast_blocks3","fast_util","fast_blocks2"};
+        const std::uint32_t v=mode;
+        fast_pipelines[mode]=create_compute(raster_fast_shader,&v,kNames[mode]);
+        return fast_pipelines[mode];
     }
     void initialize(){
         loader=platform::open_vulkan_loader();
@@ -241,11 +334,13 @@ struct NativeVulkanClear::Impl {
         const auto device_entry=[&](const char* symbol){auto result=get_device(device,symbol);if(!result)throw std::runtime_error(std::string("Missing Vulkan device entry ")+symbol);return result;};
 #define LOAD(n) n=reinterpret_cast<PFN_##n>(device_entry(#n))
         LOAD(vkDestroyDevice);LOAD(vkDeviceWaitIdle);LOAD(vkDestroyBuffer);LOAD(vkFreeMemory);LOAD(vkDestroyCommandPool);LOAD(vkDestroyFence);LOAD(vkUnmapMemory);LOAD(vkDestroyShaderModule);LOAD(vkDestroyDescriptorSetLayout);LOAD(vkDestroyPipelineLayout);LOAD(vkDestroyPipeline);LOAD(vkDestroyDescriptorPool);
+        LOAD(vkCreateShaderModule);LOAD(vkCreateComputePipelines);
+        LOAD(vkCreatePipelineCache);LOAD(vkDestroyPipelineCache);LOAD(vkGetPipelineCacheData);
         LOAD(vkResetCommandPool);LOAD(vkResetFences);LOAD(vkBeginCommandBuffer);LOAD(vkCmdPipelineBarrier);LOAD(vkCmdBindPipeline);LOAD(vkCmdBindDescriptorSets);LOAD(vkCmdCopyBuffer);LOAD(vkCmdPushConstants);LOAD(vkCmdDispatch);LOAD(vkEndCommandBuffer);LOAD(vkQueueSubmit);LOAD(vkWaitForFences);LOAD(vkGetFenceStatus);
         LOAD(vkCreateQueryPool);LOAD(vkDestroyQueryPool);LOAD(vkCmdResetQueryPool);LOAD(vkCmdWriteTimestamp);LOAD(vkGetQueryPoolResults);
 #undef LOAD
 #define LOCAL(n) const auto n=reinterpret_cast<PFN_##n>(device_entry(#n))
-        LOCAL(vkGetDeviceQueue);LOCAL(vkCreateBuffer);LOCAL(vkGetBufferMemoryRequirements);LOCAL(vkAllocateMemory);LOCAL(vkBindBufferMemory);LOCAL(vkCreateShaderModule);LOCAL(vkCreateDescriptorSetLayout);LOCAL(vkCreatePipelineLayout);LOCAL(vkCreateComputePipelines);LOCAL(vkCreateDescriptorPool);LOCAL(vkAllocateDescriptorSets);LOCAL(vkUpdateDescriptorSets);LOCAL(vkCreateCommandPool);LOCAL(vkAllocateCommandBuffers);LOCAL(vkCreateFence);LOCAL(vkMapMemory);
+        LOCAL(vkGetDeviceQueue);LOCAL(vkCreateBuffer);LOCAL(vkGetBufferMemoryRequirements);LOCAL(vkAllocateMemory);LOCAL(vkBindBufferMemory);LOCAL(vkCreateDescriptorSetLayout);LOCAL(vkCreatePipelineLayout);LOCAL(vkCreateDescriptorPool);LOCAL(vkAllocateDescriptorSets);LOCAL(vkUpdateDescriptorSets);LOCAL(vkCreateCommandPool);LOCAL(vkAllocateCommandBuffers);LOCAL(vkCreateFence);LOCAL(vkMapMemory);
 #undef LOCAL
         vkGetDeviceQueue(device,queue_family,0,&queue);
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};buffer_info.size=capacity*4u;buffer_info.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;buffer_info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
@@ -264,9 +359,30 @@ struct NativeVulkanClear::Impl {
         }
         if(memory_type==~0u)throw std::runtime_error("No coherent clear buffer memory");
         allocation_flags=memory_properties.memoryTypes[memory_type].propertyFlags;
+#ifdef __ANDROID__
+        {
+            std::string mtypes;
+            for(unsigned n=0;n<memory_properties.memoryTypeCount;++n){
+                char buf[32];std::snprintf(buf,sizeof(buf),"%u:0x%x ",n,memory_properties.memoryTypes[n].propertyFlags);
+                mtypes+=buf;
+            }
+            __android_log_print(ANDROID_LOG_INFO,"kon","vk_init adapter=%s api=%u.%u int64=%d maxSBO=%u tsBits=%u chosenMem=%u(0x%x) types=[%s]",
+                name.c_str(),VK_VERSION_MAJOR(selected_properties.apiVersion),VK_VERSION_MINOR(selected_properties.apiVersion),
+                precise_raster?1:0,limits.maxStorageBufferRange,timestamp_bits,memory_type,allocation_flags,mtypes.c_str());
+        }
+#endif
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=requirements.size;allocation.memoryTypeIndex=memory_type;
         checked(vkAllocateMemory(device,&allocation,nullptr,&memory),"Allocate persistent clear storage");checked(vkBindBufferMemory(device,buffer,memory,0),"Bind persistent clear storage");
-        if(precise_raster){
+#ifdef __ANDROID__
+        // Unified-memory mobile GPUs (e.g. Adreno DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED)
+        // can shade directly in the mapped buffer without allocating a duplicate 344 MiB buffer or copying.
+        uma_shared=((allocation_flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0) && !std::getenv("KON_NO_UMA_ZERO_COPY");
+#else
+        uma_shared=false;
+#endif
+        if(uma_shared){
+            raster_buffer=buffer;
+        }else{
             checked(vkCreateBuffer(device,&buffer_info,nullptr,&raster_buffer),"Create device-local raster storage");
             VkMemoryRequirements gpu_requirements{};vkGetBufferMemoryRequirements(device,raster_buffer,&gpu_requirements);
             unsigned gpu_type=~0u;for(unsigned n=0;n<memory_properties.memoryTypeCount;++n)if((gpu_requirements.memoryTypeBits&(1u<<n)) && (memory_properties.memoryTypes[n].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){gpu_type=n;break;}
@@ -274,37 +390,20 @@ struct NativeVulkanClear::Impl {
             VkMemoryAllocateInfo gpu_allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};gpu_allocation.allocationSize=gpu_requirements.size;gpu_allocation.memoryTypeIndex=gpu_type;
             checked(vkAllocateMemory(device,&gpu_allocation,nullptr,&raster_memory),"Allocate device-local raster memory");checked(vkBindBufferMemory(device,raster_buffer,raster_memory,0),"Bind device-local raster storage");
         }
-        VkShaderModuleCreateInfo shader_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};shader_info.codeSize=sizeof(native_clear_shader);shader_info.pCode=native_clear_shader;
-        checked(vkCreateShaderModule(device,&shader_info,nullptr,&shader),"Create embedded own clear shader");
         // Three working-storage chunks plus the host-visible scanout buffer.
         std::array<VkDescriptorSetLayoutBinding,4> bindings{};for(unsigned n=0;n<4;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
         VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor_info.bindingCount=4;descriptor_info.pBindings=bindings.data();
         checked(vkCreateDescriptorSetLayout(device,&descriptor_info,nullptr,&descriptor_layout),"Create clear binding layout");
         VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,48};VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout_info.setLayoutCount=1;layout_info.pSetLayouts=&descriptor_layout;layout_info.pushConstantRangeCount=1;layout_info.pPushConstantRanges=&push;
         checked(vkCreatePipelineLayout(device,&layout_info,nullptr,&pipeline_layout),"Create clear parameter layout");
-        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};pipeline_info.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;pipeline_info.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;pipeline_info.stage.module=shader;pipeline_info.stage.pName="main";pipeline_info.layout=pipeline_layout;
-        checked(vkCreateComputePipelines(device,nullptr,1,&pipeline_info,nullptr,&pipeline),"Compile persistent GPU clear pipeline");
-        shader_info.codeSize=sizeof(native_triangle_shader);shader_info.pCode=native_triangle_shader;
-        checked(vkCreateShaderModule(device,&shader_info,nullptr,&triangle_shader),"Create own flat triangle shader");
-        pipeline_info.stage.module=triangle_shader;
-        checked(vkCreateComputePipelines(device,nullptr,1,&pipeline_info,nullptr,&triangle_pipeline),"Compile native flat triangle pipeline");
-        if(precise_raster){
-            VkShaderModuleCreateInfo raster_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};raster_info.codeSize=sizeof(native_raster_shader);raster_info.pCode=native_raster_shader;
-            checked(vkCreateShaderModule(device,&raster_info,nullptr,&raster_shader),"Create embedded own raster shader");
-            auto raster_create=pipeline_info;raster_create.stage.module=raster_shader;
-            checked(vkCreateComputePipelines(device,nullptr,1,&raster_create,nullptr,&raster_pipeline),"Create exact ordered raster pipeline");
-            // The 4x block pass alone (specialization constant 0 = 1): a smaller program.
-            const std::uint32_t blocks_only=1;const VkSpecializationMapEntry entry_map{0,0,4};
-            VkSpecializationInfo special{1,&entry_map,4,&blocks_only};raster_create.stage.pSpecializationInfo=&special;
-            checked(vkCreateComputePipelines(device,nullptr,1,&raster_create,nullptr,&raster_blocks_pipeline),"Create 4x block raster pipeline");
-            const std::uint32_t samples_only=2;special.pData=&samples_only;
-            checked(vkCreateComputePipelines(device,nullptr,1,&raster_create,nullptr,&raster_samples_pipeline),"Create per-sample enlarged raster pipeline");
-            const std::uint32_t blocks3=3;special.pData=&blocks3;
-            checked(vkCreateComputePipelines(device,nullptr,1,&raster_create,nullptr,&raster_blocks3_pipeline),"Create 3x block raster pipeline");
-                        if(amd_info)for(const auto pipe:{raster_pipeline,raster_blocks_pipeline}){const auto info=reinterpret_cast<PFN_vkGetShaderInfoAMD>(device_entry("vkGetShaderInfoAMD"));VkShaderStatisticsInfoAMD stats{};std::size_t size=sizeof(stats);
+        load_pipeline_cache();
+        if(!precise_raster)fast_raster=true;
+        if(amd_info && precise_raster){
+            const auto p0=ensure_raster_exact_pipeline(0),p1=ensure_raster_exact_pipeline(1);
+            const auto info=reinterpret_cast<PFN_vkGetShaderInfoAMD>(device_entry("vkGetShaderInfoAMD"));
+            for(const auto pipe:{p0,p1}){VkShaderStatisticsInfoAMD stats{};std::size_t size=sizeof(stats);
                 if(info(device,pipe,VK_SHADER_STAGE_COMPUTE_BIT,VK_SHADER_INFO_TYPE_STATISTICS_AMD,&size,&stats)==VK_SUCCESS)
-                    std::cout<<(pipe==raster_pipeline?"shader_info raster vgprs=":"shader_info blocks vgprs=")<<stats.resourceUsage.numUsedVgprs<<"/"<<stats.numAvailableVgprs<<" sgprs="<<stats.resourceUsage.numUsedSgprs<<"/"<<stats.numAvailableSgprs<<" lds="<<stats.resourceUsage.ldsUsageSizeInBytes<<" scratch="<<stats.resourceUsage.scratchMemUsageInBytes<<" physical_vgprs="<<stats.numPhysicalVgprs<<std::endl;}
-
+                    std::cout<<(pipe==p0?"shader_info raster vgprs=":"shader_info blocks vgprs=")<<stats.resourceUsage.numUsedVgprs<<"/"<<stats.numAvailableVgprs<<" sgprs="<<stats.resourceUsage.numUsedSgprs<<"/"<<stats.numAvailableSgprs<<" lds="<<stats.resourceUsage.ldsUsageSizeInBytes<<" scratch="<<stats.resourceUsage.scratchMemUsageInBytes<<" physical_vgprs="<<stats.numPhysicalVgprs<<std::endl;}
         }
         constexpr unsigned descriptor_sets=2;
         VkDescriptorPoolSize descriptor_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -326,10 +425,8 @@ struct NativeVulkanClear::Impl {
             vkUpdateDescriptorSets(device,4,writes.data(),0,nullptr);
         };
         bind(descriptor_set,buffer);
-        if(precise_raster){
-            checked(vkAllocateDescriptorSets(device,&set_info,&raster_set),"Allocate device-local raster descriptor");
-            bind(raster_set,raster_buffer);
-        }
+        checked(vkAllocateDescriptorSets(device,&set_info,&raster_set),"Allocate raster descriptor");
+        bind(raster_set,raster_buffer);
         VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pool_info.queueFamilyIndex=queue_family;
         checked(vkCreateCommandPool(device,&pool_info,nullptr,&pool),"Create persistent clear command pool");
         VkCommandBufferAllocateInfo command_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};command_info.commandPool=pool;command_info.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;command_info.commandBufferCount=1;
@@ -345,7 +442,7 @@ struct NativeVulkanClear::Impl {
             VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};query_info.queryType=VK_QUERY_TYPE_TIMESTAMP;query_info.queryCount=2;
             checked(vkCreateQueryPool(device,&query_info,nullptr,&query_pool),"Create diagnostic GPU timestamps");
         }
-        if(precise_raster && timestamp_bits){
+        if(timestamp_bits){
             VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};query_info.queryType=VK_QUERY_TYPE_TIMESTAMP;query_info.queryCount=12; // six per batch slot
             checked(vkCreateQueryPool(device,&query_info,nullptr,&raster_queries),"Create raster batch GPU timestamps");
         }
@@ -367,7 +464,7 @@ struct NativeVulkanClear::Impl {
         if(query_pool){vkCmdResetQueryPool(command,query_pool,0,2);vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,query_pool,0);}
         VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};upload.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;upload.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&upload,0,nullptr,0,nullptr);
-        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&descriptor_set,0,nullptr);
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_clear_pipeline());vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&descriptor_set,0,nullptr);
         for(const auto& r:rectangles){
             const std::array<unsigned,8> parameters{static_cast<unsigned>(pixels.size()),stride,r.left,r.top,r.right,r.bottom,r.color,r.mask};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(parameters),parameters.data());vkCmdDispatch(command,(r.right-r.left+63u)/64u,r.bottom-r.top,1);
@@ -531,8 +628,9 @@ struct NativeVulkanClear::Impl {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;checked(vkBeginCommandBuffer(command,&begin),"Begin raster batch");
         // All coherent staging writes finished before this submit; no mapped
         // byte changes while the GPU owns it.
-        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;host.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&host,0,nullptr,0,nullptr);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
+        host.dstAccessMask=uma_shared?(VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT):VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,uma_shared?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&host,0,nullptr,0,nullptr);
         if(raster_queries){vkCmdResetQueryPool(command,raster_queries,q,6);vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,raster_queries,q);}
         // Stable counting sort of (tile, header, job) entries into the
         // absolute 16x16 tile grid; each tile keeps original draw/job order.
@@ -561,14 +659,20 @@ struct NativeVulkanClear::Impl {
         const auto command=prepared.command;const auto fence=prepared.fence;const unsigned q=prepared.q,tiles=prepared.tiles,dirty=prepared.dirty,table=prepared.table,entries=prepared.entries,end=prepared.end,total=prepared.total;(void)prepared.pool;
         HiresPlan hires;if(prepared.planned){hires=std::move(prepared.plan);plan_depth(hires);}else hires=plan_hires();prepared=Prepared{};stage(1);
         if(std::getenv("KON_GPU_BATCH_TRACE"))std::cout<<"gpu_batch draws="<<batch_packets.size()<<" union="<<batch_left<<","<<batch_top<<"-"<<batch_right<<","<<batch_bottom<<" tiles="<<tiles<<" entries="<<total<<" table="<<table<<" end="<<end<<" capacity="<<capacity<<" color="<<batch_color<<"+"<<batch_colors<<" depth="<<batch_depth<<"+"<<batch_depths<<" start="<<batch_start<<'\n';
-        std::vector<VkBufferCopy> uploads{{VkDeviceSize(batch_start)*4,VkDeviceSize(batch_start)*4,VkDeviceSize(end-batch_start)*4},{VkDeviceSize(batch_color)*4,VkDeviceSize(batch_color)*4,VkDeviceSize(batch_colors)*4}};
-        uploads.insert(uploads.end(),texture_uploads.begin(),texture_uploads.end());texture_uploads.clear();texture_upload_tokens.clear();
-        if(batch_depths)uploads.push_back({VkDeviceSize(batch_depth)*4,VkDeviceSize(batch_depth)*4,VkDeviceSize(batch_depths)*4});
-        vkCmdCopyBuffer(command,buffer,raster_buffer,uploads.size(),uploads.data());
-        VkMemoryBarrier uploaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};uploaded.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;uploaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&uploaded,0,nullptr,0,nullptr);
-        if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TRANSFER_BIT,raster_queries,q+1);
-        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,raster_pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&raster_set,0,nullptr);
+        if(uma_shared){
+            texture_uploads.clear();texture_upload_tokens.clear();
+            if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,raster_queries,q+1);
+        }else{
+            std::vector<VkBufferCopy> uploads{{VkDeviceSize(batch_start)*4,VkDeviceSize(batch_start)*4,VkDeviceSize(end-batch_start)*4},{VkDeviceSize(batch_color)*4,VkDeviceSize(batch_color)*4,VkDeviceSize(batch_colors)*4}};
+            uploads.insert(uploads.end(),texture_uploads.begin(),texture_uploads.end());texture_uploads.clear();texture_upload_tokens.clear();
+            if(batch_depths)uploads.push_back({VkDeviceSize(batch_depth)*4,VkDeviceSize(batch_depth)*4,VkDeviceSize(batch_depths)*4});
+            vkCmdCopyBuffer(command,buffer,raster_buffer,uploads.size(),uploads.data());
+            VkMemoryBarrier uploaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};uploaded.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;uploaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&uploaded,0,nullptr,0,nullptr);
+            if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TRANSFER_BIT,raster_queries,q+1);
+        }
+        const bool use_fast=fast_raster || !precise_raster;
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&raster_set,0,nullptr);
         const unsigned n=scale,hires_bottom=hires.color>=0?std::min(batch_bottom,hires.rows):0;
         // The enlarged pass reads tiles the guest or the CPU changed
         // (cleared, usually: the whole screen every frame) from the original
@@ -584,6 +688,7 @@ struct NativeVulkanClear::Impl {
         }
         if(hires.color>=0 && (!enlarge[0].empty() || !enlarge[1].empty())){
             // Enlarge what changed outside batches before either pass shades.
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const unsigned zstride=batch_parameters[8]?batch_parameters[8]:batch_parameters[7];
             for(unsigned kind=0;kind<2;++kind)for(const auto& r:enlarge[kind]){
                 const std::array<unsigned,12> up{0xFFFFFFFEu,batch_color,batch_depth,batch_parameters[7],zstride,r[0],r[1],r[2],n,plane_base(unsigned(hires.color)),plane_base(unsigned(hires.depth)),r[3]|(kind?0x20000u:0x10000u)};
@@ -601,9 +706,18 @@ struct NativeVulkanClear::Impl {
         if(!derived){
             // One dispatch shades the whole batch: each pixel walks its tile's
             // entries in original order, so no barrier separates the draws.
-            const std::array<unsigned,12> push{0xFFFFFFFFu,table,entries,kBatchColumns,batch_packets.front().stats,batch_left,batch_top,batch_bottom,1u,0u,0u,0u};
-            vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());
-            vkCmdDispatch(command,(batch_right-batch_left+7)/8,(batch_bottom-batch_top+7)/8,1);++raster_dispatches;
+            if(use_fast){
+                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_fast_pipeline(0));
+                const std::array<unsigned,12> push{0xFFFFFFFFu,table,entries,kBatchColumns,batch_packets.front().stats,batch_left,batch_top,batch_bottom,1u,batch_right,0u,0u};
+                vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());
+                vkCmdDispatch(command,(batch_right-(batch_left&~7u)+7u)/8u,(batch_bottom-(batch_top&~7u)+7u)/8u,1);
+            }else{
+                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_exact_pipeline(0));
+                const std::array<unsigned,12> push{0xFFFFFFFFu,table,entries,kBatchColumns,batch_packets.front().stats,batch_left,batch_top,batch_bottom,1u,0u,0u,0u};
+                vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());
+                vkCmdDispatch(command,(batch_right-batch_left+7)/8,(batch_bottom-batch_top+7)/8,1);
+            }
+            ++raster_dispatches;
         }
         if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,raster_queries,q+4);
         if(hires.color>=0 && batch_top<hires_bottom){
@@ -615,17 +729,21 @@ struct NativeVulkanClear::Impl {
             // 16: each thread then owns 2x2 samples).
             // 4x and 3x: 2x2-sample blocks (KON_SAMPLES_3X keeps per-sample shading at 3x).
             static const bool samples3=std::getenv("KON_SAMPLES_3X")!=nullptr;
-            if(n==4 || (n==3 && !samples3)){vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,n==4?raster_blocks_pipeline:raster_blocks3_pipeline);
+            static const bool blocks2=std::getenv("KON_BLOCKS_2X")!=nullptr;
+            if(n==4 || (n==3 && !samples3) || (use_fast && n==2 && blocks2)){
+                const unsigned fast_mode=n==4?2u:(n==3?3u:5u);
+                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(fast_mode):ensure_raster_exact_pipeline(n==4?1:3));
                 vkCmdDispatch(command,(batch_right*n-((batch_left*n)&~15u)+15)/16,(hires_bottom*n-((batch_top*n)&~15u)+15)/16,1);
-                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,raster_pipeline);}
-            else{vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,raster_samples_pipeline);
+            }else{
+                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(1):ensure_raster_exact_pipeline(2));
                 vkCmdDispatch(command,(batch_right*n-((batch_left*n)&~7u)+7)/8,(hires_bottom*n-((batch_top*n)&~7u)+7)/8,1);
-                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,raster_pipeline);}
+            }
             ++raster_dispatches;
         }
         if(derived){
             VkMemoryBarrier shaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};shaded.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;shaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&shaded,0,nullptr,0,nullptr);++raster_barriers;
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const unsigned zstride=batch_parameters[8]?batch_parameters[8]:batch_parameters[7];
             const std::array<unsigned,12> down{0xFFFFFFFCu,plane_base(unsigned(hires.color)),batch_color,batch_parameters[7],plane_base(unsigned(hires.depth)),batch_left,batch_top,batch_right,batch_bottom,n,batch_depths?batch_depth:0u,zstride};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(down),down.data());
@@ -643,20 +761,28 @@ struct NativeVulkanClear::Impl {
         if(present){
             VkMemoryBarrier shaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};shaded.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;shaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&shaded,0,nullptr,0,nullptr);++raster_barriers;
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const auto& r=*present;
             const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),bgra_base(unsigned(hires.color),hires.image),batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,0u,0u,0u};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(convert),convert.data());
             vkCmdDispatch(command,((r[2]-r[0])*n+7)/8,((r[3]-r[1])*n+7)/8,1);++raster_dispatches;
         }
-        VkMemoryBarrier copy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};copy.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;copy.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&copy,0,nullptr,0,nullptr);
-        if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,raster_queries,q+2);
-        std::vector<VkBufferCopy> outputs{{batch_color*4,batch_color*4,VkDeviceSize(batch_colors)*4}};if(batch_depths)outputs.push_back({batch_depth*4,batch_depth*4,VkDeviceSize(batch_depths)*4});
-        for(const auto& packet:batch_packets){outputs.push_back({VkDeviceSize(packet.header+31)*4,VkDeviceSize(packet.header+31)*4,4});outputs.push_back({VkDeviceSize(packet.stats)*4,VkDeviceSize(packet.stats)*4,32});}
-        vkCmdCopyBuffer(command,raster_buffer,buffer,outputs.size(),outputs.data());
-        VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
-        if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,raster_queries,q+3);
+        if(uma_shared){
+            if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,raster_queries,q+2);
+            VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
+            if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,raster_queries,q+3);
+        }else{
+            VkMemoryBarrier copy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};copy.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;copy.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&copy,0,nullptr,0,nullptr);
+            if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,raster_queries,q+2);
+            std::vector<VkBufferCopy> outputs{{batch_color*4,batch_color*4,VkDeviceSize(batch_colors)*4}};if(batch_depths)outputs.push_back({batch_depth*4,batch_depth*4,VkDeviceSize(batch_depths)*4});
+            for(const auto& packet:batch_packets){outputs.push_back({VkDeviceSize(packet.header+31)*4,VkDeviceSize(packet.header+31)*4,4});outputs.push_back({VkDeviceSize(packet.stats)*4,VkDeviceSize(packet.stats)*4,32});}
+            vkCmdCopyBuffer(command,raster_buffer,buffer,outputs.size(),outputs.data());
+            VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
+            if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,raster_queries,q+3);
+        }
         checked(vkEndCommandBuffer(command),"Finish raster batch");stage(2);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;checked(vkQueueSubmit(queue,1,&submit,fence),"Submit raster batch");batch_inflight=true;stage(3);
         if(submit_split && ++submit_split_batches%500==0){std::cout<<"submit_split batches=500 bin_us="<<submit_split_ns[0]/500000<<" plan_hires_us="<<submit_split_ns[1]/500000<<" record_us="<<submit_split_ns[2]/500000<<" queue_submit_us="<<submit_split_ns[3]/500000<<" plan_wait_us="<<plan_split_ns[0]/500000<<" sync_color_us="<<plan_split_ns[1]/500000<<" sync_depth_us="<<plan_split_ns[2]/500000<<" rects_per_batch="<<plan_split_ns[3]/500<<std::endl;submit_split_ns={};plan_split_ns={};}
@@ -689,7 +815,7 @@ struct NativeVulkanClear::Impl {
     NativeGpuRasterStats raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,
         std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,
         const std::array<std::uint32_t,32>& input){
-        if(!precise_raster)throw std::runtime_error("Native raster needs Vulkan int64 support");
+        if(!batch_active && !precise_raster)throw std::runtime_error("Native exact single-draw raster needs Vulkan int64 support");
         auto point=measure?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         const auto account=[&](std::uint64_t& total){if(measure){const auto now=std::chrono::steady_clock::now();total+=std::chrono::duration_cast<std::chrono::nanoseconds>(now-point).count();point=now;}};
         auto p=input;const auto left=p[21],top=p[22],right=p[23],bottom=p[24];
@@ -736,30 +862,42 @@ struct NativeVulkanClear::Impl {
         std::memcpy(words+p[5],bounds.data(),bounds.size()*4);std::memcpy(words+p[6],indices.data(),indices.size()*4);
         account(times.upload_ns);
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;checked(vkBeginCommandBuffer(command,&begin),"Begin ordered native raster");
-        VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};upload.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;upload.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&upload,0,nullptr,0,nullptr);
-        const auto same=[](const auto& cache,const auto& values){return cache.size()==values.size() && kon::bytes_equal(cache.data(),values.data(),values.size()*sizeof(values[0]));};
-        const bool keep_colors=colors_valid && same(cached_raster_colors,colors);
-        const bool keep_depths=depths_valid && cached_depth_offset==p[1] && same(cached_raster_depths,depths);
-        const bool keep_texture=texture_valid && cached_texture_offset==p[2] && same(cached_raster_texture,texture);
-        std::vector<VkBufferCopy> inputs{{0,0,32u*4}};
-        if(!keep_colors)inputs.push_back({VkDeviceSize(p[0])*4,VkDeviceSize(p[0])*4,colors.size_bytes()});
-        if(!keep_depths && !depths.empty())inputs.push_back({VkDeviceSize(p[1])*4,VkDeviceSize(p[1])*4,depths.size_bytes()});
-        if(!keep_texture && !texture.empty())inputs.push_back({VkDeviceSize(p[2])*4,VkDeviceSize(p[2])*4,texture.size_bytes()});
-        inputs.push_back({VkDeviceSize(p[3])*4,VkDeviceSize(p[3])*4,VkDeviceSize(cursor-p[3])*4});
-        colors_valid=depths_valid=texture_valid=false;
-        vkCmdCopyBuffer(command,buffer,raster_buffer,inputs.size(),inputs.data());
-        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
-        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,raster_pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&raster_set,0,nullptr);
+        if(uma_shared){
+            colors_valid=depths_valid=texture_valid=false;
+            VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};upload.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;upload.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&upload,0,nullptr,0,nullptr);
+        }else{
+            VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};upload.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;upload.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&upload,0,nullptr,0,nullptr);
+            const auto same=[](const auto& cache,const auto& values){return cache.size()==values.size() && kon::bytes_equal(cache.data(),values.data(),values.size()*sizeof(values[0]));};
+            const bool keep_colors=colors_valid && same(cached_raster_colors,colors);
+            const bool keep_depths=depths_valid && cached_depth_offset==p[1] && same(cached_raster_depths,depths);
+            const bool keep_texture=texture_valid && cached_texture_offset==p[2] && same(cached_raster_texture,texture);
+            std::vector<VkBufferCopy> inputs{{0,0,32u*4}};
+            if(!keep_colors)inputs.push_back({VkDeviceSize(p[0])*4,VkDeviceSize(p[0])*4,colors.size_bytes()});
+            if(!keep_depths && !depths.empty())inputs.push_back({VkDeviceSize(p[1])*4,VkDeviceSize(p[1])*4,depths.size_bytes()});
+            if(!keep_texture && !texture.empty())inputs.push_back({VkDeviceSize(p[2])*4,VkDeviceSize(p[2])*4,texture.size_bytes()});
+            inputs.push_back({VkDeviceSize(p[3])*4,VkDeviceSize(p[3])*4,VkDeviceSize(cursor-p[3])*4});
+            colors_valid=depths_valid=texture_valid=false;
+            vkCmdCopyBuffer(command,buffer,raster_buffer,inputs.size(),inputs.data());
+            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+        }
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_exact_pipeline(0));vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&raster_set,0,nullptr);
         const std::array<unsigned,12> push{};vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());vkCmdDispatch(command,(right-left+7)/8,(bottom-top+7)/8,1);
-        VkMemoryBarrier copy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};copy.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;copy.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&copy,0,nullptr,0,nullptr);
-        std::vector<VkBufferCopy> outputs{{31u*4,31u*4,4},{VkDeviceSize(p[0])*4,VkDeviceSize(p[0])*4,colors.size_bytes()},{VkDeviceSize(p[4])*4,VkDeviceSize(p[4])*4,stats_count*4}};
-        if(!depths.empty())outputs.push_back({VkDeviceSize(p[1])*4,VkDeviceSize(p[1])*4,depths.size_bytes()});
-        vkCmdCopyBuffer(command,raster_buffer,buffer,outputs.size(),outputs.data());
-        VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);checked(vkEndCommandBuffer(command),"Finish native raster");account(times.record_ns);
+        if(uma_shared){
+            VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
+        }else{
+            VkMemoryBarrier copy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};copy.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;copy.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&copy,0,nullptr,0,nullptr);
+            std::vector<VkBufferCopy> outputs{{31u*4,31u*4,4},{VkDeviceSize(p[0])*4,VkDeviceSize(p[0])*4,colors.size_bytes()},{VkDeviceSize(p[4])*4,VkDeviceSize(p[4])*4,stats_count*4}};
+            if(!depths.empty())outputs.push_back({VkDeviceSize(p[1])*4,VkDeviceSize(p[1])*4,depths.size_bytes()});
+            vkCmdCopyBuffer(command,raster_buffer,buffer,outputs.size(),outputs.data());
+            VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
+        }
+        checked(vkEndCommandBuffer(command),"Finish native raster");account(times.record_ns);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
         checked(vkQueueSubmit(queue,1,&submit,fence),"Submit native raster");account(times.submit_ns);checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait exact native raster");account(times.wait_ns);
         if(words[31])throw std::runtime_error("Vulkan raster rejected texture coordinate before VRAM commit");
@@ -797,7 +935,7 @@ struct NativeVulkanClear::Impl {
         checked(vkBeginCommandBuffer(command,&begin),"Begin ordered native triangles");
         VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER};upload.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;upload.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&upload,0,nullptr,0,nullptr);
-        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,triangle_pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&descriptor_set,0,nullptr);
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_triangle_pipeline());vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&descriptor_set,0,nullptr);
         const std::array<unsigned,8> params{n,stride,left,top,right,bottom,static_cast<unsigned>(jobs.size()),mask};
         vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(params),params.data());
         vkCmdDispatch(command,(right-left+63u)/64u,bottom-top,1);
@@ -822,8 +960,12 @@ std::array<std::uint64_t,6> NativeVulkanClear::profile()const{return {impl_->ras
 NativeGpuRasterBatch NativeVulkanClear::collect_batch(){return impl_->collect_batch();}
 bool NativeVulkanClear::batch_ready(){return !impl_->batch_inflight || impl_->vkGetFenceStatus(impl_->device,impl_->batch_fences[impl_->flight.slot])==VK_SUCCESS;}
 void NativeVulkanClear::set_encoded_jobs(std::span<const std::uint32_t> words){impl_->encoded_jobs=words;}
+void NativeVulkanClear::set_pipeline_cache_path(const std::filesystem::path& path){vk_pipeline_cache_file()=path;}
+void NativeVulkanClear::set_fast_raster(bool enabled){impl_->fast_raster=enabled || !impl_->precise_raster;}
+bool NativeVulkanClear::fast_raster()const{return impl_->fast_raster;}
+bool NativeVulkanClear::exact_raster_supported()const{return impl_->precise_raster;}
 bool NativeVulkanClear::set_internal_scale(unsigned scale){
-    if(scale<1 || scale>Impl::kMaxScale || !impl_->precise_raster)return false;
+    if(scale<1 || scale>Impl::kMaxScale)return false;
     if(scale!=impl_->scale){impl_->scale=scale;for(auto& plane:impl_->planes){plane.key=0;plane.valid=false;plane.snapshot.clear();}}
     return true;
 }
@@ -844,7 +986,7 @@ NativeHiresView NativeVulkanClear::hires_view(std::uint32_t address){
 }
 NativeGpuRasterStats NativeVulkanClear::raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,const std::array<std::uint32_t,32>& parameters){return impl_->raster(colors,depths,texture,jobs,parameters);}
 std::uint64_t NativeVulkanClear::raster_submissions()const{return impl_->completed_raster;}
-bool NativeVulkanClear::raster_supported()const{return impl_->precise_raster;}
+bool NativeVulkanClear::raster_supported()const{return true;}
 std::uint64_t NativeVulkanClear::triangle_submissions()const{return impl_->completed_triangles;}
 const std::string& NativeVulkanClear::adapter()const{return impl_->name;}
 std::uint64_t NativeVulkanClear::submissions()const{return impl_->completed;}

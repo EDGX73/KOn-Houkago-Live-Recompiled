@@ -25,9 +25,40 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <atomic>
+#elif defined(__ANDROID__)
+#include <aaudio/AAudio.h>
+#include <android/log.h>
+#include <time.h>
 #endif
 namespace kon::platform {
 #ifdef _WIN32
+// The mixer thread only wakes every 1.45 ms to copy 64 frames, but at normal
+// priority a busy 4-thread CPU (game, render and geometry threads) could keep
+// it waiting for a whole scheduler quantum (~30 ms) and let the device run
+// dry. Keep MMCSS registration scoped to the worker, including error exits.
+class AudioThreadPriority {
+    using SetCharacteristics=HANDLE(WINAPI*)(LPCWSTR,LPDWORD);
+    using Revert=BOOL(WINAPI*)(HANDLE);
+    HMODULE avrt_=LoadLibraryExW(L"avrt.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HANDLE registration_=nullptr;
+    Revert revert_=nullptr;
+public:
+    AudioThreadPriority() noexcept {
+        if(avrt_){
+            const auto set=reinterpret_cast<SetCharacteristics>(reinterpret_cast<void*>(GetProcAddress(avrt_,"AvSetMmThreadCharacteristicsW")));
+            revert_=reinterpret_cast<Revert>(reinterpret_cast<void*>(GetProcAddress(avrt_,"AvRevertMmThreadCharacteristics")));
+            DWORD task=0;
+            if(set && revert_)registration_=set(L"Pro Audio",&task);
+        }
+        if(!registration_)SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    ~AudioThreadPriority(){
+        if(registration_)revert_(registration_);
+        if(avrt_)FreeLibrary(avrt_);
+    }
+    AudioThreadPriority(const AudioThreadPriority&)=delete;
+    AudioThreadPriority& operator=(const AudioThreadPriority&)=delete;
+};
 class PcmOutput {
 public:
     PcmOutput()=default;
@@ -58,6 +89,7 @@ public:
         return played;
     }
     // Stops playback; buffers stay alive until the driver has relinquished them.
+    void set_paused(bool){}
     void stop(){waveOutReset(device_);for(auto& b:queue_)waveOutUnprepareHeader(device_,&b->header,sizeof(WAVEHDR));}
 private:
     struct Buffer {WAVEHDR header{};std::vector<std::int16_t> samples;std::atomic<bool> done{false};};
@@ -70,9 +102,6 @@ private:
 // AAudio output: one blocking stereo 44100 Hz stream. NativeAudio submits a
 // block and the write call paces it; frames played come from the device
 // timestamp, so the game's audio clock is the real hardware clock.
-#include <aaudio/AAudio.h>
-#include <android/log.h>
-#include <time.h>
 class PcmOutput {
 public:
     PcmOutput()=default;
@@ -92,7 +121,7 @@ public:
         const auto result=AAudioStreamBuilder_openStream(builder,&stream_);
         AAudioStreamBuilder_delete(builder);
         if(result!=AAUDIO_OK || !stream_){fallback_=true;open_=true;return;}
-        if(AAudioStream_requestStart(stream_)!=AAUDIO_OK){fallback_=true;return;}
+        if(AAudioStream_requestStart(stream_)!=AAUDIO_OK){AAudioStream_close(stream_);stream_=nullptr;fallback_=true;open_=true;return;}
     }
     void submit(std::span<const std::int16_t> samples){
         if(fallback_){
@@ -106,8 +135,13 @@ public:
         std::int32_t written=0;
         while(written<frames){
             const auto n=AAudioStream_write(stream_,samples.data()+std::size_t(written)*2u,frames-written,100000000);
-            if(n<0){note_write_failure(n);submitted_+=std::uint64_t(written);return;}
-            if(!n)continue;
+            // A zero-length write exhausted the full timeout. Retrying forever
+            // here prevents the mixer from seeing pause and shutdown requests.
+            if(n<=0){
+                submitted_+=std::uint64_t(written);
+                note_write_failure(n<0?n:AAUDIO_ERROR_TIMEOUT);
+                return;
+            }
             written+=n;
         }
         submitted_+=std::uint64_t(frames);
@@ -127,11 +161,21 @@ public:
             if(!timestamps_.seen)return submitted_;
             note_clock_failure();return base_+last_position_;
         }
-        if(!had_mark && submitted_>std::uint64_t(position))base_+=submitted_-std::uint64_t(position); // continue from the estimate, no jump back
+        if(!had_mark)base_=timestamp_base(base_,submitted_,std::uint64_t(position));
         const auto current=std::uint64_t(position);
         if(current>last_position_)last_position_=current;
         const auto total=base_+last_position_;
         return std::min(total,submitted_);
+    }
+    void set_paused(bool paused){
+        if(!stream_ || paused==paused_)return;
+        paused_=paused;
+        if(paused){
+            AAudioStream_requestPause(stream_);
+        }else{
+            timestamps_=TimestampGate{};
+            if(AAudioStream_requestStart(stream_)!=AAUDIO_OK)reopen();
+        }
     }
     void stop(){if(stream_)AAudioStream_requestStop(stream_);}
 private:
@@ -158,7 +202,7 @@ private:
     TimestampGate timestamps_;
     std::uint64_t submitted_=0,base_=0,last_position_=0,write_errors_=0,clock_failures_=0;
     unsigned failed_writes_=0;
-    bool fallback_=false,open_=false;
+    bool fallback_=false,open_=false,paused_=false;
 };
 #else
 class PcmOutput {
@@ -172,6 +216,7 @@ public:
     void retire(){advance();while(!ends_.empty() && ends_.front()<=played_)ends_.pop_front();}
     std::size_t queued()const{return ends_.size();}
     std::uint64_t played_frames(){advance();return played_;}
+    void set_paused(bool){}
     void stop(){ends_.clear();running_=false;}
 private:
     using Clock=std::chrono::steady_clock;

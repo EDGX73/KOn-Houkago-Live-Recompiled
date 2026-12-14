@@ -8,6 +8,11 @@
 // INVALID_STATE after a valid mark, is a real clock failure.
 #include <cstdint>
 namespace kon::platform {
+// The warm-up estimate includes every previous stream. On resume the hardware
+// position can also include pre-pause frames. Never add the old offset twice.
+inline constexpr std::uint64_t timestamp_base(std::uint64_t base,std::uint64_t submitted,std::uint64_t position){
+    return submitted>position && submitted-position>base ? submitted-position : base;
+}
 inline constexpr std::int32_t kTimestampInvalidState = -899; // AAUDIO_ERROR_INVALID_STATE
 struct TimestampGate {
     bool seen = false;               // a valid mark arrived at least once

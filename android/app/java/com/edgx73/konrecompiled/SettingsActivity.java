@@ -33,16 +33,20 @@ public final class SettingsActivity extends Activity {
     private static final int COLOR_PRIMARY = 0xFF880E4F;
     private static final int COLOR_TEXT = 0xFF2B2B2B;
     private static final int COLOR_MUTED = 0xFF666666;
-    /** True only when the runtime log says it actually chose vulkan_resident. */
+    /** True when the runtime APK includes the native Vulkan compute rasterizer. */
+    private boolean vulkanBuildAvailable;
+    /** True when Vulkan is currently active or selected. */
     private boolean internalScaleAvailable;
 
     private File gameRoot;
     private RadioGroup languages;
+    private RadioGroup rendererGroup;
     private RadioGroup scales;
     private RadioGroup fpsGroup;
     private CheckBox showFps;
     private CheckBox fullscreen;
     private String currentLanguage;
+    private String currentRenderer;
     private int currentScale;
     private int currentFps;
     private boolean currentShowFps;
@@ -53,12 +57,18 @@ public final class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         gameRoot = new File(getFilesDir(), "root");
         currentLanguage = GameSettings.language(gameRoot);
-        currentScale = intSetting("internal_scale", 1, 1, 4);
-        currentFps = intSetting("logic_fps", 30, 30, 60) >= 60 ? 60 : 30;
         final File runtimeLibrary = new File(getApplicationInfo().nativeLibraryDir,
                 "libkon_runtime.so");
-        internalScaleAvailable = RendererState.isVulkanResident(gameRoot, runtimeLibrary,
-                GameActivity.rendererNameOrNull());
+        vulkanBuildAvailable = RendererState.hasVulkanBuild(runtimeLibrary);
+        final String savedRenderer = GameSettings.get(gameRoot, "renderer");
+        currentRenderer = "cpu".equals(savedRenderer) ? "cpu" : "auto";
+        internalScaleAvailable = (vulkanBuildAvailable && !"cpu".equals(currentRenderer))
+                || RendererState.isVulkanResident(gameRoot, runtimeLibrary,
+                        GameActivity.rendererNameOrNull());
+        currentScale = intSetting("internal_scale", 1, 1, 4);
+        final int defaultFps = internalScaleAvailable ? 60 : 30;
+        final int rawFps = intSetting("logic_fps", defaultFps, 30, 120);
+        currentFps = rawFps >= 120 ? 120 : rawFps >= 60 ? 60 : 30;
         currentShowFps = booleanSetting("show_fps", true);
         currentFullscreen = booleanSetting("fullscreen", true);
         setContentView(buildUi());
@@ -124,15 +134,37 @@ public final class SettingsActivity extends Activity {
         videoHeading.setPadding(0, dp(18), 0, 0);
         addText(root, getString(R.string.settings_video_description), 14, COLOR_TEXT);
 
+        final TextView rendererTitle = addText(root, getString(R.string.settings_renderer_title),
+                15, COLOR_TEXT);
+        rendererTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        rendererGroup = new RadioGroup(this);
+        rendererGroup.setOrientation(RadioGroup.VERTICAL);
+        final RadioButton vkBtn = new RadioButton(this);
+        vkBtn.setId(View.generateViewId());
+        vkBtn.setText(R.string.settings_renderer_auto);
+        vkBtn.setTag("auto");
+        vkBtn.setEnabled(vulkanBuildAvailable || internalScaleAvailable);
+        rendererGroup.addView(vkBtn);
+        final RadioButton cpuBtn = new RadioButton(this);
+        cpuBtn.setId(View.generateViewId());
+        cpuBtn.setText(R.string.settings_renderer_cpu);
+        cpuBtn.setTag("cpu");
+        rendererGroup.addView(cpuBtn);
+        checkTag(rendererGroup, (vulkanBuildAvailable || internalScaleAvailable)
+                ? currentRenderer : "cpu");
+        root.addView(rendererGroup);
+        addText(root, getString(R.string.settings_renderer_note), 12, COLOR_MUTED);
+
         final TextView fpsTitle = addText(root, getString(R.string.settings_fps_title),
                 15, COLOR_TEXT);
         fpsTitle.setTypeface(Typeface.DEFAULT_BOLD);
         fpsGroup = new RadioGroup(this);
         fpsGroup.setOrientation(RadioGroup.HORIZONTAL);
-        for (int fps : new int[]{30, 60}) {
+        for (int fps : new int[]{30, 60, 120}) {
             final RadioButton button = new RadioButton(this);
             button.setId(View.generateViewId());
-            button.setText(fps == 30 ? R.string.settings_fps_30 : R.string.settings_fps_60);
+            button.setText(fps == 30 ? R.string.settings_fps_30
+                    : fps == 60 ? R.string.settings_fps_60 : R.string.settings_fps_120);
             button.setTag(fps);
             fpsGroup.addView(button);
         }
@@ -140,7 +172,7 @@ public final class SettingsActivity extends Activity {
         root.addView(fpsGroup);
         addText(root, getString(R.string.settings_fps_note), 12, COLOR_MUTED);
 
-        if (internalScaleAvailable) {
+        if (vulkanBuildAvailable || internalScaleAvailable) {
             final TextView scaleTitle = addText(root, getString(R.string.settings_scale_title),
                     15, COLOR_TEXT);
             scaleTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -156,7 +188,12 @@ public final class SettingsActivity extends Activity {
                 scales.addView(button);
             }
             checkTag(scales, currentScale);
+            setGroupEnabled(scales, !"cpu".equals(currentRenderer));
             root.addView(scales);
+            rendererGroup.setOnCheckedChangeListener((group, checkedId) -> {
+                final Object tag = checkedTag(rendererGroup);
+                setGroupEnabled(scales, !"cpu".equals(tag));
+            });
         }
 
         showFps = new CheckBox(this);
@@ -201,6 +238,15 @@ public final class SettingsActivity extends Activity {
         button.setTag(language);
         button.setEnabled(installed);
         return button;
+    }
+
+    private static void setGroupEnabled(RadioGroup group, boolean enabled) {
+        if (group == null) {
+            return;
+        }
+        for (int i = 0; i < group.getChildCount(); i++) {
+            group.getChildAt(i).setEnabled(enabled);
+        }
     }
 
     /** Selects the enabled child whose tag equals {@code tag}; none if there is no match. */
@@ -249,9 +295,13 @@ public final class SettingsActivity extends Activity {
                 }
             }
             final int fps = choice.fps;
+            final Object rendererTag = checkedTag(rendererGroup);
+            final String rendererChoice = "cpu".equals(rendererTag) ? "cpu" : "auto";
+            GameSettings.set(gameRoot, "renderer", rendererChoice);
             GameSettings.set(gameRoot, "logic_fps", String.valueOf(fps));
             final int scale;
-            if (internalScaleAvailable && scales != null) {
+            if ((vulkanBuildAvailable || internalScaleAvailable) && !"cpu".equals(rendererChoice)
+                    && scales != null) {
                 final Object scaleTag = checkedTag(scales);
                 scale = scaleTag instanceof Integer ? (Integer) scaleTag : currentScale;
                 GameSettings.set(gameRoot, "internal_scale", String.valueOf(scale));

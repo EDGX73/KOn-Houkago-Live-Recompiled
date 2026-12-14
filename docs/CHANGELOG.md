@@ -3,6 +3,19 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.4.0](RELEASE_0.4.0.md) — 14 de diciembre
+
+- **Windows** incorpora un lanzador para instalar el juego, configurar los
+  gráficos, el audio, el idioma y los controles, y volver a jugar al salir.
+  La opción `--quick-play` conserva el arranque directo.
+- **Android ARM64** incorpora Vulkan con caché y presentación asíncrona,
+  conserva la opción por CPU y mejora la reanudación del audio.
+- **Controles táctiles** con nueva cruceta, símbolos de colores y vista previa
+  multitáctil. Se pueden guardar el tamaño, la altura y la opacidad por separado
+  de la configuración del mando físico.
+- Se han añadido comprobaciones de los archivos de la APK, sus fuentes y
+  el kit de reenlace antes de preparar las descargas.
+
 ## 0.3.0 — 13 de diciembre
 
 - **Compatibilidad de traducciones inglesas (issue #1):** el instalador de

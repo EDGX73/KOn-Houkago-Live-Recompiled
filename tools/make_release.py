@@ -51,20 +51,21 @@ INSTALAR Y JUGAR
 1. Descomprime esta carpeta donde quieras. Todo se guarda dentro de ella
    (partidas, ajustes, el juego instalado): puedes moverla o copiarla entera.
    Ocupa unos 3-4 GB tras instalar.
-2. Abre "K-On Houkago Live Recompiled.exe".
-3. La primera vez te pide tu ISO (o arrastrala encima del .exe). Vale la
-   japonesa original (ULJM05709) o cualquier variante de la traduccion inglesa
-   "K-ON! Houkago Live!! / After School Live!!" (instalador o parche xdelta)
-   que conserve el ejecutable y sonido originales. Con las dos se puede cambiar
-   el idioma en Ajustes (fila Video): para anadir la otra, arrastrala encima
-   del .exe.
-4. Despues prepara el juego para tu PC (traduce y compila su codigo): tarda
-   unos minutos y solo pasa la primera vez y tras cada actualizacion.
-5. A partir de ahi, abrir el .exe abre el juego directamente.
+2. Abre "K-On Houkago Live Recompiled.exe". Se abre el lanzador previo al
+   juego, desde donde puedes configurar FPS, resolucion interna, pantalla
+   completa, motor grafico/GPU, idioma, audio, Discord y controles.
+3. La primera vez pulsa "Anadir ISO..." (o arrastra tu ISO dentro de la
+   ventana del lanzador). Vale la japonesa original (ULJM05709) o cualquier
+   variante de la traduccion inglesa "K-ON! Houkago Live!! / After School Live!!"
+   que conserve el ejecutable y sonido originales. Con las dos puedes cambiar
+   el idioma directamente en el lanzador.
+4. Al pulsar "Jugar", la primera vez y tras cada actualizacion prepara el juego
+   para tu PC con barra de progreso dentro del propio lanzador.
+5. Tambien puedes usar "--quick-play" si quieres saltar el lanzador.
 
 ACTUALIZACIONES
-Al abrirlo mira si hay una version nueva en GitHub y te pregunta si
-actualizar. Tus partidas y ajustes se conservan.
+El lanzador comprueba en segundo plano si hay una version nueva en GitHub sin
+bloquear el inicio. Tus partidas y ajustes se conservan.
 
 JUGAR ONLINE CON UN AMIGO
 1. Uno pulsa F8 dentro del juego y "Crear sala". Sale un codigo de sala;
@@ -82,7 +83,8 @@ Teclado: flechas, X = Circulo, Z = Cruz, A = Cuadrado, S = Triangulo, Q/W = L/R,
 Intro = START, Retroceso = SELECT. Mandos de Xbox, PlayStation, Switch Pro y
 genericos funcionan conectandolos. F11: pantalla completa. F8: jugar online.
 F3: mostrar u ocultar los FPS.
-FPS, resolucion, pantalla completa e idioma: Ajustes > fila "Video".
+FPS, resolucion, pantalla completa, motor grafico, idioma y controles:
+desde el lanzador previo al abrir "K-On Houkago Live Recompiled.exe".
 
 PROBLEMAS
 - Si el juego se cuelga, deja ultimo_fallo.txt en esta carpeta: mandalo.

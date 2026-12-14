@@ -39,6 +39,6 @@ final class SettingsSelection {
     }
 
     static int normalFps(int checkedFps, int currentFps) {
-        return checkedFps == 30 || checkedFps == 60 ? checkedFps : currentFps;
+        return checkedFps == 30 || checkedFps == 60 || checkedFps == 120 ? checkedFps : currentFps;
     }
 }

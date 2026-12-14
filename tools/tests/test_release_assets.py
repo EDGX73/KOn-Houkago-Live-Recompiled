@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -11,6 +12,36 @@ SPEC.loader.exec_module(assets)
 
 
 class ReleaseAssetsTest(unittest.TestCase):
+    def write_apk(self, path, omit="", corrupt=""):
+        entries = ["assets/NOTICE.txt", "assets/licenses/INVENTORY.md",
+                   "lib/arm64-v8a/libkon_runtime.so", "lib/arm64-v8a/libkon_logicpatch.so"]
+        entries += ["assets/toolchain/SOURCES/" + name for name in (
+            "ffmpeg-8.1.tar.xz", "libiconv-1.19.tar.gz", "pspdecrypt-source.zip",
+            "kon-logic-patch/logic_rate_patch.cpp", "RELINK-KIT/kon-runtime-objects.tar.xz",
+            "RELINK-KIT/relink-runtime.py", "RELINK-KIT/MANIFEST.sha256")]
+        checksums = []
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in entries:
+                if name == omit:
+                    continue
+                data = name.encode()
+                archive.writestr(name, b"changed" if name == corrupt else data)
+                checksums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            archive.writestr("assets/licenses/MANIFEST.sha256", "".join(checksums))
+
+    def test_incomplete_or_modified_android_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            apk = Path(temp) / "test.apk"
+            self.write_apk(apk, omit="assets/toolchain/SOURCES/ffmpeg-8.1.tar.xz")
+            with self.assertRaisesRegex(ValueError, "source archive"):
+                assets.validate_apk_payload(apk)
+            self.write_apk(apk, omit="assets/toolchain/SOURCES/RELINK-KIT/relink-runtime.py")
+            with self.assertRaisesRegex(ValueError, "missing Android payload"):
+                assets.validate_apk_payload(apk)
+            self.write_apk(apk, corrupt="lib/arm64-v8a/libkon_runtime.so")
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                assets.validate_apk_payload(apk)
+
     def test_missing_manifest_and_wrong_apk_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -20,7 +51,7 @@ class ReleaseAssetsTest(unittest.TestCase):
                 with zipfile.ZipFile(root / f"K-On.Houkago.Live.Recompiled-v{version}-{suffix}.zip", "w") as archive:
                     archive.writestr("port/manifest.json", json.dumps(desktop))
             apk = root / f"KOn-Houkago-Live-Recompiled-{version}-android.apk"
-            apk.write_bytes(b"fixture apk")
+            self.write_apk(apk)
             metadata = {"versionName": version, "versionCode": 300, "apk": apk.name,
                         "applicationId": "com.edgx73.konrecompiled", "signature": "a" * 64,
                         "size": apk.stat().st_size, "sha256": assets.sha256(apk)}

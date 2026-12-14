@@ -18,14 +18,14 @@ static recompilation. No game data or code is included: bring your own ISO
 installer or xdelta — that keeps the original executable and sound bank).
 Updates install themselves from this repository's releases.*
 
-Versión actual: **0.3.0 beta**. Notas completas en
-[docs/RELEASE_0.3.0.md](docs/RELEASE_0.3.0.md) e historial en
+Versión actual **0.4.0 beta**. Notas completas en
+[docs/RELEASE_0.4.0.md](docs/RELEASE_0.4.0.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Descargar y jugar en Android (ARM64)
 
-1. Descarga `KOn-Houkago-Live-Recompiled-0.3.0-android.apk` desde la
-   [última release](../../releases/latest) e instálala (si ya tenías 0.2.0,
+1. Descarga `KOn-Houkago-Live-Recompiled-0.4.0-android.apk` desde la
+   [última release](../../releases/latest) e instálala (si ya tenías una versión anterior,
    instálala encima sin desinstalar para conservar tus datos y partidas).
 2. Pulsa **Elegir ISO…** y selecciona tu propia ISO (japonesa ULJM05709 o
    traducción inglesa, tanto instalador como parche xdelta).
@@ -35,10 +35,10 @@ Versión actual: **0.3.0 beta**. Notas completas en
    `game.kon` generado en tu PC con esa misma ISO.
 4. Pulsa **Jugar**. No compartas tu ISO ni el módulo generado.
 
-Estado Android 0.3.0: beta (`arm64-v8a`, renderizador CPU, audio AAudio de baja
-latencia, controles táctiles de alto contraste y mandos físicos). El rendimiento
-3D en móvil está limitado por CPU en esta versión; consulta
-[docs/RELEASE_0.3.0.md](docs/RELEASE_0.3.0.md) y [docs/ANDROID.md](docs/ANDROID.md).
+Para probar **60 FPS**, empieza en **Automático** a **1×**. Si Vulkan da
+problemas, selecciona el motor por CPU. En **Personalizar controles** puedes
+probar varias pulsaciones a la vez, ajustar el tamaño, la altura y la opacidad
+del diseño táctil o configurar un mando físico.
 
 ## Descargar y jugar en Windows
 
@@ -47,13 +47,14 @@ latencia, controles táctiles de alto contraste y mandos físicos). El rendimien
    Todo se guarda dentro de esa carpeta (partidas, ajustes, el juego
    instalado): se puede mover o copiar entera.
 2. Abre `K-On Houkago Live Recompiled.exe`.
-3. La primera vez te pide tu ISO (o arrástrala encima del .exe). Vale la
+3. Añade tu ISO desde el lanzador. Vale la
    japonesa original (ULJM05709) o cualquier variante válida de la traducción
    inglesa *K-ON! Houkago Live!! / After School Live!!* (instalador o parche
-   xdelta). Con las dos se puede cambiar el idioma en Ajustes (fila «Video»).
+   xdelta). Con las dos puedes cambiar el idioma desde el lanzador.
 4. Después prepara el juego para tu PC: traduce y compila su código. Tarda
    unos minutos y solo pasa la primera vez y tras cada actualización.
-5. A partir de ahí, abrir el .exe abre el juego directamente.
+5. Elige FPS, resolución, audio y controles antes de pulsar **Jugar**.
+   Para saltarte el lanzador y usar los ajustes guardados, añade `--quick-play`.
 
 Al abrirlo mira si hay una versión nueva en las releases de este repositorio y
 pregunta si actualizar (descarga solo lo que cambia; tus partidas se

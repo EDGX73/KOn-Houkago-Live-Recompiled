@@ -187,6 +187,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     protected void onResume() {
         super.onResume();
         resumed = true;
+        touchControls.loadPreferences();
         if (runtimeLoaded) nativeFocus(true);
         if (inputManager != null) {
             inputManager.registerInputDeviceListener(deviceListener, null);
@@ -243,10 +244,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
-        gameStarted = false;
         if (runtimeLoaded) {
             nativeSurfaceDestroyed();
-            nativeStop();
         }
     }
 

@@ -94,9 +94,21 @@
     <string name="settings_description">Idioma, vídeo y ayuda de controles. Los cambios de vídeo se aplican al iniciar el juego o en el siguiente frame si está abierto.</string>
     <string name="button_settings">Ajustes del juego</string>
     <string name="button_controls_help">Guía de controles</string>
-    <string name="button_controls_remap">Remapear mando</string>
-    <string name="controls_remap_title">Remapear mando</string>
-    <string name="controls_remap_description">Asigna cada botón PSP a un botón físico del mando. Se guarda en config/controls.ini y el runtime lo aplica al iniciar el juego.</string>
+    <string name="button_controls_remap">Personalizar controles</string>
+    <string name="controls_remap_title">Controles</string>
+    <string name="controls_remap_description">Elige qué botón de tu mando activa cada acción del juego.</string>
+    <string name="touch_tab">Pantalla táctil</string>
+    <string name="controller_tab">Mando físico</string>
+    <string name="touch_size">Tamaño</string>
+    <string name="touch_position">Posición vertical</string>
+    <string name="touch_opacity">Opacidad</string>
+    <string name="touch_save">Guardar controles táctiles</string>
+    <string name="touch_default">Restablecer diseño</string>
+    <string name="touch_hint">Prueba la cruceta y los botones aquí. Puedes pulsar varios a la vez.</string>
+    <string name="touch_saved">Controles táctiles guardados.</string>
+    <string name="touch_top">Arriba</string>
+    <string name="touch_center">Centro</string>
+    <string name="touch_bottom">Abajo</string>
     <string name="controls_action_cross">Cruz (X)</string>
     <string name="controls_action_circle">Círculo (O)</string>
     <string name="controls_action_square">Cuadrado (□)</string>
@@ -110,7 +122,7 @@
     <string name="controls_saved">Remapeo guardado. Se aplicará al iniciar el juego.</string>
     <string name="controls_reset_done">Remapeo restaurado.</string>
     <string name="controls_save_error">No se pudo guardar controls.ini: %1$s</string>
-    <string name="controls_remap_note">El toque conserva su mapa actual; el mando aplica la sección [xbox] al iniciar el juego.</string>
+    <string name="controls_remap_note">Al conectar un mando, los controles táctiles se ocultan automáticamente.</string>
     <string name="settings_title">Ajustes del juego</string>
     <string name="settings_language_title">Idioma del juego</string>
     <string name="settings_language_description">Se guarda en config/settings.ini y se aplica al volver a iniciar el juego. Si solo tienes un disco, el idioma queda fijado por esa ISO.</string>
@@ -126,9 +138,13 @@
     <string name="settings_save_error">No se pudo guardar el idioma: %1$s</string>
     <string name="settings_write_error">no se pudo escribir config/settings.ini</string>
     <string name="settings_no_selection">Elige un idioma instalado.</string>
-    <string name="settings_summary">Idioma actual: %1$s. Discos: %2$s.</string>
+    <string name="settings_summary">Idioma: %1$s · Discos: %2$s · %3$d FPS · %4$s.</string>
     <string name="settings_video_title">Vídeo</string>
-    <string name="settings_video_description">FPS y pantalla completa se aplican en el siguiente vblank; el runtime guarda en settings.ini solo lo que aplica.</string>
+    <string name="settings_video_description">Configura el motor gráfico, los FPS y la resolución interna antes de empezar a jugar.</string>
+    <string name="settings_renderer_title">Motor gráfico</string>
+    <string name="settings_renderer_auto">Automático (Vulkan, recomendado)</string>
+    <string name="settings_renderer_cpu">Solo CPU (compatibilidad)</string>
+    <string name="settings_renderer_note">Vulkan acelera el renderizado 3D y desbloquea 60 FPS estables y resolución interna 2×–4×. Cambia al iniciar el juego.</string>
     <string name="settings_scale_title">Resolución interna</string>
     <string name="settings_scale_1">1× 272p</string>
     <string name="settings_scale_2">2× 544p</string>
@@ -137,7 +153,8 @@
     <string name="settings_fps_title">FPS de lógica</string>
     <string name="settings_fps_30">30 (original)</string>
     <string name="settings_fps_60">60</string>
-    <string name="settings_fps_note">30 es la velocidad original. Para usar 60, el juego debe estar preparado con un parche compatible. Con el render por CPU puede no aportar más fluidez.</string>
+    <string name="settings_fps_120">120</string>
+    <string name="settings_fps_note">60 FPS recomendados con Vulkan. 30 es la cadencia original de PSP; 120 aprovecha pantallas de 120 Hz.</string>
     <string name="settings_show_fps">Mostrar FPS</string>
     <string name="settings_fullscreen">Pantalla completa</string>
     <string name="settings_saved_applied">Ajustes guardados y solicitados al juego.</string>
@@ -145,12 +162,12 @@
     <string name="controls_title">Controles</string>
     <string name="controls_help">Toque (sin mando):
 - Cruceta: mover.
-- T, O, X y S: triángulo, círculo, cruz y cuadrado.
+- △, ○, × y □: triángulo, círculo, cruz y cuadrado.
 - L y R: botones laterales.
 - SELECT y START: botones del sistema PSP.
 
 Mando o teclado físico:
-- A = O (círculo), B = X (cruz), X = S (cuadrado), Y = T (triángulo).
+- A = ○ (círculo), B = × (cruz), X = □ (cuadrado), Y = △ (triángulo).
 - L1/L2 = L; R1/R2 = R.
 - Menú/Start = START; Ver/Select = SELECT.
 - Cruceta o stick izquierdo = movimiento.

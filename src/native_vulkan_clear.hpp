@@ -2,6 +2,7 @@
 #include "native_gpu_clear.hpp"
 #include "native_gpu_triangles.hpp"
 #include "native_gpu_raster.hpp"
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,10 @@ public:
     NativeGpuRasterStats raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,
         std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,
         const std::array<std::uint32_t,32>& parameters)override;
+    static void set_pipeline_cache_path(const std::filesystem::path& path);
+    void set_fast_raster(bool enabled);
+    bool fast_raster()const;
+    bool exact_raster_supported()const;
     std::uint64_t raster_submissions()const;
     bool raster_supported()const;
     std::uint64_t triangle_submissions()const;

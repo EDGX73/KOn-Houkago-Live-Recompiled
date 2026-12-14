@@ -9,7 +9,7 @@ if(NOT MSVC)
     add_compile_options(-g0 "-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
 endif()
 option(KON_FULL_AOT "Compile complete generated corpus rather than bootstrap slice" OFF)
-option(KON_ANDROID_VULKAN "Android: compile the Vulkan compute raster backend (prototype)" OFF)
+option(KON_ANDROID_VULKAN "Android: compile the Vulkan compute raster backend" ON)
 set(KON_OPTIMIZED_AOT_UNITS "ALL" CACHE STRING "ALL for native release optimization, a semicolon list of four-digit units, or empty for diagnostic O0")
 # The portable PSP core is the same library on every platform. Windows links the
 # prebuilt archive produced by build/framework (third_party/PSPRecomp), which is
@@ -67,7 +67,7 @@ target_link_libraries(kon_boot_probe PRIVATE kon_host)
 add_executable(kon_launcher src/launcher.cpp)
 target_include_directories(kon_launcher PRIVATE src)
 # comctl32: progress bar of the visible update dialog (src/update_dialog.hpp).
-target_link_libraries(kon_launcher PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32)
+target_link_libraries(kon_launcher PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32 shell32)
 target_link_options(kon_launcher PRIVATE -municode -mwindows)
 # Always leave one "Ultima version <fecha hora>.cmd" launcher for the newest build.
 add_custom_command(TARGET kon_boot_probe POST_BUILD COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}" "-DEXE=$<TARGET_FILE:kon_boot_probe>" -P "${CMAKE_SOURCE_DIR}/tools/write_latest_launcher.cmake" VERBATIM)
@@ -76,7 +76,7 @@ add_custom_command(TARGET kon_boot_probe POST_BUILD COMMAND ${CMAKE_COMMAND} "-D
 get_filename_component(KON_ZIG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/toolchain/zig-x86_64-windows-0.15.2" ABSOLUTE)
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/app.res"
     COMMAND "${KON_ZIG_DIR}/zig.exe" rc /fo "${CMAKE_CURRENT_BINARY_DIR}/app.res" "${CMAKE_CURRENT_SOURCE_DIR}/src/app.rc"
-    DEPENDS src/app.rc src/kon_version.h assets/branding/icon.ico VERBATIM)
+    DEPENDS src/app.rc src/app.manifest src/kon_version.h assets/branding/icon.ico VERBATIM)
 add_custom_target(kon_app_resource DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/app.res")
 # Runs after linking and also when only the icon changed (stamp file).
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/app_res_embedded.stamp"
@@ -286,7 +286,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan_headers/Vulkan-Headers
     add_custom_command(
         OUTPUT "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_SHADER_DIR}"
-        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp third_party/glslang/bin/glslang.exe
+        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp third_party/glslang/bin/glslang.exe
         VERBATIM)
     add_custom_target(native_raster_shader DEPENDS "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json")
     add_library(kon_native_vulkan STATIC src/native_vulkan_clear.cpp src/native_vulkan_present.cpp "${KON_SHADER_DIR}/native_gpu_clear_shader.hpp")
@@ -336,6 +336,11 @@ add_test(NAME original_vram_gpu_ownership COMMAND native_vram_ownership_test)
 add_executable(native_render_worker_test src/native_render_worker_test.cpp)
 target_link_libraries(native_render_worker_test PRIVATE psprecomp_core)
 add_test(NAME native_independent_render_worker COMMAND native_render_worker_test)
+
+add_executable(native_launcher_test src/native_launcher_test.cpp)
+target_include_directories(native_launcher_test PRIVATE src)
+target_link_libraries(native_launcher_test PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32 shell32)
+add_test(NAME native_launcher_settings_and_controls COMMAND native_launcher_test)
 endif() # NOT ANDROID
 
 # ---------------------------------------------------------------------------
@@ -416,7 +421,7 @@ if(ANDROID)
         add_custom_command(
             OUTPUT "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_ANDROID_SHADER_DIR}"
-            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp third_party/glslang/bin/glslang.exe
+            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp third_party/glslang/bin/glslang.exe
             VERBATIM)
         add_custom_target(native_raster_shader DEPENDS "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json")
         add_library(kon_native_vulkan_android STATIC src/native_vulkan_clear.cpp "${KON_ANDROID_SHADER_DIR}/native_gpu_clear_shader.hpp")

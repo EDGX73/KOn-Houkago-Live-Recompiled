@@ -14,6 +14,42 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def validate_apk_payload(apk):
+    """Check the final signed payload, including the on-device compiler sources."""
+    manifest = "assets/licenses/MANIFEST.sha256"
+    sources = "assets/toolchain/SOURCES/"
+    required = {manifest, "assets/NOTICE.txt", "assets/licenses/INVENTORY.md",
+                "lib/arm64-v8a/libkon_runtime.so", "lib/arm64-v8a/libkon_logicpatch.so",
+                sources + "kon-logic-patch/logic_rate_patch.cpp",
+                sources + "RELINK-KIT/kon-runtime-objects.tar.xz",
+                sources + "RELINK-KIT/relink-runtime.py",
+                sources + "RELINK-KIT/MANIFEST.sha256"}
+    with zipfile.ZipFile(apk) as archive:
+        names = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate APK entry")
+        payload = {name for name in names if not name.startswith("META-INF/")}
+        missing = sorted(required - payload)
+        if missing:
+            raise ValueError("missing Android payload: " + ", ".join(missing))
+        for pattern in (r"ffmpeg-[^/]+\.tar\.xz", r"libiconv-[^/]+\.tar\.gz", r"pspdecrypt[^/]+\.zip"):
+            if not any(re.fullmatch(sources + pattern, name) for name in payload):
+                raise ValueError("missing Android source archive: " + pattern)
+        pending = payload - {manifest}
+        for line in archive.read(manifest).decode("utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            digest, _, name = line.partition("  ")
+            if name not in pending:
+                raise ValueError("invalid or duplicate Android manifest entry: " + name)
+            with archive.open(name) as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError("Android payload hash mismatch: " + name)
+            pending.remove(name)
+        if pending:
+            raise ValueError("unlisted Android payload: " + min(pending))
+
+
 def validate_assets(windows, android, version):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("invalid version")
@@ -42,6 +78,7 @@ def validate_assets(windows, android, version):
             or metadata.get("size") != apk.stat().st_size
             or metadata.get("sha256", "").lower() != sha256(apk)):
         raise ValueError("Android manifest does not identify the APK")
+    validate_apk_payload(apk)
     return files + [mobile, apk]
 
 

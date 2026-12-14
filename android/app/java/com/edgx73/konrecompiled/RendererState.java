@@ -73,13 +73,17 @@ final class RendererState {
         return isVulkanResident(root, runtimeLibrary);
     }
 
+    static boolean hasVulkanBuild(File runtimeLibrary) {
+        return runtimeLibrary != null && runtimeLibrary.isFile()
+                && contains(readBytes(runtimeLibrary), "NativeVulkanClear".getBytes(StandardCharsets.US_ASCII));
+    }
+
     static boolean isVulkanResident(File root, File runtimeLibrary) {
         final String active = lastRenderer(root);
         if (!active.isEmpty()) {
             return "vulkan_resident".equals(active);
         }
-        return runtimeLibrary != null && runtimeLibrary.isFile()
-                && contains(readBytes(runtimeLibrary), "NativeVulkanClear".getBytes(StandardCharsets.US_ASCII));
+        return hasVulkanBuild(runtimeLibrary);
     }
 
     private static byte[] readBytes(File file) {

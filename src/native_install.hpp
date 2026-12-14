@@ -1,6 +1,7 @@
 #pragma once
 #include "psprecomp/sha256.hpp"
 #include "native_disc_integrity.hpp"
+#include "native_port_settings.hpp"
 #include <windows.h>
 #include <commdlg.h>
 #include <array>
@@ -99,9 +100,12 @@ inline bool installed_content_available(const std::filesystem::path& root){
         && disc_integrity::valid_kon_std_cpk(en/"PSP_GAME/USRDIR/std.cpk"))return true;
     return false;
 }
+using IsoInstallProgress = std::function<void(const std::string& phase,unsigned percent)>;
+
 // File dialog for the disc images (several may be chosen).
-inline std::vector<std::filesystem::path> choose_isos(){
+inline std::vector<std::filesystem::path> choose_isos(HWND owner=nullptr){
     std::vector<wchar_t> buffer(32768,L'\0');OPENFILENAMEW o{};o.lStructSize=sizeof o;
+    o.hwndOwner=owner;
     o.lpstrFilter=L"Imagen de disco de PSP (*.iso)\0*.iso\0Todos los archivos\0*.*\0";o.lpstrFile=buffer.data();o.nMaxFile=DWORD(buffer.size());
     o.lpstrTitle=L"Elige tu ISO de K-On! Houkago Live!! (japonesa o inglesa)";o.Flags=OFN_FILEMUSTEXIST|OFN_ALLOWMULTISELECT|OFN_EXPLORER;
     if(!GetOpenFileNameW(&o))return {};
@@ -111,13 +115,26 @@ inline std::vector<std::filesystem::path> choose_isos(){
     return out;
 }
 // Returns 0 when the game is ready to play.
-inline int install_from_isos(std::filesystem::path root,std::vector<std::filesystem::path> isos){
+inline int install_from_isos(std::filesystem::path root,std::vector<std::filesystem::path> isos,IsoInstallProgress progress={},std::string* error_out=nullptr,HWND owner=nullptr){
+    auto report=[&](const std::string& phase,unsigned percent){
+        if(progress)progress(phase,percent);
+        else std::cout<<phase<<"\n"<<std::flush;
+    };
     try{
-        if(isos.empty()){std::cout<<"Elige tu ISO en la ventana que se ha abierto...\n";isos=choose_isos();}
-        if(isos.empty()){std::cout<<"No se eligió ninguna ISO. Abre el juego otra vez y elige tu ISO (o arrástrala sobre el .exe).\n";return 1;}
+        if(isos.empty()){
+            if(!progress)std::cout<<"Elige tu ISO en la ventana que se ha abierto...\n";
+            isos=choose_isos(owner);
+        }
+        if(isos.empty()){
+            const std::string msg="No se eligió ninguna ISO.";
+            if(error_out)*error_out=msg;
+            if(!progress)std::cout<<msg<<" Abre el juego otra vez y elige tu ISO (o arrástrala sobre el .exe).\n";
+            return 1;
+        }
         const auto extracted=root/"analysis"/"extracted";
-        for(const auto& iso:isos){
-            std::cout<<"\nLeyendo "<<iso.filename().string()<<"...\n";
+        for(std::size_t idx=0;idx<isos.size();++idx){
+            const auto& iso=isos[idx];
+            report("Leyendo "+iso.filename().string()+"...",5);
             IsoImage image(iso);
             const auto* std_cpk=image.find("PSP_GAME/USRDIR/std.cpk");
             const auto* snd_cpk=image.find("PSP_GAME/USRDIR/snd.cpk");
@@ -130,24 +147,36 @@ inline int install_from_isos(std::filesystem::path root,std::vector<std::filesys
             const auto target=extracted/disc_integrity::disc_folder(kind);
             const bool already_valid=disc_integrity::valid_disc(target,kind)
                 && (kind==disc_integrity::DiscKind::Japanese || image.matches_file(*std_cpk,target/"PSP_GAME/USRDIR/std.cpk"));
-            if(already_valid){std::cout<<"La versión "<<disc_integrity::disc_label(kind)<<" ya estaba instalada.\n";continue;}
+            if(already_valid){report("La versión "+std::string(disc_integrity::disc_label(kind))+" ya estaba instalada.",85);continue;}
             const auto staging=extracted/(std::string(disc_integrity::disc_folder(kind))+".instalando");std::filesystem::remove_all(staging);
             std::uint64_t total=0,done=0;for(const auto& f:image.files())total+=f.size;
-            std::cout<<"Versión "<<disc_integrity::disc_label(kind)<<": extrayendo "<<image.files().size()<<" archivos ("<<total/1048576u<<" MB)...\n";
-            for(const auto& f:image.files()){image.extract(f,staging/std::filesystem::path(disc_integrity::canonical_iso_path(f.path)));done+=f.size;std::cout<<"\r  "<<(total?done*100u/total:100u)<<" %   "<<std::flush;}
-            std::cout<<"\nComprobando los archivos principales...\n";
+            const std::string label=disc_integrity::disc_label(kind);
+            if(!progress)std::cout<<"Versión "<<label<<": extrayendo "<<image.files().size()<<" archivos ("<<total/1048576u<<" MB)...\n";
+            unsigned last_pct=999;
+            for(const auto& f:image.files()){
+                image.extract(f,staging/std::filesystem::path(disc_integrity::canonical_iso_path(f.path)));
+                done+=f.size;
+                const unsigned pct=total?unsigned(done*100u/total):100u;
+                if(progress){
+                    const unsigned mapped=10u+(pct*70u)/100u;
+                    if(mapped!=last_pct){last_pct=mapped;progress("Extrayendo versión "+label+" ("+std::to_string(pct)+"%)...",mapped);}
+                }else if(pct!=last_pct){last_pct=pct;std::cout<<"\r  "<<pct<<" %   "<<std::flush;}
+            }
+            if(!progress)std::cout<<"\n";
+            report("Comprobando los archivos principales ("+label+")...",82);
             if(const auto problem=disc_integrity::describe_disc_problem(staging,kind);!problem.empty()){
                 std::error_code cleanup;std::filesystem::remove_all(staging,cleanup);
                 throw std::runtime_error(problem+" La instalación anterior se conserva.");
             }
             disc_integrity::publish(staging,target);
-            std::cout<<"Versión "<<disc_integrity::disc_label(kind)<<" instalada.\n";
+            report("Versión "+label+" instalada.",88);
         }
         const bool jp=disc_integrity::valid_disc(extracted/"jp",disc_integrity::DiscKind::Japanese);
         const bool en=disc_integrity::valid_disc(extracted/"en",disc_integrity::DiscKind::English);
         if(!jp && !en)throw std::runtime_error("No hay ninguna versión instalada");
         // The game reads the shared sound bank (same in both discs) from the Japanese folder.
         if(!disc_integrity::matches(extracted/"jp",disc_integrity::sound)){
+            report("Preparando banco de sonido compartido...",90);
             const auto from=extracted/"en/PSP_GAME/USRDIR/snd.cpk",to=extracted/"jp/PSP_GAME/USRDIR/snd.cpk";
             std::filesystem::create_directories(to.parent_path());
             const auto staged=std::filesystem::path(to.string()+".instalando");
@@ -158,29 +187,39 @@ inline int install_from_isos(std::filesystem::path root,std::vector<std::filesys
         if(!std::filesystem::is_regular_file(elf) || psprecomp::sha256_file(elf)!=kElfSha){
             std::filesystem::create_directories(elf.parent_path());
             const auto eboot=extracted/(jp?"jp":"en")/"PSP_GAME/SYSDIR/EBOOT.BIN";
+            const auto staged=std::filesystem::path(elf.string()+".instalando");
+            std::error_code cleanup;std::filesystem::remove(staged,cleanup);
             if(psprecomp::sha256_file(eboot)==kElfSha){
-                std::cout<<"Usando EBOOT ya descifrado...\n";
-                const auto staged=std::filesystem::path(elf.string()+".instalando");
+                report("Usando ejecutable ya descifrado...",94);
                 std::filesystem::copy_file(eboot,staged,std::filesystem::copy_options::overwrite_existing);
-                disc_integrity::publish(staged,elf);
             }else{
-                std::cout<<"Descifrando el programa del juego...\n";
+                report("Descifrando el programa del juego...",94);
                 const auto tool=root/"tools"/"pspdecrypt.exe";
                 if(!std::filesystem::is_regular_file(tool))throw std::runtime_error("Falta tools\\pspdecrypt.exe junto al juego. Vuelve a descomprimir el paquete completo");
-                std::wstring command=L"\""+tool.wstring()+L"\" \""+eboot.wstring()+L"\" -o \""+elf.wstring()+L"\"";
+                std::wstring command=L"\""+tool.wstring()+L"\" \""+eboot.wstring()+L"\" -o \""+staged.wstring()+L"\"";
                 STARTUPINFOW si{};si.cb=sizeof si;si.dwFlags=STARTF_USESHOWWINDOW;si.wShowWindow=SW_HIDE;PROCESS_INFORMATION pi{};
                 if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,root.wstring().c_str(),&si,&pi))throw std::runtime_error("No se pudo ejecutar pspdecrypt");
-                WaitForSingleObject(pi.hProcess,INFINITE);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+                WaitForSingleObject(pi.hProcess,INFINITE);
+                DWORD exit_code=1;GetExitCodeProcess(pi.hProcess,&exit_code);
+                CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+                if(exit_code!=0){std::filesystem::remove(staged,cleanup);throw std::runtime_error("pspdecrypt falló al descifrar EBOOT.BIN (código "+std::to_string(exit_code)+")");}
             }
-            if(!std::filesystem::is_regular_file(elf) || psprecomp::sha256_file(elf)!=kElfSha)throw std::runtime_error("El programa descifrado no es el esperado. Usa la ISO original ULJM05709 o la traducción inglesa sin modificar");
+            if(!std::filesystem::is_regular_file(staged) || psprecomp::sha256_file(staged)!=kElfSha){
+                std::filesystem::remove(staged,cleanup);
+                throw std::runtime_error("El programa descifrado no es el esperado. Usa la ISO original ULJM05709 o la traducción inglesa sin modificar");
+            }
+            disc_integrity::publish(staged,elf);
         }
-        // Only the Japanese disc: start in Japanese (the language can be changed in Settings when both are installed).
+        // Only the Japanese disc: start in Japanese (when both are installed the launcher lets the player choose).
         const auto settings=root/"config"/"settings.ini";
-        if(!en){std::filesystem::create_directories(settings.parent_path());
-            std::string text;{std::ifstream in(settings);std::string line;while(std::getline(in,line))if(line.rfind("language=",0)!=0)text+=line+"\n";}
-            std::ofstream(settings,std::ios::trunc)<<text<<"language=ja\n";}
-        std::cout<<"\nDisco instalado"<<(jp && en?" (idioma: Ajustes > Video).":".")<<"\nPara jugar online: dentro del juego pulsa F8.\n";
+        if(!en)kon::write_port_setting(settings,"language","ja");
+        report("Disco instalado correctamente.",100);
+        if(!progress)std::cout<<"\nDisco instalado. Configura idioma, FPS y gráficos desde el lanzador.\nPara jugar online: dentro del juego pulsa F8.\n";
         return 0;
-    }catch(const std::exception& e){std::cout<<"\nERROR: "<<e.what()<<"\nNo se ha completado la instalación. Si vuelve a pasar, adjunta este mensaje en un issue.\n";return 1;}
+    }catch(const std::exception& e){
+        if(error_out)*error_out=e.what();
+        if(!progress)std::cout<<"\nERROR: "<<e.what()<<"\nNo se ha completado la instalación. Si vuelve a pasar, adjunta este mensaje en un issue.\n";
+        return 1;
+    }
 }
 }

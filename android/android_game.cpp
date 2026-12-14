@@ -21,8 +21,10 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +41,7 @@ namespace {
 std::mutex surface_mutex;
 ANativeWindow* window=nullptr;
 unsigned window_w=0,window_h=0;
+std::atomic<unsigned> target_fps_{60};
 std::atomic<bool> first_present_logged{false};
 std::atomic<bool> focused_{true},closed_{false};
 std::atomic<std::uint32_t> keys_{0};
@@ -47,6 +50,59 @@ JavaVM* vm=nullptr;
 jobject activity=nullptr;
 std::thread game_thread;
 std::mutex game_mutex;
+void* loaded_module_handle=nullptr;
+
+// Dedicated presentation thread: keeps ANativeWindow_lock/copy/unlockAndPost
+// and 2x/3x/4x hires composition completely off the render/game thread.
+std::mutex present_mutex;
+std::condition_variable present_cv;
+std::thread present_thread;
+bool present_stop=false;
+bool present_has_frame=false;
+std::vector<std::uint32_t> pending_pixels;
+std::function<void(std::uint32_t*)> pending_compose;
+unsigned pending_w=0,pending_h=0;
+
+void apply_frame_rate_hint(ANativeWindow* w,unsigned fps){
+    if(!w || !fps)return;
+    using SetFrameRateFn=int32_t(*)(ANativeWindow*,float,int8_t);
+    static const auto fn=reinterpret_cast<SetFrameRateFn>(dlsym(RTLD_DEFAULT,"ANativeWindow_setFrameRate"));
+    if(fn)fn(w,static_cast<float>(fps),0);
+}
+
+void ensure_presenter_started(){
+    if(present_thread.joinable())return;
+    present_stop=false;
+    present_thread=std::thread([]{
+        std::vector<std::uint32_t> work_pixels;
+        for(;;){
+            std::function<void(std::uint32_t*)> compose;
+            unsigned w=0,h=0;
+            {
+                std::unique_lock lock(present_mutex);
+                present_cv.wait(lock,[]{return present_stop || present_has_frame;});
+                if(present_stop && !present_has_frame)break;
+                present_has_frame=false;
+                w=pending_w;h=pending_h;
+                if(pending_compose){
+                    compose=std::move(pending_compose);
+                    pending_compose={};
+                }else{
+                    work_pixels.swap(pending_pixels);
+                }
+            }
+            if(!w || !h)continue;
+            if(compose){
+                work_pixels.resize(static_cast<std::size_t>(w)*h);
+                compose(work_pixels.data());
+            }
+            if(work_pixels.size()>=static_cast<std::size_t>(w)*h){
+                NativeWindow::blit_fps_if_enabled(work_pixels,w,h);
+                present(work_pixels.data(),w,h);
+            }
+        }
+    });
+}
 
 std::string utf8(JNIEnv* env,jstring value){
     if(!value)return {};
@@ -97,8 +153,51 @@ void set_surface(ANativeWindow* value){
     window_w=0;window_h=0;
     if(window){
         ANativeWindow_setBuffersGeometry(window,480,272,WINDOW_FORMAT_RGBA_8888);
+        apply_frame_rate_hint(window,target_fps_.load(std::memory_order_relaxed));
         window_w=480;window_h=272;
     }
+}
+
+void set_target_fps(unsigned fps){
+    if(!fps)return;
+    target_fps_.store(fps,std::memory_order_relaxed);
+    std::lock_guard lock(surface_mutex);
+    if(window)apply_frame_rate_hint(window,fps);
+}
+
+void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height){
+    if(pixels.empty() || !width || !height)return;
+    std::lock_guard lock(present_mutex);
+    ensure_presenter_started();
+    pending_compose={};
+    pending_pixels.swap(pixels);
+    pending_w=width;pending_h=height;
+    present_has_frame=true;
+    present_cv.notify_one();
+}
+
+void present_async_compose(std::function<void(std::uint32_t*)> compose,unsigned width,unsigned height){
+    if(!compose || !width || !height)return;
+    std::lock_guard lock(present_mutex);
+    ensure_presenter_started();
+    pending_compose=std::move(compose);
+    pending_w=width;pending_h=height;
+    present_has_frame=true;
+    present_cv.notify_one();
+}
+
+void stop_presenter(){
+    std::thread t;
+    {
+        std::lock_guard lock(present_mutex);
+        present_stop=true;
+        present_has_frame=false;
+        pending_compose={};
+        pending_pixels.clear();
+        t=std::move(present_thread);
+    }
+    present_cv.notify_all();
+    if(t.joinable())t.join();
 }
 
 void clear_surface(){
@@ -197,6 +296,15 @@ void stop_game_thread(){
         if(game_thread.joinable())thread=std::move(game_thread);
     }
     if(thread.joinable())thread.join();
+    stop_presenter();
+    void* old_handle=nullptr;
+    {
+        std::lock_guard lock(game_mutex);
+        kon_android_game_register=nullptr;
+        old_handle=loaded_module_handle;
+        loaded_module_handle=nullptr;
+    }
+    if(old_handle)dlclose(old_handle);
 }
 }
 
@@ -215,6 +323,7 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
         KON_LOG("game module path is empty");
         return JNI_FALSE;
     }
+    stop_game_thread();
     void* module_handle=dlopen(module_path.c_str(),RTLD_NOW|RTLD_LOCAL);
     if(!module_handle){
         const char* reason=dlerror();
@@ -239,8 +348,8 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
     }
     kon_android_game_register=register_game;
     {
-        stop_game_thread();
         std::lock_guard lock(game_mutex);
+        loaded_module_handle=module_handle;
         if(activity)env->DeleteGlobalRef(activity);
         activity=env->NewGlobalRef(thiz);
     }

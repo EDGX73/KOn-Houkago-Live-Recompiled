@@ -101,6 +101,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!isTaskRoot() && getIntent() != null
+                && Intent.ACTION_MAIN.equals(getIntent().getAction())
+                && getIntent().hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            finish();
+            return;
+        }
         readInstalledVersion();
         gameRoot = new File(getFilesDir(), "root");
         prepareGameRoot();
@@ -228,6 +234,8 @@ public final class MainActivity extends Activity {
         addText(root, getString(R.string.settings_description), 14, COLOR_TEXT, false);
         settingsSummaryView = addText(root, "", 13, COLOR_MUTED, false);
         actionButtons.add(addButton(root, R.string.button_settings, view -> openSettings()));
+        actionButtons.add(addButton(root, R.string.button_controls_remap,
+                view -> startActivity(new Intent(this, ControlsActivity.class))));
         actionButtons.add(addButton(root, R.string.button_controls_help,
                 view -> HelpDialog.show(this)));
         refreshSettingsSummary();
@@ -666,8 +674,23 @@ public final class MainActivity extends Activity {
         if (settingsSummaryView == null) {
             return;
         }
+        final String savedRenderer = GameSettings.get(gameRoot, "renderer");
+        final boolean cpu = "cpu".equals(savedRenderer);
+        int scale = 1;
+        try {
+            final String s = GameSettings.get(gameRoot, "internal_scale");
+            if (s != null) scale = Math.max(1, Math.min(4, Integer.parseInt(s.trim())));
+        } catch (NumberFormatException ignored) {
+        }
+        int fps = cpu ? 30 : 60;
+        try {
+            final String f = GameSettings.get(gameRoot, "logic_fps");
+            if (f != null) fps = Math.max(30, Math.min(120, Integer.parseInt(f.trim())));
+        } catch (NumberFormatException ignored) {
+        }
+        final String videoLabel = cpu ? "CPU" : ("Vulkan " + scale + "×");
         settingsSummaryView.setText(getString(R.string.settings_summary,
-                languageLabel(gameLanguage()), installedDiscsLabel()));
+                languageLabel(gameLanguage()), installedDiscsLabel(), fps, videoLabel));
     }
 
     private void openSettings() {

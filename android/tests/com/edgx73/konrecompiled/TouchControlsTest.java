@@ -33,6 +33,14 @@ public final class TouchControlsTest {
 
     public static void main(String[] args) throws Exception {
         if (Looper.myLooper() == null) Looper.prepareMainLooper();
+        // app_process has no Application.bindApplication. Newer Android versions
+        // need a process-local shared memory instance before creating any View.
+        try {
+            Class<?> memory = Class.forName("com.android.internal.os.ApplicationSharedMemory");
+            memory.getMethod("setInstance", memory).invoke(null, memory.getMethod("create").invoke(null));
+        } catch (ClassNotFoundException ignored) {
+            // Older framework.
+        }
         Class<?> activityThread = Class.forName("android.app.ActivityThread");
         Object thread = activityThread.getMethod("systemMain").invoke(null);
         Context context = (Context) activityThread.getMethod("getSystemContext").invoke(thread);
@@ -42,18 +50,20 @@ public final class TouchControlsTest {
         view.setCallback((buttons, x, y, active) -> {
             state[0] = buttons; state[1] = x; state[2] = y; state[3] = active ? 1 : 0;
         });
-        // Face centres at (840,300), radius 42.5; offset is 53.125.
-        send(view, MotionEvent.ACTION_DOWN, 893, 300);
+        TouchLayout pad = new TouchLayout();
+        pad.resize(1000, 500, 100, 50);
+        float cx = pad.x[1], cy = pad.y[1], tx = pad.x[0], ty = pad.y[0];
+        send(view, MotionEvent.ACTION_DOWN, cx, cy);
         check(state[0] == 0x2000, "circle down");
-        send(view, MotionEvent.ACTION_POINTER_DOWN | (1 << 8), 893, 300, 840, 247);
+        send(view, MotionEvent.ACTION_POINTER_DOWN | (1 << 8), cx, cy, tx, ty);
         check(state[0] == 0x3000, "circle + triangle chord");
-        send(view, MotionEvent.ACTION_POINTER_UP, 893, 300, 840, 247);
+        send(view, MotionEvent.ACTION_POINTER_UP, cx, cy, tx, ty);
         check(state[0] == 0x1000 && state[3] == 1, "lift first pointer immediately");
-        send(view, MotionEvent.ACTION_POINTER_UP | (1 << 8), 893, 300, 840, 247);
+        send(view, MotionEvent.ACTION_POINTER_UP | (1 << 8), cx, cy, tx, ty);
         check(state[0] == 0x2000, "lift second pointer immediately");
-        send(view, MotionEvent.ACTION_CANCEL, 893, 300);
+        send(view, MotionEvent.ACTION_CANCEL, cx, cy);
         check(state[0] == 0 && state[1] == 128 && state[3] == 0, "cancel neutral");
-        send(view, MotionEvent.ACTION_DOWN, 893, 300);
+        send(view, MotionEvent.ACTION_DOWN, cx, cy);
         view.releaseAll();
         check(state[0] == 0 && state[3] == 0, "hide/focus loss releases input");
         System.out.println("PASS real MotionEvent multitouch release, cancel and focus reset");

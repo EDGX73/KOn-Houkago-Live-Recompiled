@@ -31,12 +31,17 @@ public:
             static_cast<std::uint32_t>((within/1000000ull)%60),static_cast<std::uint32_t>(within%1000000ull)};
     }
     std::uint64_t system_microseconds() const {
-        const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(Steady::now()-start_).count();
+        const auto now=paused_?pause_start_:Steady::now();
+        const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(now-start_).count();
         return elapsed>0?static_cast<std::uint64_t>(elapsed):0;
     }
+    void pause(){if(!paused_){pause_start_=Steady::now();paused_=true;}}
+    void resume(){if(paused_){start_+=Steady::now()-pause_start_;paused_=false;}}
     std::uint64_t rtc_tick() const {return base_+system_microseconds();}
 private:
     Steady::time_point start_;
+    Steady::time_point pause_start_{};
+    bool paused_=false;
     std::uint64_t base_;
 };
 }

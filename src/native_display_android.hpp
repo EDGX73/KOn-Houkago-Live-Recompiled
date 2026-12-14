@@ -28,6 +28,10 @@ ANativeWindow* surface();
 void set_surface(ANativeWindow* surface);
 void clear_surface();
 void present(const std::uint32_t* pixels,unsigned width,unsigned height);
+void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height);
+void present_async_compose(std::function<void(std::uint32_t*)> compose,unsigned width,unsigned height);
+void set_target_fps(unsigned fps);
+void stop_presenter();
 bool focused();
 void set_focused(bool focused);
 bool closed();
@@ -117,19 +121,20 @@ public:
     void present_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height,bool new_frame,std::uint64_t /*input_us*/=0){
         if(new_frame)frames_submitted_.fetch_add(1,std::memory_order_relaxed);
 #ifdef __ANDROID__
-        // The FPS counter Windows draws with GDI: Android has no window text, so
-        // it is blitted into the composed frame before the copy.
-        if(show_fps().load())draw_fps_overlay(pixels,width,height);
-        present_pixels(pixels.data(),width,height);
+        android_window::present_async_swap(pixels,width,height);
 #else
         (void)pixels;(void)width;(void)height;
 #endif
     }
-    void present_compose(Compose compose,unsigned width,unsigned height,bool new_frame,std::uint64_t input_us=0){
+    void present_compose(Compose compose,unsigned width,unsigned height,bool new_frame,std::uint64_t /*input_us*/=0){
         if(!compose)return;
+        if(new_frame)frames_submitted_.fetch_add(1,std::memory_order_relaxed);
+#ifdef __ANDROID__
+        android_window::present_async_compose(std::move(compose),width,height);
+#else
         std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width)*height);
         compose(pixels.data());
-        present_swap(pixels,width,height,new_frame,input_us);
+#endif
     }
     void present(std::vector<std::uint32_t> pixels,unsigned width,unsigned height,bool new_frame,std::uint64_t input_us=0){
         present_swap(pixels,width,height,new_frame,input_us);
@@ -175,24 +180,31 @@ private:
         if(!width || !height || pixels.size()<std::size_t(width)*height)return;
         const double fps=fps_value().load();
         char text[24]{};if(fps>0.0)std::snprintf(text,sizeof(text),"FPS %.1f",fps);else std::snprintf(text,sizeof(text),"FPS --");
-        constexpr unsigned kScale=2,glyph_w=5,glyph_h=7,advance=6;
+        const unsigned kScale=2u*std::max(1u,width/480u);
+        constexpr unsigned glyph_w=5,glyph_h=7,advance=6;
         const unsigned length=static_cast<unsigned>(std::strlen(text));
-        const unsigned box_x=4,box_y=4,box_w=length*advance*kScale+6u,box_h=glyph_h*kScale+6u;
+        const unsigned pad=std::max(3u,3u*(width/480u));
+        const unsigned box_x=pad,box_y=pad,box_w=length*advance*kScale+pad*2u,box_h=glyph_h*kScale+pad*2u;
         const auto put=[&](unsigned x,unsigned y,std::uint32_t colour){
             if(x<width && y<height)pixels[std::size_t(y)*width+x]=colour;
         };
         for(unsigned y=box_y;y<box_y+box_h;++y)for(unsigned x=box_x;x<box_x+box_w;++x)put(x,y,0xFF000000u);
-        unsigned pen=box_x+3u;
+        unsigned pen=box_x+pad;
         for(unsigned n=0;n<length;++n){
             if(const auto* glyph=glyph_for(text[n])){
                 for(unsigned row=0;row<glyph_h;++row)for(unsigned col=0;col<glyph_w;++col)
                     if(glyph[row] & (1u<<(glyph_w-1u-col)))
                         for(unsigned sy=0;sy<kScale;++sy)for(unsigned sx=0;sx<kScale;++sx)
-                            put(pen+col*kScale+sx,box_y+3u+row*kScale+sy,0xFFFFFFFFu);
+                            put(pen+col*kScale+sx,box_y+pad+row*kScale+sy,0xFFFFFFFFu);
             }
             pen+=advance*kScale;
         }
     }
+public:
+    static void blit_fps_if_enabled(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height){
+        if(show_fps().load(std::memory_order_relaxed))draw_fps_overlay(pixels,width,height);
+    }
+private:
 #endif
 };
 }

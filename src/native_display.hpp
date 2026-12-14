@@ -426,7 +426,14 @@ private:
         std::swprintf(fps_text_,64,L"FPS: %.1f",fps);
         // Rendered resolution: the size of the frames being shown (272p original, 272p x N enlarged).
         wchar_t title[200];std::swprintf(title,200,L"K-On! Houkago Live!! Recompiled " KON_VERSION_WIDE L" | FPS: %.1f | %ux%u (%up)",fps,width_,height_,height_);SetWindowTextW(hwnd,title);
-        RECT overlay{8,8,130,36};InvalidateRect(hwnd,&overlay,FALSE);
+        if(show_fps().load()){
+            RECT client{};GetClientRect(hwnd,&client);
+            const double scale=overlay_scale(client.right,client.bottom);
+            const int margin=std::max(4,int(8*scale)),font=overlay_font_px(scale,client.bottom);
+            const int fps_w=std::min(int(client.right)-2*margin,int(122*scale)),fps_h=font+std::max(4,int(6*scale));
+            RECT overlay{margin,margin,margin+std::max(fps_w,130),margin+std::max(fps_h,36)};
+            InvalidateRect(hwnd,&overlay,FALSE);
+        }
     }
     void release_paint_buffer(){
         if(paint_dc_ && paint_previous_)SelectObject(paint_dc_,paint_previous_);
@@ -590,6 +597,7 @@ public:
     std::uint64_t present_us()const{return present_us_;}
     std::string presenter()const{return window_?window_->presenter_name():"none";}
     bool fps_available()const{return fps_available_;}
+    bool has_window() const {return window_!=nullptr;}
     bool closed() const{return window_ && window_->closed();}
     bool minimized() const{return window_ && window_->minimized();}
     std::uint64_t window_frames() const{return window_?window_->window_frames():0;}

@@ -40,6 +40,7 @@
 #endif
 #ifdef __ANDROID__
 #include "../android/game_module_abi.hpp"
+#include <android/log.h>
 #include <dlfcn.h>
 #endif
 #include <array>
@@ -226,9 +227,11 @@ public:
         display_.set_input_time(kon::NativeWindow::host_us());
         return pad;
     }),renderer_(runtime.memory(),raster_threads,true,true,persistent_texture_cache),media_(content.root()) {
-        // The Settings FPS row draws its own sprites from kernel RAM, which the game never maps: its
-        // memory layout and allocation UIDs stay exactly as on the PSP.
-        settings_fps_=std::make_unique<kon::NativeSettingsFps>(rt.memory(),kSettingsFpsScratch,kon::NativeSettingsFps::kScratchBytes);
+        // In 0.4.0, PC video/FPS/language settings live in the pre-game launcher
+        // (matching Android) instead of the injected in-game "Video" row.
+        // KON_INGAME_VIDEO_ROW=1 re-enables the legacy row for debugging.
+        if(std::getenv("KON_INGAME_VIDEO_ROW"))
+            settings_fps_=std::make_unique<kon::NativeSettingsFps>(rt.memory(),kSettingsFpsScratch,kon::NativeSettingsFps::kScratchBytes);
     }
     std::unique_ptr<kon::NativeSettingsFps> settings_fps_;
     std::filesystem::path port_settings_path;
@@ -248,18 +251,15 @@ public:
         kon::VideoRequest request;
         if(!kon::take_video_request(request))return;
         if(request.scale){
-#ifdef KON_HAS_NATIVE_VULKAN
-            const auto scale=std::clamp(request.scale,1u,4u);
-            renderer_.request_internal_scale(scale);
-            const bool saved=kon::write_port_setting(port_settings_file(),"internal_scale",std::to_string(scale));
-            calls.push_back("VideoSettings internal_scale="+std::to_string(scale)+" saved="+std::to_string(saved));
-#else
-            // The CPU rasterizer always draws at 480x272 (request_internal_scale
-            // only acts with the Vulkan raster backend), so the value is neither
-            // applied nor saved: the app must hide the option until Vulkan lands.
-            static bool told=false;
-            if(!told || request.scale!=1u){told=true;if(request.scale!=1u)std::cout<<"video_settings_scale_ignored="<<request.scale<<" reason=cpu_renderer (no Vulkan backend)\n";}
-#endif
+            if(gpu_raster_backend_){
+                const auto scale=std::clamp(request.scale,1u,4u);
+                renderer_.request_internal_scale(scale);
+                const bool saved=kon::write_port_setting(port_settings_file(),"internal_scale",std::to_string(scale));
+                calls.push_back("VideoSettings internal_scale="+std::to_string(scale)+" saved="+std::to_string(saved));
+            }else{
+                static bool told=false;
+                if(!told || request.scale!=1u){told=true;if(request.scale!=1u)std::cout<<"video_settings_scale_ignored="<<request.scale<<" reason=cpu_renderer (no Vulkan backend)\n";}
+            }
         }
         if(request.show_fps>=0){
             kon::NativeWindow::show_fps()=request.show_fps!=0;
@@ -280,10 +280,12 @@ public:
                 if(!told){told=true;std::cout<<"video_settings_fps_ignored="<<fps<<" reason=module_logic_rate_static (G-CG)\n";}
                 fps=30;
             }
-            // CPU raster at 480x272 (no Vulkan): above 60 only spends CPU.
-            if(fps>60){static bool told60=false;if(!told60){told60=true;std::cout<<"video_settings_fps_clamped="<<fps<<" max=60 reason=cpu_renderer\n";}fps=60;}
+            if(!gpu_raster_backend_ && fps>60){static bool told60=false;if(!told60){told60=true;std::cout<<"video_settings_fps_clamped="<<fps<<" max=60 reason=cpu_renderer\n";}fps=60;}
 #endif
             logic_rate.set_target(fps);
+#ifdef __ANDROID__
+            kon::android_window::set_target_fps(fps);
+#endif
             std::cout<<"logic_rate_fps="<<fps<<'\n';
             kon::write_port_setting(port_settings_file(),"logic_fps",std::to_string(fps));
             calls.push_back("VideoSettings logic_fps="+std::to_string(fps));
@@ -475,7 +477,8 @@ public:
     void init_screen_mode(bool full){display_.set_fullscreen(full);window_fullscreen_=full;if(settings_fps_)settings_fps_->set_fullscreen(full);}
     void follow_window_screen_mode(){
         const bool full=display_.fullscreen();if(full==window_fullscreen_)return;window_fullscreen_=full;
-        if(settings_fps_ && settings_fps_->fullscreen()!=full){settings_fps_->set_fullscreen(full);kon::write_port_setting(port_settings_file(),"fullscreen",full?"1":"0");}
+        if(settings_fps_)settings_fps_->set_fullscreen(full);
+        kon::write_port_setting(port_settings_file(),"fullscreen",full?"1":"0");
     }
     // Internal resolution chosen in Settings: applied by the render thread
     // between batches, saved for the next start.
@@ -2225,6 +2228,19 @@ private:
         ++t.releases;make_ready(t);
     }
     void pump_timeouts() {
+#ifdef __ANDROID__
+        if(display_.has_window() && !display_.focused() && !display_.closed()){
+            renderer_.drain();
+            clock_.pause();
+            audio_.set_paused(true);
+            while(!display_.focused() && !display_.closed()){
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            }
+            audio_.set_paused(false);
+            clock_.resume();
+            if(display_.closed()){rt.stop("Native game window closed");return;}
+        }
+#endif
         const auto now=clock_.system_microseconds();display_.update(now);audio_.poll();controls_.update(now);
         if(requested_render_frames && verified_render_frames<requested_render_frames && !frame_stream && now>=verify_render_after_us){if(resident_gpu_ownership)complete_gpu_batch();frame_stream=std::make_unique<kon::NativeFrameStream>(rt.memory());renderer_.set_frame_stream(frame_stream.get());}
         if(profile_frames && now>=next_frame_sample_us_ && frame_samples_.size()<18001u){
@@ -2239,6 +2255,30 @@ private:
         if(now>=next_progress_us_){next_progress_us_=now+5000000;const auto latency=display_.take_latency();check_freeze();
             try{renderer_.drain();}catch(const std::exception& error){rt.stop(error.what());return;} // counters below belong to the render thread
             std::cout<<"native_progress elapsed_ms="<<now/1000u<<" active_uid="<<psprecomp::runtime_thread_uid()<<" pc="<<psprecomp::hex32(rt.cpu().pc)<<" ra="<<psprecomp::hex32(rt.cpu().gpr[31])<<" draw_pixels="<<renderer_.draw_pixels<<" render_clear_us="<<render_time_us_[0]<<" render_2d_us="<<render_time_us_[1]<<" render_3d_us="<<render_time_us_[2]<<" projected_draws="<<projected_draws_<<" gpu_clear_primitives="<<renderer_.gpu_clear_primitives<<" gpu_clear_pixels="<<renderer_.gpu_clear_pixels<<" gpu_triangle_primitives="<<renderer_.gpu_triangle_primitives<<" gpu_triangle_pixels="<<renderer_.gpu_triangle_pixels<<" render_gpu_batch_us="<<gpu_batch_time_us<<" gpu_raster_primitives="<<renderer_.gpu_raster_primitives<<" gpu_raster_pixels="<<renderer_.gpu_raster_pixels<<" texture_cache_preparations="<<renderer_.texture_cache_preparations<<" texture_cache_hits="<<renderer_.texture_cache_hits<<" submitted_frames="<<display_.submitted_frames()<<" gpu_resident_words_reused="<<renderer_.gpu_resident_words_reused<<" gpu_collect_wait_us="<<renderer_.gpu_collect_wait_us<<" gpu_upload_us="<<renderer_.gpu_profile()[0]/1000u<<" gpu_shade_us="<<renderer_.gpu_profile()[1]/1000u<<" gpu_readback_us="<<renderer_.gpu_profile()[2]/1000u<<" gpu_dispatches="<<renderer_.gpu_profile()[3]<<" gpu_barriers="<<renderer_.gpu_profile()[4]<<" gpu_tile_job_pixels="<<renderer_.gpu_profile()[5]<<" input_latency_avg_us="<<(latency.frames?latency.total_us/latency.frames:0)<<" input_latency_max_us="<<latency.max_us<<" render_drains="<<renderer_.async_drains<<" drain_wait_us="<<renderer_.drain_wait_us<<" present_wait_us="<<renderer_.present_wait_us<<" vram_service_syncs="<<vram_service_syncs_<<" vram_hook_calls="<<vram_hook_calls_<<" vram_hook_collects="<<vram_hook_collects_<<" queued_draws="<<renderer_.pending_draws<<" queue_flushes="<<renderer_.pending_flushes<<" nonfinite_triangles="<<renderer_.nonfinite_triangles<<" overlap_waits="<<renderer_.overlap_waits[0]<<","<<renderer_.overlap_waits[1]<<","<<renderer_.overlap_waits[2]<<","<<renderer_.overlap_waits[3]<<","<<renderer_.overlap_waits[4]<<","<<renderer_.overlap_waits[5]<<" draw_covered_pixels="<<renderer_.draw_covered_pixels<<" display_present_us="<<display_.present_us()<<" presenter="<<display_.presenter()<<" hires_presents="<<display_.hires_presents()<<" hires_fallback_tiles="<<display_.hires_fallback_tiles()<<" hires_bad_presents="<<display_.hires_bad_presents()<<" idle_wait_us="<<idle_wait_us_<<" hook_collect_wait_us="<<hook_collect_wait_us<<" vblank_caught_up="<<vblank_caught_up_<<" masked_blocks="<<masked_blocks_<<" logic_ticks="<<logic_rate.published_ticks<<" logic_steps30="<<logic_rate.published_steps30<<" batch_clears="<<renderer_.batch_clear_primitives<<" flush_clear_vram="<<renderer_.flush_reasons[1]<<" flush_unsafe="<<renderer_.flush_reasons[2]<<" flush_identity="<<renderer_.flush_reasons[3]<<" flush_capacity="<<renderer_.flush_reasons[4]<<" texture_compared_bytes="<<kon::NativeTexture::compared_bytes()<<" vram_texture_flushes="<<renderer_.vram_texture_flushes<<" gpu_submits="<<renderer_.gpu_profile()[3]<<" vblank_waits="<<vblank_waits_[0]<<","<<vblank_waits_[1]<<","<<vblank_waits_[2]<<","<<vblank_waits_[3]<<" time_calls="<<time_calls_[0]<<","<<time_calls_[1]<<","<<time_calls_[2]<<","<<time_calls_[3]<<" guest_task_us="<<[&]{std::uint64_t total=0;for(const auto& [uid,t]:threads)total+=t.running_us;return total;}()<<"\n";
+#ifdef __ANDROID__
+            {
+                static std::uint64_t p_us=0,p_frames=0,p_r2d=0,p_r3d=0,p_rc=0,p_gwait=0,p_gup=0,p_gsh=0,p_grb=0,p_gdisp=0,p_pres=0,p_pwait=0,p_dwait=0,p_guest=0,p_idle=0,p_proj=0;
+                const auto gp=renderer_.gpu_profile();
+                std::uint64_t guest_us=0;for(const auto& [uid,t]:threads)guest_us+=t.running_us;
+                if(p_us && now>p_us && display_.submitted_frames()>=p_frames && gp[1]>=p_gsh){
+                    const double sec=double(now-p_us)/1e6;
+                    const auto df=display_.submitted_frames()-p_frames;
+                    __android_log_print(ANDROID_LOG_INFO,"kon",
+                        "perf %.1fs fps=%.1f (df=%llu proj=%llu) r2d=%llums r3d=%llums clr=%llums gwait=%llums gpu(up=%llu sh=%llu rb=%llu disp=%llu) pres=%llums pwait=%llums dwait=%llums guest=%llums idle=%llums fl=%llu,%llu,%llu,%llu ov=%llu,%llu,%llu,%llu,%llu",
+                        sec,df/sec,(unsigned long long)df,(unsigned long long)(projected_draws_-p_proj),
+                        (unsigned long long)((render_time_us_[1]-p_r2d)/1000u),(unsigned long long)((render_time_us_[2]-p_r3d)/1000u),(unsigned long long)((render_time_us_[0]-p_rc)/1000u),
+                        (unsigned long long)((renderer_.gpu_collect_wait_us-p_gwait)/1000u),
+                        (unsigned long long)((gp[0]-p_gup)/1000000u),(unsigned long long)((gp[1]-p_gsh)/1000000u),(unsigned long long)((gp[2]-p_grb)/1000000u),(unsigned long long)(gp[3]-p_gdisp),
+                        (unsigned long long)((display_.present_us()-p_pres)/1000u),(unsigned long long)((renderer_.present_wait_us-p_pwait)/1000u),(unsigned long long)((renderer_.drain_wait_us-p_dwait)/1000u),
+                        (unsigned long long)((guest_us-p_guest)/1000u),(unsigned long long)((idle_wait_us_-p_idle)/1000u),
+                        (unsigned long long)renderer_.flush_reasons[1],(unsigned long long)renderer_.flush_reasons[2],(unsigned long long)renderer_.flush_reasons[3],(unsigned long long)renderer_.flush_reasons[4],
+                        (unsigned long long)renderer_.overlap_waits[0],(unsigned long long)renderer_.overlap_waits[1],(unsigned long long)renderer_.overlap_waits[2],(unsigned long long)renderer_.overlap_waits[3],(unsigned long long)renderer_.overlap_waits[4]);
+                }
+                p_us=now;p_frames=display_.submitted_frames();p_r2d=render_time_us_[1];p_r3d=render_time_us_[2];p_rc=render_time_us_[0];
+                p_gwait=renderer_.gpu_collect_wait_us;p_gup=gp[0];p_gsh=gp[1];p_grb=gp[2];p_gdisp=gp[3];
+                p_pres=display_.present_us();p_pwait=renderer_.present_wait_us;p_dwait=renderer_.drain_wait_us;p_guest=guest_us;p_idle=idle_wait_us_;p_proj=projected_draws_;
+            }
+#endif
             std::cout<<"native_audio_device elapsed_ms="<<now/1000u<<" block_frames="<<kon::NativeAudio::block_frames()<<" underruns="<<audio_.device_underruns()<<'\n';
             for(unsigned channel=0;channel<8;++channel){const auto d=audio_.diagnostics(channel);if(d.submitted_frames)
                 std::cout<<"native_audio_progress elapsed_ms="<<now/1000u<<" channel="<<channel<<" submitted_frames="<<d.submitted_frames<<" copied_frames="<<d.completed_frames<<" device_played_frames="<<d.played_frames<<" queued_buffers="<<d.queued_buffers<<" empty_queue_submissions="<<d.empty_queue_submissions<<" mixer_gap_count="<<d.gap_count<<" mixer_gap_us="<<d.gap_microseconds<<" max_mixer_gap_us="<<d.max_gap_microseconds<<"\n";
@@ -2708,7 +2748,10 @@ int main(int argc,char** argv) {
         // Without --language, the language chosen in Settings (config/settings.ini).
         if(!language_given){
             const auto file=settings_file.empty()?root/"config"/"settings.ini":settings_file;
-            if(const auto saved=kon::read_port_setting(file,"language");saved && (*saved=="en" || *saved=="ja"))language=*saved;
+            if(const auto saved=kon::read_port_setting(file,"language");saved && !saved->empty()){
+                const bool valid_id=std::all_of(saved->begin(),saved->end(),[](unsigned char c){return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-';});
+                if(valid_id)language=*saved;
+            }
         }
         // Playing (a normal window): no dispatch limit. The 100 million default
         // is a diagnostic bound; a long session at 120/165 FPS passed it and
@@ -2783,18 +2826,36 @@ int main(int argc,char** argv) {
         // Normal use needs no renderer options: the fastest verified path is the
         // resident Vulkan batch on the automatically selected GPU, with CPU
         // rendering as the fallback when no capable Vulkan device exists.
-        const bool explicit_renderer=cpu_renderer || vulkan_clear || vulkan_triangles || vulkan_raster;
+        const auto cfg_file=settings_file.empty()?content.root()/"config"/"settings.ini":settings_file;
+        bool explicit_renderer=cpu_renderer || vulkan_clear || vulkan_triangles || vulkan_raster;
+        if(!explicit_renderer){
+            if(const auto saved_renderer=kon::read_port_setting(cfg_file,"renderer")){
+                if(*saved_renderer=="cpu"){cpu_renderer=true;explicit_renderer=true;}
+            }
+        }
+        if(gpu_adapter=="auto"){
+            if(const auto saved_gpu=kon::read_port_setting(cfg_file,"gpu_adapter");saved_gpu && !saved_gpu->empty())gpu_adapter=*saved_gpu;
+        }
         if(!raster_threads_given)raster_threads=std::clamp(std::thread::hardware_concurrency(),1u,16u);
 #ifdef KON_HAS_NATIVE_VULKAN
+        kon::NativeVulkanClear::set_pipeline_cache_path(content.root()/"config"/"vk_pipeline_cache.bin");
+        std::unique_ptr<kon::NativeVulkanClear> gpu_clear,frame_verification_gpu;
         if(!explicit_renderer){
-            try{kon::NativeVulkanClear probe(false,true,gpu_adapter);if(probe.raster_supported()){vulkan_raster=vulkan_batch=resident_gpu_ownership=true;}}
-            catch(const std::exception& error){std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';}
+            try{
+                auto probe=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);
+                if(probe->raster_supported()){vulkan_raster=vulkan_batch=resident_gpu_ownership=true;gpu_clear=std::move(probe);}
+            }catch(const std::exception& error){std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';}
         }
         std::cout<<"native_renderer="<<(vulkan_raster?(resident_gpu_ownership?"vulkan_resident":"vulkan"):"cpu")<<" raster_threads="<<raster_threads<<'\n';
         kon::set_renderer_kind(vulkan_raster?(resident_gpu_ownership?kon::RendererKind::VulkanResident:kon::RendererKind::Vulkan):kon::RendererKind::Cpu);
-        std::unique_ptr<kon::NativeVulkanClear> gpu_clear,frame_verification_gpu;
         if(verify_frames)frame_verification_gpu=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);
-        if(vulkan_clear || vulkan_triangles || vulkan_raster){gpu_clear=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);kon::NativeWindow::preferred_adapter()=gpu_clear->adapter();std::cout<<"native_vulkan_clear_adapter="<<gpu_clear->adapter()<<" (experimental; optional native clear, flat and textured raster passes)\n";std::cout<<"native_vulkan_staging_memory_flags="<<gpu_clear->memory_flags()<<'\n';}
+        if((vulkan_clear || vulkan_triangles || vulkan_raster) && !gpu_clear)gpu_clear=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);
+        if(gpu_clear){
+            gpu_clear->set_fast_raster(!verify_frames && !std::getenv("KON_EXACT_1X"));
+            kon::NativeWindow::preferred_adapter()=gpu_clear->adapter();
+            std::cout<<"native_vulkan_clear_adapter="<<gpu_clear->adapter()<<" fast_raster="<<(gpu_clear->fast_raster()?1:0)<<" (native clear, flat and textured raster passes)\n";
+            std::cout<<"native_vulkan_staging_memory_flags="<<gpu_clear->memory_flags()<<'\n';
+        }
 #else
         if(vulkan_clear || vulkan_triangles || vulkan_raster)throw std::runtime_error("This build does not include the native Vulkan clear backend");
 #endif
@@ -2811,13 +2872,31 @@ int main(int argc,char** argv) {
         services.running_language_=content.language();if(services.settings_fps_){services.settings_fps_->set_language(content.language());
             // One disc installed: the language column stays on it.
             const auto langs=content.available_languages();services.settings_fps_->set_language_choice(std::count(langs.begin(),langs.end(),"ja") && std::count(langs.begin(),langs.end(),"en"));}
-        if(!logic_fps){const auto saved=kon::read_port_setting(services.port_settings_file(),"logic_fps");try{logic_fps=saved?std::stoul(*saved):30u;}catch(const std::exception&){logic_fps=30u;}if(!kon::NativeLogicRate::supported(logic_fps))logic_fps=30u;}
+        if(!logic_fps){
+            const auto saved=kon::read_port_setting(services.port_settings_file(),"logic_fps");
+#ifdef __ANDROID__
+            const unsigned default_fps=(window && vulkan_raster && kon::rate_mirror_bound())?60u:30u;
+#else
+            const unsigned default_fps=30u;
+#endif
+            try{logic_fps=saved?std::stoul(*saved):default_fps;}catch(const std::exception&){logic_fps=default_fps;}
+            if(!kon::NativeLogicRate::supported(logic_fps))logic_fps=default_fps;
+        }
+#ifdef __ANDROID__
+        if(logic_fps!=30u && !kon::rate_mirror_bound())logic_fps=30u;
+        kon::android_window::set_target_fps(logic_fps);
+#endif
         // Screen mode: the window opens full screen when that was saved (played windows only).
         // FPS counter (F3): saved as show_fps in config/settings.ini.
         if(window && !show_test_window){const auto file=services.port_settings_file();const auto saved=kon::read_port_setting(file,"show_fps");
             kon::NativeWindow::show_fps()=!(saved && *saved=="0");
             kon::NativeWindow::fps_toggled()=[file](bool on){kon::write_port_setting(file,"show_fps",on?"1":"0");};}
-        if(window && !show_test_window){const auto saved=kon::read_port_setting(services.port_settings_file(),"fullscreen");const bool full=saved && *saved=="1";
+        if(window && !show_test_window){const auto saved=kon::read_port_setting(services.port_settings_file(),"fullscreen");
+#ifdef __ANDROID__
+            const bool full=!(saved && *saved=="0");
+#else
+            const bool full=saved && *saved=="1";
+#endif
             services.init_screen_mode(full);}
         else if(test_fullscreen)services.init_screen_mode(true); // visible tests at the screen's real resolution
         services.logic_rate.set_target(logic_fps);if(services.settings_fps_)services.settings_fps_->set_rate(logic_fps);services.logic_rate.set_fixed_step(logic_fixed_step);
