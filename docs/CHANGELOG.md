@@ -3,6 +3,22 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.5.0](RELEASE_0.5.0.md) — 14 de diciembre
+
+- **Calidad gráfica y antialiasing (Windows y Android):** filtro de bordes en
+  presentación (`present_edges.glsl`), muestreo completo por píxel en sprites
+  y textos proyectados a 2×/3×/4×, escalado híbrido sin efecto «plastilina» en
+  ilustraciones 2D (pantalla de título) y early-Z en el shader por bloques 3×/4×.
+- **Contador de FPS personalizable (Windows y Android):** estilo minimalista
+  sin fondo por defecto, con opciones de **posición** (4 esquinas), **tamaño**
+  (`Pequeño`/`Mediano`/`Grande`) y **fondo** (`Sin fondo`/`Translúcido`).
+- **Interfaz mejorada en Android:** lanzador principal, Ajustes y Controles
+  rediseñados con botones grandes, textos más legibles, vista adaptativa en
+  horizontal y conservación del estado al girar la pantalla.
+- **Estabilidad:** correcciones de minimizado/redimensionado Vulkan y respaldo
+  automático de GPU en Windows; correcciones de ciclo de vida (`GlobalRef`,
+  `surfaceChanged`, `WindowInsets`) en Android.
+
 ## [0.4.0](RELEASE_0.4.0.md) — 14 de diciembre
 
 - **Windows** incorpora un lanzador para instalar el juego, configurar los

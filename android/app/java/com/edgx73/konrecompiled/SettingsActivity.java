@@ -24,9 +24,8 @@ import java.util.List;
  * Player settings that the app can apply without changing the runtime source.
  *
  * <p>The language is saved in config/settings.ini, the exact format the runtime
- * reads, and passed to the game activity. The G-RT contract also lets the app
- * request internal scale, fullscreen and the FPS overlay while the game is
- * running. The runtime accepts rates above 30 only when the generated module
+ * reads, and passed to the game activity. The launcher saves the complete
+ * selection before starting the game. The runtime accepts rates above 30 only when the generated module
  * exports the matching logic-rate symbols.
  */
 public final class SettingsActivity extends Activity {
@@ -43,6 +42,11 @@ public final class SettingsActivity extends Activity {
     private RadioGroup rendererGroup;
     private RadioGroup scales;
     private RadioGroup fpsGroup;
+    private RadioGroup fpsPosGroup;
+    private RadioGroup fpsSizeGroup;
+    private RadioGroup fpsStyleGroup;
+    private LinearLayout fpsCustomBox;
+    private ScrollView settingsScroll;
     private CheckBox showFps;
     private CheckBox fullscreen;
     private String currentLanguage;
@@ -50,6 +54,9 @@ public final class SettingsActivity extends Activity {
     private int currentScale;
     private int currentFps;
     private boolean currentShowFps;
+    private String currentFpsPos;
+    private String currentFpsSize;
+    private String currentFpsStyle;
     private boolean currentFullscreen;
 
     @Override
@@ -70,22 +77,36 @@ public final class SettingsActivity extends Activity {
         final int rawFps = intSetting("logic_fps", defaultFps, 30, 120);
         currentFps = rawFps >= 120 ? 120 : rawFps >= 60 ? 60 : 30;
         currentShowFps = booleanSetting("show_fps", true);
+        currentFpsPos = GameSettings.fpsPosition(gameRoot);
+        currentFpsSize = GameSettings.fpsSize(gameRoot);
+        currentFpsStyle = GameSettings.fpsStyle(gameRoot);
         currentFullscreen = booleanSetting("fullscreen", true);
         setContentView(buildUi());
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (settingsScroll != null) settingsScroll.requestApplyInsets();
     }
 
     private ViewGroup buildUi() {
         final int pad = dp(20);
         final ScrollView scroll = new ScrollView(this);
+        settingsScroll = scroll;
         scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
-        root.setBackgroundColor(0xFFFFF7FA);
+        Glass.backdrop(scroll);
         scroll.addView(root);
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(pad, pad + insets.getSystemWindowInsetTop(),
-                    pad, pad + insets.getSystemWindowInsetBottom());
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            final int left = insets.getSystemWindowInsetLeft();
+            final int right = insets.getSystemWindowInsetRight();
+            final int width = getResources().getDisplayMetrics().widthPixels - left - right;
+            final int side = Math.max(pad, (width - dp(680)) / 2);
+            view.setPadding(left + side, pad + insets.getSystemWindowInsetTop(),
+                    right + side, pad + insets.getSystemWindowInsetBottom());
             return insets;
         });
 
@@ -96,8 +117,6 @@ public final class SettingsActivity extends Activity {
         title.setTextColor(COLOR_PRIMARY);
         root.addView(title);
 
-        addText(root, getString(R.string.settings_description), 14, COLOR_TEXT);
-        addText(root, getString(R.string.settings_language_description), 14, COLOR_TEXT);
 
         final TextView languageHeading = addText(root,
                 getString(R.string.settings_language_title), 18, COLOR_PRIMARY);
@@ -120,7 +139,7 @@ public final class SettingsActivity extends Activity {
         }
         checkTag(languages, currentLanguage != null ? currentLanguage
                 : installed.size() == 1 ? installed.get(0) : null);
-        root.addView(languages);
+        Glass.panel(root,8,10).addView(languages);
 
         if (installed.isEmpty()) {
             addText(root, getString(R.string.settings_no_disc), 14, 0xFFB00020);
@@ -132,7 +151,6 @@ public final class SettingsActivity extends Activity {
                 18, COLOR_PRIMARY);
         videoHeading.setTypeface(Typeface.DEFAULT_BOLD);
         videoHeading.setPadding(0, dp(18), 0, 0);
-        addText(root, getString(R.string.settings_video_description), 14, COLOR_TEXT);
 
         final TextView rendererTitle = addText(root, getString(R.string.settings_renderer_title),
                 15, COLOR_TEXT);
@@ -152,24 +170,23 @@ public final class SettingsActivity extends Activity {
         rendererGroup.addView(cpuBtn);
         checkTag(rendererGroup, (vulkanBuildAvailable || internalScaleAvailable)
                 ? currentRenderer : "cpu");
-        root.addView(rendererGroup);
+        Glass.panel(root,8,10).addView(rendererGroup);
         addText(root, getString(R.string.settings_renderer_note), 12, COLOR_MUTED);
 
         final TextView fpsTitle = addText(root, getString(R.string.settings_fps_title),
                 15, COLOR_TEXT);
         fpsTitle.setTypeface(Typeface.DEFAULT_BOLD);
         fpsGroup = new RadioGroup(this);
-        fpsGroup.setOrientation(RadioGroup.HORIZONTAL);
+        configureSegments(fpsGroup);
         for (int fps : new int[]{30, 60, 120}) {
             final RadioButton button = new RadioButton(this);
             button.setId(View.generateViewId());
-            button.setText(fps == 30 ? R.string.settings_fps_30
-                    : fps == 60 ? R.string.settings_fps_60 : R.string.settings_fps_120);
+            button.setText(Integer.toString(fps));
             button.setTag(fps);
-            fpsGroup.addView(button);
+            addSegment(fpsGroup,button);
         }
         checkTag(fpsGroup, currentFps);
-        root.addView(fpsGroup);
+        Glass.panel(root,8,10).addView(fpsGroup);
         addText(root, getString(R.string.settings_fps_note), 12, COLOR_MUTED);
 
         if (vulkanBuildAvailable || internalScaleAvailable) {
@@ -177,19 +194,18 @@ public final class SettingsActivity extends Activity {
                     15, COLOR_TEXT);
             scaleTitle.setTypeface(Typeface.DEFAULT_BOLD);
             scales = new RadioGroup(this);
-            scales.setOrientation(RadioGroup.HORIZONTAL);
+            configureSegments(scales);
             for (int scale = 1; scale <= 4; scale++) {
                 final RadioButton button = new RadioButton(this);
                 button.setId(View.generateViewId());
-                button.setText(getString(scale == 1 ? R.string.settings_scale_1
-                        : scale == 2 ? R.string.settings_scale_2
-                        : scale == 3 ? R.string.settings_scale_3 : R.string.settings_scale_4));
+                button.setText(scale + "×\n" + (272*scale) + "p");
                 button.setTag(scale);
-                scales.addView(button);
+                addSegment(scales,button);
             }
             checkTag(scales, currentScale);
             setGroupEnabled(scales, !"cpu".equals(currentRenderer));
-            root.addView(scales);
+            Glass.panel(root,8,10).addView(scales);
+            addText(root, "Prueba 2× para jugar a 60 FPS. Si notas tirones, baja la resolución.", 14, COLOR_MUTED);
             rendererGroup.setOnCheckedChangeListener((group, checkedId) -> {
                 final Object tag = checkedTag(rendererGroup);
                 setGroupEnabled(scales, !"cpu".equals(tag));
@@ -199,33 +215,70 @@ public final class SettingsActivity extends Activity {
         showFps = new CheckBox(this);
         showFps.setText(R.string.settings_show_fps);
         showFps.setChecked(currentShowFps);
-        root.addView(showFps);
+        LinearLayout options = Glass.panel(root,14,10);
+        options.addView(showFps);
+
+        fpsCustomBox = new LinearLayout(this);
+        fpsCustomBox.setOrientation(LinearLayout.VERTICAL);
+        fpsCustomBox.setPadding(dp(4), dp(4), dp(4), dp(8));
+
+        final TextView posTitle = addText(fpsCustomBox, getString(R.string.settings_fps_pos_title), 14, COLOR_TEXT);
+        posTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fpsPosGroup = new RadioGroup(this);
+        configureSegments(fpsPosGroup);
+        addTaggedSegment(fpsPosGroup, getString(R.string.settings_fps_pos_tl), "top_left");
+        addTaggedSegment(fpsPosGroup, getString(R.string.settings_fps_pos_tr), "top_right");
+        addTaggedSegment(fpsPosGroup, getString(R.string.settings_fps_pos_bl), "bottom_left");
+        addTaggedSegment(fpsPosGroup, getString(R.string.settings_fps_pos_br), "bottom_right");
+        checkTag(fpsPosGroup, currentFpsPos);
+        fpsCustomBox.addView(fpsPosGroup, new LinearLayout.LayoutParams(-1, -2));
+
+        final TextView sizeTitle = addText(fpsCustomBox, getString(R.string.settings_fps_size_title), 14, COLOR_TEXT);
+        sizeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fpsSizeGroup = new RadioGroup(this);
+        configureSegments(fpsSizeGroup);
+        addTaggedSegment(fpsSizeGroup, getString(R.string.settings_fps_size_small), "small");
+        addTaggedSegment(fpsSizeGroup, getString(R.string.settings_fps_size_medium), "medium");
+        addTaggedSegment(fpsSizeGroup, getString(R.string.settings_fps_size_large), "large");
+        checkTag(fpsSizeGroup, currentFpsSize);
+        fpsCustomBox.addView(fpsSizeGroup, new LinearLayout.LayoutParams(-1, -2));
+
+        final TextView styleTitle = addText(fpsCustomBox, getString(R.string.settings_fps_style_title), 14, COLOR_TEXT);
+        styleTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fpsStyleGroup = new RadioGroup(this);
+        configureSegments(fpsStyleGroup);
+        addTaggedSegment(fpsStyleGroup, getString(R.string.settings_fps_style_clean), "clean");
+        addTaggedSegment(fpsStyleGroup, getString(R.string.settings_fps_style_pill), "pill");
+        checkTag(fpsStyleGroup, currentFpsStyle);
+        fpsCustomBox.addView(fpsStyleGroup, new LinearLayout.LayoutParams(-1, -2));
+
+        fpsCustomBox.setVisibility(currentShowFps ? View.VISIBLE : View.GONE);
+        options.addView(fpsCustomBox, new LinearLayout.LayoutParams(-1, -2));
+        showFps.setOnCheckedChangeListener((buttonView, isChecked) ->
+                fpsCustomBox.setVisibility(isChecked ? View.VISIBLE : View.GONE));
 
         fullscreen = new CheckBox(this);
         fullscreen.setText(R.string.settings_fullscreen);
         fullscreen.setChecked(currentFullscreen);
-        root.addView(fullscreen);
+        options.addView(fullscreen);
 
         final Button save = new Button(this);
         save.setText(R.string.settings_save);
-        save.setAllCaps(false);
+        Glass.style(save,true);
         save.setOnClickListener(view -> saveSettings());
-        root.addView(save, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(save,buttonLayout());
 
         final Button controls = new Button(this);
         controls.setText(R.string.button_controls_help);
-        controls.setAllCaps(false);
+        Glass.style(controls,false);
         controls.setOnClickListener(view -> HelpDialog.show(this));
-        root.addView(controls, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(controls,buttonLayout());
 
         final Button remap = new Button(this);
         remap.setText(R.string.button_controls_remap);
-        remap.setAllCaps(false);
+        Glass.style(remap,false);
         remap.setOnClickListener(view -> startActivity(new Intent(this, ControlsActivity.class)));
-        root.addView(remap, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(remap,buttonLayout());
 
         return scroll;
     }
@@ -238,6 +291,45 @@ public final class SettingsActivity extends Activity {
         button.setTag(language);
         button.setEnabled(installed);
         return button;
+    }
+
+    private LinearLayout.LayoutParams buttonLayout() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1,-2);
+        lp.topMargin = dp(12);
+        return lp;
+    }
+
+    private void configureSegments(RadioGroup group) {
+        android.content.res.Configuration config = getResources().getConfiguration();
+        group.setOrientation(config.screenWidthDp < 350 || config.fontScale > 1.22f
+                ? RadioGroup.VERTICAL : RadioGroup.HORIZONTAL);
+    }
+
+    private void addTaggedSegment(RadioGroup group, String label, String tag) {
+        final RadioButton button = new RadioButton(this);
+        button.setId(View.generateViewId());
+        button.setText(label);
+        button.setTag(tag);
+        addSegment(group, button);
+    }
+
+    private void addSegment(RadioGroup group, RadioButton button) {
+        boolean vertical = group.getOrientation() == RadioGroup.VERTICAL;
+        if (vertical) button.setText(button.getText().toString().replace('\n',' '));
+        button.setButtonDrawable((android.graphics.drawable.Drawable)null);
+        button.setGravity(android.view.Gravity.CENTER);
+        button.setTextSize(15);
+        button.setMinHeight(dp(52));
+        button.setPadding(dp(2),dp(6),dp(2),dp(6));
+        int checked = android.R.attr.state_checked, disabled = -android.R.attr.state_enabled;
+        android.graphics.drawable.StateListDrawable bg = new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[]{disabled},new android.graphics.drawable.ColorDrawable(0x00000000));
+        bg.addState(new int[]{checked},Glass.surface(button,15,true));
+        bg.addState(new int[]{android.R.attr.state_pressed},Glass.surface(button,15,false));
+        button.setBackground(bg);
+        button.setTextColor(new android.content.res.ColorStateList(
+                new int[][]{{disabled},{checked},{}},new int[]{0xff807b8a,0xffffffff,Glass.INK}));
+        group.addView(button,new RadioGroup.LayoutParams(vertical?-1:0,-2,vertical?0:1));
     }
 
     private static void setGroupEnabled(RadioGroup group, boolean enabled) {
@@ -289,31 +381,32 @@ public final class SettingsActivity extends Activity {
             return;
         }
         try {
-            if (choice.language != null) {
-                if (!GameSettings.setLanguage(gameRoot, choice.language)) {
-                    throw new IOException(getString(R.string.settings_write_error));
-                }
-            }
+            java.util.Map<String,String> selection = new java.util.LinkedHashMap<>();
+            if (choice.language != null) selection.put(GameSettings.LANGUAGE,choice.language);
             final int fps = choice.fps;
             final Object rendererTag = checkedTag(rendererGroup);
             final String rendererChoice = "cpu".equals(rendererTag) ? "cpu" : "auto";
-            GameSettings.set(gameRoot, "renderer", rendererChoice);
-            GameSettings.set(gameRoot, "logic_fps", String.valueOf(fps));
+            selection.put("renderer",rendererChoice);
+            selection.put("logic_fps",String.valueOf(fps));
             final int scale;
             if ((vulkanBuildAvailable || internalScaleAvailable) && !"cpu".equals(rendererChoice)
                     && scales != null) {
                 final Object scaleTag = checkedTag(scales);
                 scale = scaleTag instanceof Integer ? (Integer) scaleTag : currentScale;
-                GameSettings.set(gameRoot, "internal_scale", String.valueOf(scale));
+                selection.put("internal_scale",String.valueOf(scale));
             } else {
                 scale = 0; // no change: Android CPU renderer ignores internal scale
             }
-            GameSettings.set(gameRoot, "show_fps", showFps.isChecked() ? "1" : "0");
-            GameSettings.set(gameRoot, "fullscreen", fullscreen.isChecked() ? "1" : "0");
-            final boolean applied = GameActivity.requestVideo(fps, scale,
-                    fullscreen.isChecked() ? 1 : 0, showFps.isChecked() ? 1 : 0);
-            Toast.makeText(this, applied ? R.string.settings_saved_applied
-                    : R.string.settings_saved_next_start, Toast.LENGTH_LONG).show();
+            selection.put("show_fps",showFps.isChecked() ? "1" : "0");
+            final Object posTag = checkedTag(fpsPosGroup);
+            if (posTag != null) selection.put(GameSettings.FPS_POSITION, String.valueOf(posTag));
+            final Object sizeTag = checkedTag(fpsSizeGroup);
+            if (sizeTag != null) selection.put(GameSettings.FPS_SIZE, String.valueOf(sizeTag));
+            final Object styleTag = checkedTag(fpsStyleGroup);
+            if (styleTag != null) selection.put(GameSettings.FPS_STYLE, String.valueOf(styleTag));
+            selection.put("fullscreen",fullscreen.isChecked() ? "1" : "0");
+            GameSettings.setAll(gameRoot,selection);
+            Toast.makeText(this, R.string.settings_saved_next_start, Toast.LENGTH_SHORT).show();
             setResult(RESULT_OK);
             finish();
         } catch (IOException error) {

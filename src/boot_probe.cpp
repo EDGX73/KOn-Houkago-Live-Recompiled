@@ -2844,7 +2844,15 @@ int main(int argc,char** argv) {
             try{
                 auto probe=std::make_unique<kon::NativeVulkanClear>(false,true,gpu_adapter);
                 if(probe->raster_supported()){vulkan_raster=vulkan_batch=resident_gpu_ownership=true;gpu_clear=std::move(probe);}
-            }catch(const std::exception& error){std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';}
+            }catch(const std::exception& error){
+                if(gpu_adapter!="auto"){
+                    std::cout<<"native_gpu_adapter_fallback=auto reason="<<error.what()<<'\n';
+                    try{
+                        auto probe=std::make_unique<kon::NativeVulkanClear>(false,true,"auto");
+                        if(probe->raster_supported()){gpu_adapter="auto";vulkan_raster=vulkan_batch=resident_gpu_ownership=true;gpu_clear=std::move(probe);}
+                    }catch(const std::exception& auto_error){std::cout<<"native_renderer_fallback=cpu reason="<<auto_error.what()<<'\n';}
+                }else std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';
+            }
         }
         std::cout<<"native_renderer="<<(vulkan_raster?(resident_gpu_ownership?"vulkan_resident":"vulkan"):"cpu")<<" raster_threads="<<raster_threads<<'\n';
         kon::set_renderer_kind(vulkan_raster?(resident_gpu_ownership?kon::RendererKind::VulkanResident:kon::RendererKind::Vulkan):kon::RendererKind::Cpu);
@@ -2887,10 +2895,22 @@ int main(int argc,char** argv) {
         kon::android_window::set_target_fps(logic_fps);
 #endif
         // Screen mode: the window opens full screen when that was saved (played windows only).
-        // FPS counter (F3): saved as show_fps in config/settings.ini.
-        if(window && !show_test_window){const auto file=services.port_settings_file();const auto saved=kon::read_port_setting(file,"show_fps");
-            kon::NativeWindow::show_fps()=!(saved && *saved=="0");
-            kon::NativeWindow::fps_toggled()=[file](bool on){kon::write_port_setting(file,"show_fps",on?"1":"0");};}
+        // FPS counter (F3): saved as show_fps + fps_position/fps_size/fps_style in config/settings.ini.
+        if(window){
+            const auto file=services.port_settings_file();
+            if(const auto saved=kon::read_port_setting(file,"fps_position"))
+                kon::NativeWindow::fps_position().store(int(kon::parse_fps_position(*saved)),std::memory_order_relaxed);
+            if(const auto saved=kon::read_port_setting(file,"fps_size"))
+                kon::NativeWindow::fps_size().store(int(kon::parse_fps_size(*saved)),std::memory_order_relaxed);
+            if(const auto saved=kon::read_port_setting(file,"fps_style"))
+                kon::NativeWindow::fps_style().store(int(kon::parse_fps_style(*saved)),std::memory_order_relaxed);
+            if(!show_test_window || !settings_file.empty()){
+                const auto saved=kon::read_port_setting(file,"show_fps");
+                kon::NativeWindow::show_fps()=!(saved && *saved=="0");
+            }
+            if(!show_test_window)
+                kon::NativeWindow::fps_toggled()=[file](bool on){kon::write_port_setting(file,"show_fps",on?"1":"0");};
+        }
         if(window && !show_test_window){const auto saved=kon::read_port_setting(services.port_settings_file(),"fullscreen");
 #ifdef __ANDROID__
             const bool full=!(saved && *saved=="0");

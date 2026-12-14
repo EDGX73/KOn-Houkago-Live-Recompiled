@@ -8,7 +8,6 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -73,12 +72,10 @@ public final class MainActivity extends Activity {
     private final List<Button> actionButtons = new ArrayList<>();
 
     private TextView statusView;
-    private ScrollView scrollView;
     private TextView diagnosticsView;
     private TextView playStatusView;
     private TextView settingsSummaryView;
     private ProgressBar progressBar;
-    private Button playButton;
     private Button installIsoButton;
     private Button importGameButton;
     private Button prepareButton;
@@ -160,116 +157,182 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private Button primary;
+    private ScrollView launcherScroll;
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (launcherScroll != null) {
+            launcherScroll.scrollTo(0, 0);
+            launcherScroll.requestApplyInsets();
+        }
+    }
+
     private View buildUi() {
-        final int pad = dp(20);
-        scrollView = new ScrollView(this);
-        final ScrollView scroll = scrollView;
+        final ScrollView scroll = new ScrollView(this);
+        launcherScroll = scroll;
         scroll.setFillViewport(true);
-
-        final LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
-        root.setBackgroundColor(0xFFFFF7FA);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        Glass.backdrop(scroll);
+        LinearLayout root = new LinearLayout(this);
+        root.setBaselineAligned(false);
+        LinearLayout intro = new LinearLayout(this);
+        LinearLayout menu = new LinearLayout(this);
+        intro.setOrientation(LinearLayout.VERTICAL);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        root.addView(intro);
+        root.addView(menu);
         scroll.addView(root);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        intro.addView(header, new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout brand = new LinearLayout(this);
+        brand.setOrientation(LinearLayout.VERTICAL);
+        brand.setPadding(dp(6),0,0,dp(8));
+        header.addView(brand,new LinearLayout.LayoutParams(0,-2,1));
+        TextView heading = addText(brand,"K-On!",43,Glass.INK,true);
+        heading.setTypeface(Typeface.create("sans-serif-black",Typeface.ITALIC));
+        heading.setLetterSpacing(-0.055f);
+        heading.setIncludeFontPadding(false);
+        TextView sub = addText(brand,"Houkago Live!!",18,Glass.INK,true);
+        sub.setIncludeFontPadding(false);
+        TextView version = addText(brand,"RECOMPILED   /   " + installedVersionName,11,Glass.BERRY,true);
+        version.setLetterSpacing(0.06f);
+        Glass.Record record = new Glass.Record(this);
+        header.addView(record);
 
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(pad, pad + insets.getSystemWindowInsetTop(),
-                    pad, pad + insets.getSystemWindowInsetBottom());
+        LinearLayout hero = Glass.panel(intro,4,16);
+        playStatusView = addText(hero,"",17,Glass.INK,true);
+        playStatusView.setGravity(android.view.Gravity.CENTER);
+        settingsSummaryView = addText(hero,"",14,Glass.MUTED,false);
+        settingsSummaryView.setGravity(android.view.Gravity.CENTER);
+        primary = action(hero,"Jugar",Glass.PLAY,true,v -> startGame());
+        primary.setPadding(dp(18),dp(10),dp(52),dp(10));
+        buildProgress = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        buildProgress.setMax(100);
+        buildProgress.setVisibility(View.GONE);
+        hero.addView(buildProgress,new LinearLayout.LayoutParams(-1,-2));
+        buildPhaseView = addText(hero,"",15,Glass.INK,false);
+        buildPhaseView.setVisibility(View.GONE);
+        cancelBuildButton = action(hero,getString(R.string.button_cancel_build),-1,false,v -> cancelPrepare());
+        actionButtons.remove(cancelBuildButton);
+        cancelBuildButton.setVisibility(View.GONE);
+        progressBar = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        progressBar.setIndeterminate(true);
+        progressBar.setVisibility(View.GONE);
+        hero.addView(progressBar,new LinearLayout.LayoutParams(-1,-2));
+        statusView = addText(hero,"",14,Glass.MUTED,false);
+        statusView.setVisibility(View.GONE);
+
+        LinearLayout quick = new LinearLayout(this);
+        quick.setBaselineAligned(false);
+        menu.addView(quick,new LinearLayout.LayoutParams(-1,-2));
+        Button settings = action(quick,"Ajustes",Glass.SLIDERS,false,v -> openSettings());
+        Button controls = action(quick,"Controles",Glass.PAD,false,
+                v -> startActivity(new Intent(this,ControlsActivity.class)));
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            int left = insets.getSystemWindowInsetLeft();
+            int right = insets.getSystemWindowInsetRight();
+            int width = getResources().getDisplayMetrics().widthPixels - left - right;
+            boolean wide = width >= dp(700);
+            int side = Math.max(dp(18), (width - dp(wide ? 960 : 560)) / 2);
+            view.setPadding(left + side, insets.getSystemWindowInsetTop() + dp(wide ? 0 : 12),
+                    right + side, insets.getSystemWindowInsetBottom() + dp(wide ? 8 : 24));
+            root.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            intro.setLayoutParams(new LinearLayout.LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0));
+            LinearLayout.LayoutParams column = new LinearLayout.LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0);
+            column.setMarginStart(wide ? dp(18) : 0);
+            menu.setLayoutParams(column);
+            int content = wide ? (width - 2 * side - dp(18)) / 2 : width - 2 * side;
+            float font = getResources().getConfiguration().fontScale;
+            boolean stack = content < dp(304) || font > 1.24f;
+            int recordWidth = Math.min(dp(145), content - dp(Math.round(196 * font)));
+            record.setVisibility(recordWidth >= dp(72) ? View.VISIBLE : View.GONE);
+            record.setLayoutParams(new LinearLayout.LayoutParams(Math.max(0, recordWidth), dp(wide ? 128 : 152)));
+            quick.setOrientation(stack ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+            for (Button b : new Button[]{settings,controls}) {
+                LinearLayout.LayoutParams lp = stack ? new LinearLayout.LayoutParams(-1, -2)
+                        : new LinearLayout.LayoutParams(0, -1, 1);
+                lp.topMargin = dp(wide ? 8 : 14);
+                if (!stack) {
+                    if (b == settings) lp.setMarginEnd(dp(6));
+                    else lp.setMarginStart(dp(6));
+                }
+                b.setLayoutParams(lp);
+                b.setPadding(dp(12),dp(15),dp(12),dp(15));
+                b.setGravity(android.view.Gravity.CENTER);
+            }
             return insets;
         });
 
-        final TextView title = new TextView(this);
-        title.setText(R.string.app_name);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 25);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(COLOR_PRIMARY);
-        root.addView(title);
-
-        addText(root, getString(R.string.header_subtitle), 14, COLOR_MUTED, false);
+        LinearLayout list = Glass.panel(menu,14,7);
+        LinearLayout libraryPanel = section(list,"Archivos del juego",Glass.DISC);
+        installIsoButton = action(libraryPanel,"Elegir ISO",Glass.DISC,false,v -> pickIso());
+        prepareButton = action(libraryPanel,"Preparar juego",Glass.PLAY,false,v -> startPrepare());
+        importGameButton = action(libraryPanel,"Importar game.kon",-1,false,v -> pickGamePack());
+        LinearLayout saves = section(list,"Partidas guardadas",Glass.SAVE);
+        action(saves,"Exportar partidas",-1,false,v -> startExport());
+        action(saves,"Importar partidas",-1,false,v -> startImportPicker());
+        row(list,"Buscar actualizaciones",Glass.UPDATE,v -> checkForUpdates());
+        LinearLayout help = section(list,"Ayuda y diagnóstico",Glass.HELP);
+        action(help,"Guía de controles",Glass.PAD,false,v -> HelpDialog.show(this));
+        action(help,"Ejecutar diagnóstico",-1,false,v -> runDiagnostics());
         final String abi = Build.SUPPORTED_ABIS.length == 0 ? "?" : Build.SUPPORTED_ABIS[0];
-        addText(root, getString(R.string.version_format, installedVersionName,
-                installedVersionCode, Build.VERSION.RELEASE, Build.VERSION.SDK_INT, abi),
-                13, COLOR_MUTED, false);
-
-        addSection(root, R.string.section_play);
-        addText(root, getString(R.string.play_description), 14, COLOR_TEXT, false);
-        installIsoButton = addButton(root, R.string.button_install_iso, view -> pickIso());
-        importGameButton = addButton(root, R.string.button_import_game, view -> pickGamePack());
-        playButton = addButton(root, R.string.button_play, view -> startGame());
-        prepareButton = addButton(root, R.string.button_prepare_game, view -> startPrepare());
-        actionButtons.add(installIsoButton);
-        actionButtons.add(importGameButton);
-        actionButtons.add(playButton);
-        actionButtons.add(prepareButton);
-
-        buildProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        buildProgress.setIndeterminate(false);
-        buildProgress.setMax(100);
-        buildProgress.setVisibility(View.GONE);
-        final LinearLayout.LayoutParams buildProgressParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        buildProgressParams.topMargin = dp(10);
-        root.addView(buildProgress, buildProgressParams);
-
-        buildPhaseView = addText(root, "", 13, COLOR_TEXT, false);
-        buildPhaseView.setVisibility(View.GONE);
-        buildLogView = addText(root, "", 11, COLOR_MUTED, false);
+        addText(help,getString(R.string.version_format,installedVersionName,installedVersionCode,
+                Build.VERSION.RELEASE,Build.VERSION.SDK_INT,abi),13,Glass.MUTED,false);
+        addText(help,getString(R.string.footer_no_game_data),13,Glass.MUTED,false);
+        buildLogView = addText(help,"",12,Glass.MUTED,false);
         buildLogView.setTypeface(Typeface.MONOSPACE);
         buildLogView.setTextIsSelectable(true);
         buildLogView.setVisibility(View.GONE);
-
-        cancelBuildButton = addButton(root, R.string.button_cancel_build, view -> cancelPrepare());
-        cancelBuildButton.setVisibility(View.GONE);
-
-        playStatusView = addText(root, "", 13, COLOR_MUTED, false);
-        playStatusView.setPadding(dp(12), dp(10), dp(12), dp(10));
-        playStatusView.setBackground(rounded(0xFFFFE4EE, dp(10)));
-        refreshPlayState();
-
-        statusView = addText(root, getString(R.string.status_idle), 14, COLOR_TEXT, false);
-        statusView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        statusView.setBackground(rounded(0xFFFFE4EE, dp(10)));
-
-        addSection(root, R.string.section_settings);
-        addText(root, getString(R.string.settings_description), 14, COLOR_TEXT, false);
-        settingsSummaryView = addText(root, "", 13, COLOR_MUTED, false);
-        actionButtons.add(addButton(root, R.string.button_settings, view -> openSettings()));
-        actionButtons.add(addButton(root, R.string.button_controls_remap,
-                view -> startActivity(new Intent(this, ControlsActivity.class))));
-        actionButtons.add(addButton(root, R.string.button_controls_help,
-                view -> HelpDialog.show(this)));
-        refreshSettingsSummary();
-
-        addSection(root, R.string.section_updates);
-        addText(root, getString(R.string.updates_description), 14, COLOR_TEXT, false);
-        actionButtons.add(addButton(root, R.string.button_check_updates, view -> checkForUpdates()));
-
-        addSection(root, R.string.section_saves);
-        addText(root, getString(R.string.saves_description), 14, COLOR_TEXT, false);
-        actionButtons.add(addButton(root, R.string.button_export, view -> startExport()));
-        actionButtons.add(addButton(root, R.string.button_import, view -> startImportPicker()));
-
-        addSection(root, R.string.section_diagnostics);
-        addText(root, getString(R.string.diagnostics_description), 14, COLOR_TEXT, false);
-        actionButtons.add(addButton(root, R.string.button_diagnostics, view -> runDiagnostics()));
-
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setIndeterminate(true);
-        progressBar.setVisibility(View.GONE);
-        final LinearLayout.LayoutParams progressParams =
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        progressParams.topMargin = dp(12);
-        root.addView(progressBar, progressParams);
-
-        diagnosticsView = addText(root, "", 12, COLOR_TEXT, false);
+        diagnosticsView = addText(menu,"",13,Glass.INK,false);
         diagnosticsView.setTypeface(Typeface.MONOSPACE);
         diagnosticsView.setTextIsSelectable(true);
-        diagnosticsView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        diagnosticsView.setBackground(rounded(0xFFF1F1F1, dp(10)));
-
-        addText(root, getString(R.string.footer_no_game_data), 12, COLOR_MUTED, false);
+        diagnosticsView.setPadding(dp(14),dp(14),dp(14),dp(14));
+        diagnosticsView.setBackground(Glass.surface(root,18,false));
+        diagnosticsView.setVisibility(View.GONE);
+        refreshPlayState();
         return scroll;
+    }
+
+    private Button action(LinearLayout parent,String text,int icon,boolean prominent,View.OnClickListener click) {
+        Button b = new Button(this);
+        Glass.style(b,prominent);
+        b.setText(text);
+        if (icon >= 0) Glass.symbol(b,icon,prominent?0xffffffff:Glass.BERRY);
+        b.setOnClickListener(click);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1,-2);
+        lp.topMargin = dp(prominent?16:8);
+        parent.addView(b,lp);
+        actionButtons.add(b);
+        return b;
+    }
+
+    private Button row(LinearLayout parent,String text,int icon,View.OnClickListener click) {
+        Button b = action(parent,text,icon,false,click);
+        b.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x20ae3776),null,Glass.surface(b,18,false)));
+        b.setCompoundDrawablePadding(dp(15));
+        b.setLayoutParams(new LinearLayout.LayoutParams(-1,-2));
+        return b;
+    }
+
+    private LinearLayout section(LinearLayout parent,String text,int icon) {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(10),0,dp(10),dp(10));
+        body.setVisibility(View.GONE);
+        Button toggle = row(parent,text,icon,v -> {
+            boolean open = body.getVisibility() != View.VISIBLE;
+            body.setVisibility(open ? View.VISIBLE : View.GONE);
+            Glass.disclosure((Button)v,open);
+            v.setContentDescription(text + (open ? ", desplegado" : ", plegado"));
+        });
+        Glass.disclosure(toggle,false);
+        parent.addView(body,new LinearLayout.LayoutParams(-1,-2));
+        return body;
     }
 
     private TextView addText(LinearLayout parent, String text, float sizeSp, int color, boolean bold) {
@@ -285,31 +348,6 @@ public final class MainActivity extends Activity {
         params.topMargin = dp(6);
         parent.addView(view, params);
         return view;
-    }
-
-    private void addSection(LinearLayout parent, int label) {
-        final TextView view = addText(parent, getString(label), 18, COLOR_PRIMARY, true);
-        view.setPadding(0, dp(22), 0, 0);
-    }
-
-    private Button addButton(LinearLayout parent, int label, View.OnClickListener listener) {
-        final Button button = new Button(this);
-        button.setText(label);
-        button.setAllCaps(false);
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        button.setOnClickListener(listener);
-        final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.topMargin = dp(8);
-        parent.addView(button, params);
-        return button;
-    }
-
-    private static GradientDrawable rounded(int color, int radius) {
-        final GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(radius);
-        return drawable;
     }
 
     private void setBusy(boolean value) {
@@ -330,6 +368,7 @@ public final class MainActivity extends Activity {
     }
 
     private void setStatus(CharSequence text) {
+        statusView.setVisibility(View.VISIBLE);
         statusView.setText(text);
         statusView.setTextColor(COLOR_TEXT);
         statusView.announceForAccessibility(text);
@@ -561,7 +600,8 @@ public final class MainActivity extends Activity {
         }
         setBusy(true);
         setStatus(R.string.status_diagnostics_running);
-        diagnosticsView.setText("...");
+        diagnosticsView.setVisibility(View.VISIBLE);
+        diagnosticsView.setText("…");
         new Thread(() -> {
             String report;
             try {
@@ -658,18 +698,6 @@ public final class MainActivity extends Activity {
         return language;
     }
 
-    private String installedDiscsLabel() {
-        final List<String> installed = GameSettings.installedLanguages(gameRoot);
-        if (installed.isEmpty()) {
-            return getString(R.string.settings_no_disc_short);
-        }
-        final List<String> labels = new ArrayList<>();
-        for (String language : installed) {
-            labels.add(languageLabel(language));
-        }
-        return String.join(", ", labels);
-    }
-
     private void refreshSettingsSummary() {
         if (settingsSummaryView == null) {
             return;
@@ -689,8 +717,10 @@ public final class MainActivity extends Activity {
         } catch (NumberFormatException ignored) {
         }
         final String videoLabel = cpu ? "CPU" : ("Vulkan " + scale + "×");
-        settingsSummaryView.setText(getString(R.string.settings_summary,
-                languageLabel(gameLanguage()), installedDiscsLabel(), fps, videoLabel));
+        String language = gameLanguage();
+        String label = GameSettings.EN.equals(language) ? "Inglés"
+                : GameSettings.JA.equals(language) ? "Japonés" : languageLabel(language);
+        settingsSummaryView.setText(label + "   ·   " + fps + " FPS   ·   " + videoLabel);
     }
 
     private void openSettings() {
@@ -698,38 +728,40 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshPlayState() {
-        if (playStatusView == null) {
-            return;
-        }
+        if (playStatusView == null) return;
         refreshSettingsSummary();
+        boolean available = gameLibraryLoaded && !busy && !buildRunning;
+        boolean iso = gameLibraryLoaded && isoInstalled();
+        boolean module = iso && moduleInstalled();
+        String problem = module ? moduleProblem() : null;
+        installIsoButton.setEnabled(available);
+        importGameButton.setEnabled(available && iso);
+        prepareButton.setEnabled(available && iso);
+        primary.setEnabled(available);
+        primary.setVisibility(buildRunning || !gameLibraryLoaded ? View.GONE : View.VISIBLE);
+        settingsSummaryView.setVisibility(iso ? View.VISIBLE : View.GONE);
+        playStatusView.setTextColor(Glass.INK);
         if (!gameLibraryLoaded) {
             playStatusView.setText(R.string.play_no_library);
-            playButton.setEnabled(false);
-            installIsoButton.setEnabled(false);
-            prepareButton.setEnabled(false);
-            return;
+        } else if (buildRunning) {
+            playStatusView.setText("Preparando el juego…");
+        } else if (!iso) {
+            playStatusView.setText("Elige tu ISO de PSP para empezar");
+            primary.setText("Elegir ISO");
+            Glass.symbol(primary,Glass.DISC,0xffffffff);
+            primary.setOnClickListener(v -> pickIso());
+        } else if (!module || problem != null) {
+            playStatusView.setText(problem == null ? "Ya puedes preparar el juego" : problem);
+            primary.setText("Preparar juego");
+            Glass.symbol(primary,Glass.PLAY,0xffffffff);
+            primary.setOnClickListener(v -> startPrepare());
+        } else {
+            playStatusView.setText("Listo para jugar");
+            playStatusView.setTextColor(0xff126658);
+            primary.setText(R.string.button_play);
+            Glass.symbol(primary,Glass.PLAY,0xffffffff);
+            primary.setOnClickListener(v -> startGame());
         }
-        installIsoButton.setEnabled(!busy && !buildRunning);
-        importGameButton.setEnabled(!busy && !buildRunning);
-        prepareButton.setEnabled(!busy && !buildRunning);
-        if (!isoInstalled()) {
-            playStatusView.setText(R.string.play_missing_iso);
-            playButton.setEnabled(false);
-            return;
-        }
-        if (!moduleInstalled()) {
-            playStatusView.setText(R.string.play_missing_module);
-            playButton.setEnabled(false);
-            return;
-        }
-        final String problem = moduleProblem();
-        if (problem != null) {
-            playStatusView.setText(problem);
-            playButton.setEnabled(false);
-            return;
-        }
-        playStatusView.setText(R.string.play_ready);
-        playButton.setEnabled(!busy && !buildRunning);
     }
 
     /**
@@ -943,7 +975,7 @@ public final class MainActivity extends Activity {
             if (status.active()) {
                 setStatus(R.string.build_interrupted);
             } else if (BuildStatus.PHASE_DONE.equals(status.phase)) {
-                setStatus(R.string.build_done);
+                if (pollingBuild) setStatus(R.string.build_done);
             } else if (BuildStatus.PHASE_CANCELLED.equals(status.phase)) {
                 setStatus(R.string.build_cancelled);
             } else if (BuildStatus.PHASE_ERROR.equals(status.phase)) {

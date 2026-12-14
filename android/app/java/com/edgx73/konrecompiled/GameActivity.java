@@ -72,6 +72,22 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private SurfaceView surfaceView;
     private TouchControlsView touchControls;
     private TextView status;
+    private TextView fpsLabel;
+    private static native double nativeFps();
+    private boolean fpsEnabled = true;
+    private final Runnable updateFps = new Runnable() {
+        @Override public void run() {
+            if (!resumed || !runtimeLoaded) return;
+            if (!fpsEnabled) {
+                fpsLabel.setVisibility(View.GONE);
+                return;
+            }
+            double rate = nativeFps();
+            fpsLabel.setVisibility(rate > 0 ? View.VISIBLE : View.GONE);
+            if (rate > 0) fpsLabel.setText(String.format(java.util.Locale.ROOT, "%.1f FPS", rate));
+            fpsLabel.postDelayed(this, 1000);
+        }
+    };
     private String root;
     private String language;
     private String modulePath;
@@ -138,6 +154,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         frame.addView(touchControls, touchParams);
 
+        // Draw at physical screen resolution, independent of the PSP surface.
+        fpsLabel = new TextView(this);
+        fpsLabel.setVisibility(View.GONE);
+        fpsLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
+        fpsLabel.setTextColor(0xFFFFFFFF);
+        frame.addView(fpsLabel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START));
+        applyFpsStyle();
+
         status = new TextView(this);
         status.setTextColor(0xFFFFFFFF);
         status.setTextSize(16f);
@@ -187,6 +213,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     protected void onResume() {
         super.onResume();
         resumed = true;
+        applyFpsStyle();
+        fpsLabel.removeCallbacks(updateFps);
+        fpsLabel.post(updateFps);
         touchControls.loadPreferences();
         if (runtimeLoaded) nativeFocus(true);
         if (inputManager != null) {
@@ -199,6 +228,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onPause() {
         resumed = false;
+        fpsLabel.removeCallbacks(updateFps);
         releaseInputs();
         if (runtimeLoaded) nativeFocus(false);
         if (inputManager != null) {
@@ -286,6 +316,64 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         } else {
             touchControls.setVisibility(View.VISIBLE);
         }
+        applyFpsStyle();
+    }
+
+    private void applyFpsStyle() {
+        if (fpsLabel == null) return;
+        final java.io.File rootDir = (root != null && !root.isEmpty())
+                ? new java.io.File(root) : new java.io.File(getFilesDir(), "root");
+        final String showVal = GameSettings.get(rootDir, "show_fps");
+        fpsEnabled = !"0".equals(showVal);
+        if (!fpsEnabled) {
+            fpsLabel.setVisibility(View.GONE);
+        }
+        final String pos = GameSettings.fpsPosition(rootDir);
+        final String size = GameSettings.fpsSize(rootDir);
+        final String style = GameSettings.fpsStyle(rootDir);
+
+        final float textSp = "large".equals(size) ? 17f : "medium".equals(size) ? 14f : 11.5f;
+        fpsLabel.setTextSize(textSp);
+        final boolean pill = "pill".equals(style);
+        if (pill) {
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0x9A120E20);
+            bg.setCornerRadius(dp(10));
+            bg.setStroke(Math.max(1, dp(1)), 0x44FFFFFF);
+            fpsLabel.setBackground(bg);
+            fpsLabel.setShadowLayer(0f, 0f, 0f, 0);
+            fpsLabel.setPadding(dp(8), dp(3), dp(8), dp(3));
+        } else {
+            fpsLabel.setBackground(null);
+            fpsLabel.setShadowLayer(dp(2), 0, dp(1), 0xFF100D21);
+            fpsLabel.setPadding(dp(3), dp(2), dp(3), dp(2));
+        }
+
+        final int gravity;
+        if ("top_right".equals(pos)) gravity = Gravity.TOP | Gravity.END;
+        else if ("bottom_left".equals(pos)) gravity = Gravity.BOTTOM | Gravity.START;
+        else if ("bottom_right".equals(pos)) gravity = Gravity.BOTTOM | Gravity.END;
+        else gravity = Gravity.TOP | Gravity.START;
+
+        final FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, gravity);
+        final boolean touchVisible = touchControls != null && touchControls.getVisibility() == View.VISIBLE;
+        final int minSide = Math.min(getResources().getDisplayMetrics().widthPixels,
+                getResources().getDisplayMetrics().heightPixels);
+        if ("top_right".equals(pos)) {
+            lp.topMargin = dp(12);
+            lp.setMarginEnd(dp(56)); // keep clear of the top-right '?' help button
+        } else if ("bottom_left".equals(pos)) {
+            lp.bottomMargin = dp(6);
+            lp.setMarginStart(touchVisible ? Math.max(dp(120), Math.round(minSide * 0.32f)) : dp(10));
+        } else if ("bottom_right".equals(pos)) {
+            lp.bottomMargin = dp(6);
+            lp.setMarginEnd(touchVisible ? Math.max(dp(120), Math.round(minSide * 0.32f)) : dp(10));
+        } else {
+            lp.topMargin = dp(5);
+            lp.setMarginStart(dp(10));
+        }
+        fpsLabel.setLayoutParams(lp);
     }
 
     private void releaseInputs() {

@@ -1,5 +1,7 @@
 #pragma once
 #include "native_gpu_raster.hpp"
+#include "native_port_settings.hpp"
+#include "native_present_filter.hpp"
 #include "psprecomp/guest_memory.hpp"
 #include "native_controls.hpp"
 #include "native_gamepads.hpp"
@@ -26,6 +28,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cwchar>
 #include <fstream>
@@ -65,6 +68,9 @@ public:
     // FPS counter in the corner: F3 shows/hides it at any time; the services
     // set the saved state before the window opens and save each change.
     static std::atomic<bool>& show_fps(){static std::atomic<bool> value{true};return value;}
+    static std::atomic<int>& fps_position(){static std::atomic<int> value{int(FpsPosition::TopLeft)};return value;}
+    static std::atomic<int>& fps_size(){static std::atomic<int> value{int(FpsSize::Small)};return value;}
+    static std::atomic<int>& fps_style(){static std::atomic<int> value{int(FpsStyle::Clean)};return value;}
     static std::function<void(bool)>& fps_toggled(){static std::function<void(bool)> f;return f;}
     std::string presenter_name()const{std::lock_guard lock(mutex_);return presenter_name_;}
     // Borderless full screen on the window's monitor (any thread).
@@ -277,7 +283,7 @@ private:
     // Owned by the presentation thread only.
     std::vector<std::uint32_t> pixels_;unsigned width_=480,height_=272;bool show_controls_=false;
     std::uint64_t fps_frames_=0;std::chrono::steady_clock::time_point fps_started_=std::chrono::steady_clock::now();
-    wchar_t fps_text_[64]=L"FPS: --";
+    wchar_t fps_text_[64]=L"-- FPS";
     HDC paint_dc_=nullptr;HBITMAP paint_bitmap_=nullptr;HGDIOBJ paint_previous_=nullptr;
     int paint_width_=0,paint_height_=0;
 #ifdef KON_HAS_NATIVE_VULKAN
@@ -297,16 +303,17 @@ private:
             compose_previous_=SelectObject(compose_dc_,compose_bitmap_);compose_bits_=static_cast<std::uint32_t*>(bits);compose_width_=width;compose_height_=height;
         }
         if(factor==1)std::memcpy(compose_bits_,pixels_.data(),std::size_t(width)*height*4u);
-        else for(int y=0;y<height;++y){const auto* in=&pixels_[std::size_t(y/2)*width_];auto* out=compose_bits_+std::size_t(y)*width;for(int x=0;x<width;++x)out[x]=in[x/2];}
-        draw_overlay(compose_dc_,width,height);GdiFlush();
+        else enlarge_scanout_2x(pixels_.data(),width_,height_,compose_bits_);
+        draw_overlay(compose_dc_,width,height,compose_bits_);GdiFlush();
         try{vulkan_->present(compose_bits_,unsigned(width),unsigned(height),true);return true;}
         catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";return false;}
     }
 #endif
     // Overlay boxes copied onto an image. The layout scales with the target:
     // the original fixed 372x248 bitmap left 5 px text at 1088p.
-    HDC overlay_dc_=nullptr;HBITMAP overlay_bitmap_=nullptr;std::uint32_t* overlay_bits_=nullptr;
+    HDC overlay_dc_=nullptr;HBITMAP overlay_bitmap_=nullptr;HGDIOBJ overlay_previous_=nullptr;std::uint32_t* overlay_bits_=nullptr;
     int overlay_width_=0,overlay_height_=0;HFONT overlay_font_=nullptr;int overlay_font_height_=0;
+    HFONT fps_font_=nullptr;int fps_font_height_=0;
     bool direct_frame_=false; // the last frame went straight to the Vulkan upload memory
     struct OverlayRects{RECT fps{};RECT help{};};
     static const wchar_t* overlay_line(int index){
@@ -316,19 +323,81 @@ private:
     static std::wstring overlay_text(){std::wstring text;for(int i=0;i<12;++i){if(i)text+=L'\n';text+=overlay_line(i);}return text;}
     static double overlay_scale(int width,int height){return std::max(1.0,std::min(width/480.0,height/272.0));}
     static int overlay_font_px(double scale,int height){return std::max(11,std::min(int(11*scale),int(height/18)));}
+    static int fps_font_px(double scale){
+        switch(static_cast<FpsSize>(fps_size().load(std::memory_order_relaxed))){
+        case FpsSize::Medium: return std::clamp(int(7.0*scale),15,34);
+        case FpsSize::Large:  return std::clamp(int(9.5*scale),19,44);
+        default:              return std::clamp(int(5.0*scale),12,24);
+        }
+    }
     HFONT overlay_font(int height){
         if(overlay_font_ && overlay_font_height_==height)return overlay_font_;
         if(overlay_font_){DeleteObject(overlay_font_);overlay_font_=nullptr;}
         overlay_font_=CreateFontW(-height,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         overlay_font_height_=height;return overlay_font_;
     }
+    HFONT fps_font(int height){
+        if(fps_font_ && fps_font_height_==height)return fps_font_;
+        if(fps_font_){DeleteObject(fps_font_);fps_font_=nullptr;}
+        fps_font_=CreateFontW(-height,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        fps_font_height_=height;return fps_font_;
+    }
+    static void blend_pill(std::uint32_t* bits,int stride,int width,int height,const RECT& r){
+        if(!bits || r.right<=r.left || r.bottom<=r.top)return;
+        const int x0=std::max<int>(0,int(r.left)),y0=std::max<int>(0,int(r.top));
+        const int x1=std::min<int>(width,int(r.right)),y1=std::min<int>(height,int(r.bottom));
+        const int bw=int(r.right-r.left),bh=int(r.bottom-r.top);
+        const float rad=std::min(float(bh)*0.45f,std::max(4.0f,float(bh)*0.32f));
+        const float cx0=float(r.left)+rad,cx1=float(r.right)-rad;
+        const float cy0=float(r.top)+rad,cy1=float(r.bottom)-rad;
+        if(bw<=0 || bh<=0)return;
+        for(int y=y0;y<y1;++y){
+            const float fy=float(y)+0.5f;
+            const float dy=fy<cy0?cy0-fy:(fy>cy1?fy-cy1:0.0f);
+            auto* row=bits+std::size_t(y)*stride;
+            for(int x=x0;x<x1;++x){
+                const float fx=float(x)+0.5f;
+                const float dx=fx<cx0?cx0-fx:(fx>cx1?fx-cx1:0.0f);
+                const float dist=std::sqrt(dx*dx+dy*dy)-rad;
+                if(dist>=0.75f)continue;
+                const float cov=std::clamp(0.75f-dist,0.0f,1.0f);
+                const bool rim=dist>-1.2f;
+                const unsigned sr=rim?220u:18u,sg=rim?210u:14u,sb=rim?240u:32u;
+                const unsigned alpha=static_cast<unsigned>(cov*(rim?64.0f:158.0f)+0.5f);
+                const unsigned inv=255u-alpha;
+                const auto d=row[x];
+                const unsigned db=d&255u,dg=(d>>8)&255u,dr=(d>>16)&255u;
+                const unsigned ob=(sb*alpha+db*inv+127u)/255u;
+                const unsigned og=(sg*alpha+dg*inv+127u)/255u;
+                const unsigned orr=(sr*alpha+dr*inv+127u)/255u;
+                row[x]=ob|(og<<8u)|(orr<<16u)|0xFF000000u;
+            }
+        }
+    }
     OverlayRects overlay_layout(HDC dc,int width,int height){
         const double scale=overlay_scale(width,height);
         const int margin=std::max(4,int(8*scale)),pad=std::max(4,int(8*scale));
-        const int font=overlay_font_px(scale,height),fps_w=std::min(width-2*margin,int(122*scale)),fps_h=font+std::max(4,int(6*scale));
+        const int font=overlay_font_px(scale,height);
+        const int fps_px=fps_font_px(scale);
+        const bool pill=static_cast<FpsStyle>(fps_style().load(std::memory_order_relaxed))==FpsStyle::Pill;
+        const int pad_x=pill?std::max(8,fps_px/2):std::max(4,fps_px/4);
+        const int pad_y=pill?std::max(4,fps_px/4):std::max(3,fps_px/6);
+        RECT fps_calc{0,0,0,0};
+        const auto fhandle=fps_font(fps_px);
+        const auto prev_f=fhandle?SelectObject(dc,fhandle):nullptr;
+        DrawTextW(dc,fps_text_,-1,&fps_calc,DT_CALCRECT|DT_SINGLELINE|DT_NOPREFIX);
+        if(prev_f)SelectObject(dc,prev_f);
+        const int fps_w=std::min(width-8,std::max<int>(int(fps_calc.right)+2*pad_x+2,fps_px*4));
+        const int fps_h=std::min(height-8,std::max<int>(int(fps_calc.bottom)+2*pad_y+2,fps_px+2*pad_y));
+        // Keep >=16 px inset at 4x (1088p) so 1080p monitors (4 px crop top/bottom) never clip it.
+        const int inset=std::max(8,int(4.0*scale));
+        const auto pos=static_cast<FpsPosition>(fps_position().load(std::memory_order_relaxed));
+        int fx=inset,fy=inset;
+        if(pos==FpsPosition::TopRight || pos==FpsPosition::BottomRight)fx=std::max(4,width-inset-fps_w);
+        if(pos==FpsPosition::BottomLeft || pos==FpsPosition::BottomRight)fy=std::max(4,height-inset-fps_h);
         OverlayRects rects;
-        rects.fps={margin,margin,margin+fps_w,margin+fps_h};
-        const int help_top=rects.fps.bottom+std::max(4,int(6*scale));
+        rects.fps={fx,fy,std::min(width,fx+fps_w),std::min(height,fy+fps_h)};
+        const int help_top=(pos==FpsPosition::TopLeft && show_fps().load())?rects.fps.bottom+std::max(4,int(6*scale)):margin;
         const int panel_w=std::min(width-2*margin,std::max(int(372*scale),width*3/5));
         RECT calc{0,0,panel_w-2*pad,0};
         const auto font_handle=overlay_font(font);
@@ -340,17 +409,39 @@ private:
         rects.help={margin,help_top,margin+panel_w,help_top+panel_h};
         return rects;
     }
-    OverlayRects draw_overlay(HDC dc,int width,int height){
+    OverlayRects draw_overlay(HDC dc,int width,int height,std::uint32_t* bits=nullptr){
         SetBkMode(dc,TRANSPARENT);
         const double scale=overlay_scale(width,height);const int font=overlay_font_px(scale,height),pad=std::max(4,int(8*scale));
-        const auto old_font=overlay_font(font)?SelectObject(dc,overlay_font_):nullptr;
         const auto rects=overlay_layout(dc,width,height);
         if(show_fps().load()){
-            FillRect(dc,&rects.fps,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            SetTextColor(dc,RGB(120,255,120));
-            RECT text=rects.fps;text.left+=pad;
-            DrawTextW(dc,fps_text_,-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            const int fps_px=fps_font_px(scale);
+            const bool pill=static_cast<FpsStyle>(fps_style().load(std::memory_order_relaxed))==FpsStyle::Pill;
+            if(pill){
+                if(bits){GdiFlush();blend_pill(bits,width,width,height,rects.fps);}
+                else{
+                    HBRUSH bg=CreateSolidBrush(RGB(22,18,36));
+                    HPEN rim=CreatePen(PS_SOLID,1,RGB(95,88,120));
+                    const auto ob=SelectObject(dc,bg),op=SelectObject(dc,rim);
+                    const int rad=std::max(6,int((rects.fps.bottom-rects.fps.top)*2/3));
+                    RoundRect(dc,rects.fps.left,rects.fps.top,rects.fps.right,rects.fps.bottom,rad,rad);
+                    SelectObject(dc,op);SelectObject(dc,ob);DeleteObject(rim);DeleteObject(bg);
+                }
+            }
+            const auto face=fps_font(fps_px);
+            const auto previous=face?SelectObject(dc,face):nullptr;
+            RECT text=rects.fps;
+            if(!pill){
+                SetTextColor(dc,RGB(18,16,28));
+                for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x)if(x||y){
+                    RECT shadow=text;OffsetRect(&shadow,x,y);
+                    DrawTextW(dc,fps_text_,-1,&shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+                }
+            }
+            SetTextColor(dc,RGB(255,255,255));
+            DrawTextW(dc,fps_text_,-1,&text,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            if(previous)SelectObject(dc,previous);
         }
+        const auto old_font=overlay_font(font)?SelectObject(dc,overlay_font_):nullptr;
         if(show_controls_){
             FillRect(dc,&rects.help,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             FrameRect(dc,&rects.help,static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
@@ -363,22 +454,56 @@ private:
         return rects;
     }
     void release_overlay(){
-        if(overlay_dc_ && overlay_bitmap_){SelectObject(overlay_dc_,GetStockObject(DEFAULT_GUI_FONT));DeleteObject(overlay_bitmap_);}
+        if(overlay_dc_ && overlay_previous_)SelectObject(overlay_dc_,overlay_previous_);
+        if(overlay_bitmap_)DeleteObject(overlay_bitmap_);
         if(overlay_dc_)DeleteDC(overlay_dc_);
-        overlay_dc_=nullptr;overlay_bitmap_=nullptr;overlay_bits_=nullptr;overlay_width_=overlay_height_=0;
+        overlay_dc_=nullptr;overlay_bitmap_=nullptr;overlay_previous_=nullptr;overlay_bits_=nullptr;overlay_width_=overlay_height_=0;
         if(overlay_font_){DeleteObject(overlay_font_);overlay_font_=nullptr;overlay_font_height_=0;}
+        if(fps_font_){DeleteObject(fps_font_);fps_font_=nullptr;fps_font_height_=0;}
     }
-    void overlay_into(std::uint32_t* image,unsigned width,unsigned height){
+    struct CleanBackup {
+        std::vector<std::uint32_t> pixels;
+        RECT rect{};
+        void restore(std::uint32_t* image,unsigned width){
+            if(pixels.empty())return;
+            const auto n=rect.right-rect.left;
+            for(long y=rect.top;y<rect.bottom;++y)
+                std::copy_n(pixels.data()+(y-rect.top)*n,n,image+std::size_t(y)*width+rect.left);
+            pixels.clear();
+        }
+        void save_and_seed(const std::uint32_t* image,std::uint32_t* dst,unsigned width,unsigned height,const RECT& wanted){
+            RECT screen{0,0,LONG(width),LONG(height)};
+            if(!IntersectRect(&rect,&wanted,&screen)){pixels.clear();return;}
+            const auto n=rect.right-rect.left;
+            pixels.resize(std::size_t(n)*(rect.bottom-rect.top));
+            for(long y=rect.top;y<rect.bottom;++y){
+                const auto offset=std::size_t(y)*width+rect.left;
+                std::copy_n(image+offset,n,pixels.data()+(y-rect.top)*n);
+                std::copy_n(image+offset,n,dst+offset);
+            }
+        }
+    };
+    CleanBackup clean_fps_,clean_help_;
+    void overlay_into(std::uint32_t* image,unsigned width,unsigned height,bool fresh){
+        if(fresh || int(width)!=overlay_width_ || int(height)!=overlay_height_){clean_fps_.pixels.clear();clean_help_.pixels.clear();}
+        clean_help_.restore(image,width);
+        clean_fps_.restore(image,width);
+        if(!show_fps().load() && !show_controls_)return;
         if(int(width)!=overlay_width_ || int(height)!=overlay_height_){
             release_overlay();
             BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=int(width);info.bmiHeader.biHeight=-int(height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
             overlay_dc_=CreateCompatibleDC(nullptr);void* bits=nullptr;overlay_bitmap_=CreateDIBSection(overlay_dc_,&info,DIB_RGB_COLORS,&bits,nullptr,0);
             if(!overlay_dc_ || !overlay_bitmap_ || !bits){release_overlay();return;}
-            SelectObject(overlay_dc_,overlay_bitmap_);overlay_bits_=static_cast<std::uint32_t*>(bits);
+            overlay_previous_=SelectObject(overlay_dc_,overlay_bitmap_);overlay_bits_=static_cast<std::uint32_t*>(bits);
             overlay_width_=int(width);overlay_height_=int(height);
         }
         if(!overlay_bits_)return;
-        const auto rects=draw_overlay(overlay_dc_,int(width),int(height));GdiFlush();
+        // Seed the transparent text/pill with the current scene. Keep separate
+        // clean copies for FPS and F1 help so opposite corners never copy full frames.
+        const auto layout=overlay_layout(overlay_dc_,int(width),int(height));
+        if(show_fps().load())clean_fps_.save_and_seed(image,overlay_bits_,width,height,layout.fps);
+        if(show_controls_)clean_help_.save_and_seed(image,overlay_bits_,width,height,layout.help);
+        const auto rects=draw_overlay(overlay_dc_,int(width),int(height),overlay_bits_);GdiFlush();
         const auto copy=[&](const RECT& r){
             const int left=std::max<long>(0,r.left),top=std::max<long>(0,r.top);
             const int right=std::min<long>(long(width),r.right),bottom=std::min<long>(long(height),r.bottom);
@@ -423,16 +548,11 @@ private:
     void update_fps(HWND hwnd){
         const auto now=std::chrono::steady_clock::now();const auto seconds=std::chrono::duration<double>(now-fps_started_).count();
         const auto frames=frames_submitted_.load(std::memory_order_relaxed);const auto fps=(frames-fps_frames_)/seconds;fps_frames_=frames;fps_started_=now;
-        std::swprintf(fps_text_,64,L"FPS: %.1f",fps);
+        std::swprintf(fps_text_,64,L"%.1f FPS",fps);
         // Rendered resolution: the size of the frames being shown (272p original, 272p x N enlarged).
         wchar_t title[200];std::swprintf(title,200,L"K-On! Houkago Live!! Recompiled " KON_VERSION_WIDE L" | FPS: %.1f | %ux%u (%up)",fps,width_,height_,height_);SetWindowTextW(hwnd,title);
-        if(show_fps().load()){
-            RECT client{};GetClientRect(hwnd,&client);
-            const double scale=overlay_scale(client.right,client.bottom);
-            const int margin=std::max(4,int(8*scale)),font=overlay_font_px(scale,client.bottom);
-            const int fps_w=std::min(int(client.right)-2*margin,int(122*scale)),fps_h=font+std::max(4,int(6*scale));
-            RECT overlay{margin,margin,margin+std::max(fps_w,130),margin+std::max(fps_h,36)};
-            InvalidateRect(hwnd,&overlay,FALSE);
+        if(show_fps().load() && !IsIconic(hwnd)){
+            InvalidateRect(hwnd,nullptr,FALSE);
         }
     }
     void release_paint_buffer(){
@@ -479,6 +599,7 @@ private:
              if(self->incoming_compose_){compose=std::move(self->incoming_compose_);self->incoming_compose_={};self->width_=self->incoming_width_;self->height_=self->incoming_height_;input_us=self->incoming_input_us_;self->incoming_input_us_=0;}
              else if(!self->incoming_.empty()){self->pixels_.swap(self->incoming_);self->incoming_.resize(0);self->width_=self->incoming_width_;self->height_=self->incoming_height_;input_us=self->incoming_input_us_;self->incoming_input_us_=0;self->direct_frame_=false;}}
             PAINTSTRUCT paint{};const auto target=BeginPaint(hwnd,&paint);RECT client{};GetClientRect(hwnd,&client);
+            if(client.right<=0 || client.bottom<=0 || IsIconic(hwnd)){EndPaint(hwnd,&paint);return 0;}
             // Diagnostic (KON_SKIP_WINDOW_PRESENT): compose on the CPU as usual, but show nothing (GPU cost of presenting).
             static const bool skip_present=std::getenv("KON_SKIP_WINDOW_PRESENT")!=nullptr;
             if(skip_present && compose){self->pixels_.resize(std::size_t(self->width_)*self->height_);compose(self->pixels_.data());EndPaint(hwnd,&paint);return 0;}
@@ -487,12 +608,21 @@ private:
             // (one copy instead of three); the overlay is drawn on top.
             // A repaint without a new frame shows the direct frame again (its
             // upload memory keeps it), with the overlay refreshed.
-            bool shown=false;
+            bool shown=false,vulkan_retry=false;
             if((compose || self->direct_frame_) && self->vulkan_)try{
                 if(auto* image=self->vulkan_->begin_frame(self->width_,self->height_)){
+                    const bool fresh=bool(compose);
                     if(compose){compose(image);compose={};self->direct_frame_=true;self->pixels_.clear();}
-                    self->overlay_into(image,self->width_,self->height_);shown=self->vulkan_->end_frame(true);}
+                    self->overlay_into(image,self->width_,self->height_,fresh);
+                    shown=self->vulkan_->end_frame(true);
+                    if(!shown && self->vulkan_){
+                        // Swapchain recreated mid-resize/fullscreen: present once more cleanly without GDI black flash.
+                        if(self->vulkan_->begin_frame(self->width_,self->height_))shown=self->vulkan_->end_frame(true);
+                        vulkan_retry=!shown;
+                    }
+                }
             }catch(const std::exception& error){self->vulkan_.reset();std::lock_guard lock(self->mutex_);self->presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";}
+            if(vulkan_retry){InvalidateRect(hwnd,nullptr,FALSE);EndPaint(hwnd,&paint);return 0;}
 #endif
             if(compose){self->pixels_.resize(std::size_t(self->width_)*self->height_);compose(self->pixels_.data());}
 #ifdef KON_HAS_NATIVE_VULKAN
@@ -764,10 +894,12 @@ public:
             BITMAPINFO dib{};dib.bmiHeader=info;HDC dc=CreateCompatibleDC(nullptr);void* pixels=nullptr;HBITMAP bitmap=CreateDIBSection(dc,&dib,DIB_RGB_COLORS,&pixels,nullptr,0);
             if(!dc || !bitmap || !pixels){if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);throw std::runtime_error("Cannot create FPS capture overlay");}
             const auto old=SelectObject(dc,bitmap);std::memcpy(pixels,data.data(),bytes);
-            RECT box{8,8,160,34};FillRect(dc,&box,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));SetTextColor(dc,RGB(100,255,170));SetBkMode(dc,TRANSPARENT);
-            wchar_t label[64];if(fps_available_)std::swprintf(label,64,L"FPS juego: %.1f",fps_);else std::swprintf(label,64,L"FPS juego: --");
-            const auto font=CreateFontW(-17,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");const auto oldfont=SelectObject(dc,font);
-            TextOutW(dc,14,11,label,std::wcslen(label));GdiFlush();std::memcpy(data.data(),pixels,bytes);SelectObject(dc,oldfont);if(font)DeleteObject(font);SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+            SetBkMode(dc,TRANSPARENT);
+            wchar_t label[64];if(fps_available_)std::swprintf(label,64,L"%.1f FPS",fps_);else std::swprintf(label,64,L"-- FPS");
+            const auto font=CreateFontW(-11,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");const auto oldfont=SelectObject(dc,font);
+            SetTextColor(dc,RGB(20,18,28));TextOutW(dc,5,6,label,std::wcslen(label));
+            SetTextColor(dc,RGB(255,255,255));TextOutW(dc,5,5,label,std::wcslen(label));
+            GdiFlush();std::memcpy(data.data(),pixels,bytes);SelectObject(dc,oldfont);if(font)DeleteObject(font);SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
         }
 #else
         (void)fps_overlay;

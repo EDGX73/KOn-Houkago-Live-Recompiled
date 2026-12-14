@@ -13,4 +13,4 @@ header=('#pragma once\n#include <cstdint>\nnamespace kon {\ninline constexpr std
         +','.join(hex(w)+'u' for w in fast_words)+'};\n}\n')
 (args.output_dir/'native_gpu_raster_shader.hpp').write_text(header,encoding='utf-8')
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-(args.output_dir/'native_gpu_raster_manifest.json').write_text(json.dumps({'source_sha256':sha(source),'fast_source_sha256':sha(fast_source),'compiler_sha256':sha(compiler),'shader_sha256':sha(spv),'fast_shader_sha256':sha(fast_spv),'generator_sha256':sha(Path(__file__)),'shader_owned_by_project':True,'float64_required':False,'int64_required':False},indent=2)+'\n',encoding='utf-8')
+(args.output_dir/'native_gpu_raster_manifest.json').write_text(json.dumps({'source_sha256':sha(source),'fast_source_sha256':sha(fast_source),'edges_sha256':sha(source.with_name('present_edges.glsl')),'compiler_sha256':sha(compiler),'shader_sha256':sha(spv),'fast_shader_sha256':sha(fast_spv),'generator_sha256':sha(Path(__file__)),'shader_owned_by_project':True,'float64_required':False,'int64_required':False},indent=2)+'\n',encoding='utf-8')

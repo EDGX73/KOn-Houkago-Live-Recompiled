@@ -51,6 +51,9 @@ constexpr int kIdModsBtn = 3015;
 constexpr int kIdRebuildBtn = 3016;
 constexpr int kIdCrashBtn = 3017;
 constexpr int kIdPlayBtn = 3018;
+constexpr int kIdFpsPos = 3019;
+constexpr int kIdFpsSize = 3020;
+constexpr int kIdFpsStyle = 3021;
 
 // Keep a custom block size intact when another control changes. The value
 // describes a single block, not the combined latency of the two queued blocks.
@@ -314,7 +317,7 @@ public:
         RegisterClassExW(&wc);
 
         constexpr int kClientW = 680;
-        constexpr int kClientH = 532;
+        constexpr int kClientH = 576;
         RECT rc{0, 0, sc(kClientW), sc(kClientH)};
         const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         const DWORD ex_style = WS_EX_CONTROLPARENT | WS_EX_APPWINDOW | WS_EX_ACCEPTFILES;
@@ -483,11 +486,18 @@ private:
         };
 
         show_fps_chk_ = make_check(rx, ry, sc(288), L"Mostrar contador de FPS (F3)", launcher_ui_detail::kIdShowFps);
-        ry += sc(28);
+        ry += sc(26);
+        make_label(rx, ry + sc(4), sc(114), L"Posición FPS:", true);
+        fps_pos_combo_ = make_combo(rctrl, ry, rcw, launcher_ui_detail::kIdFpsPos);
+        ry += sc(34);
+        make_label(rx, ry + sc(4), sc(114), L"Aspecto FPS:", true);
+        fps_size_combo_ = make_combo(rctrl, ry, sc(82), launcher_ui_detail::kIdFpsSize);
+        fps_style_combo_ = make_combo(rctrl + sc(86), ry, sc(84), launcher_ui_detail::kIdFpsStyle);
+        ry += sc(36);
         discord_chk_ = make_check(rx, ry, sc(288), L"Discord Rich Presence", launcher_ui_detail::kIdDiscord);
-        ry += sc(28);
+        ry += sc(26);
         updates_chk_ = make_check(rx, ry, sc(288), L"Buscar actualizaciones al iniciar", launcher_ui_detail::kIdUpdatesChk);
-        ry += sc(38);
+        ry += sc(34);
 
         controls_btn_ = CreateWindowExW(0, L"BUTTON", L"Controles…",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -500,8 +510,8 @@ private:
         SendMessageW(controls_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
         SendMessageW(add_iso_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
 
-        // Footer bar (460..516).
-        const int fy = sc(468);
+        // Footer bar (504..560).
+        const int fy = sc(512);
         saves_btn_ = CreateWindowExW(0, L"BUTTON", L"Partidas",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             sc(18), fy + sc(6), sc(82), sc(32), hwnd_,
@@ -564,6 +574,18 @@ private:
         audio_values_ = {"23", "12", "20", "32", "48"};
         for (const wchar_t* s : {L"Predeterminado (23 ms)", L"Muy corto (12 ms)", L"Corto (20 ms)", L"Estable (32 ms)", L"Largo (48 ms)"})
             SendMessageW(audio_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+
+        fps_pos_values_ = {"top_left", "top_right", "bottom_left", "bottom_right"};
+        for (const wchar_t* s : {L"Superior izquierda", L"Superior derecha", L"Inferior izquierda", L"Inferior derecha"})
+            SendMessageW(fps_pos_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+
+        fps_size_values_ = {"small", "medium", "large"};
+        for (const wchar_t* s : {L"Pequeño", L"Mediano", L"Grande"})
+            SendMessageW(fps_size_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+
+        fps_style_values_ = {"clean", "pill"};
+        for (const wchar_t* s : {L"Sin fondo", L"Translúcido"})
+            SendMessageW(fps_style_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
     }
 
     void refresh_languages_combo(const std::string& preferred) {
@@ -633,6 +655,9 @@ private:
         SendMessageW(audio_combo_, CB_SETCURSEL, WPARAM(audio_idx), 0);
 
         SendMessageW(show_fps_chk_, BM_SETCHECK, read("show_fps").value_or("1") != "0" ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(fps_pos_combo_, CB_SETCURSEL, WPARAM(int(parse_fps_position(read("fps_position").value_or("top_left")))), 0);
+        SendMessageW(fps_size_combo_, CB_SETCURSEL, WPARAM(int(parse_fps_size(read("fps_size").value_or("small")))), 0);
+        SendMessageW(fps_style_combo_, CB_SETCURSEL, WPARAM(int(parse_fps_style(read("fps_style").value_or("clean")))), 0);
         SendMessageW(discord_chk_, BM_SETCHECK, read("discord").value_or("1") != "0" ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(updates_chk_, BM_SETCHECK, read("updates").value_or("1") != "0" ? BST_CHECKED : BST_UNCHECKED, 0);
 
@@ -646,6 +671,10 @@ private:
         const bool cpu = (rsel == 1);
         EnableWindow(scale_combo_, !busy_ && !cpu);
         EnableWindow(gpu_combo_, !busy_ && !cpu);
+        const bool fps_on = SendMessageW(show_fps_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        EnableWindow(fps_pos_combo_, !busy_ && fps_on);
+        EnableWindow(fps_size_combo_, !busy_ && fps_on);
+        EnableWindow(fps_style_combo_, !busy_ && fps_on);
     }
 
     bool save_settings_from_ui() const {
@@ -680,6 +709,15 @@ private:
             values["audio_block_ms"] = audio_values_[std::size_t(a_i)];
 
         values["show_fps"] = SendMessageW(show_fps_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0";
+        const int fp_i = int(SendMessageW(fps_pos_combo_, CB_GETCURSEL, 0, 0));
+        if (fp_i >= 0 && std::size_t(fp_i) < fps_pos_values_.size())
+            values["fps_position"] = fps_pos_values_[std::size_t(fp_i)];
+        const int fs_i = int(SendMessageW(fps_size_combo_, CB_GETCURSEL, 0, 0));
+        if (fs_i >= 0 && std::size_t(fs_i) < fps_size_values_.size())
+            values["fps_size"] = fps_size_values_[std::size_t(fs_i)];
+        const int ft_i = int(SendMessageW(fps_style_combo_, CB_GETCURSEL, 0, 0));
+        if (ft_i >= 0 && std::size_t(ft_i) < fps_style_values_.size())
+            values["fps_style"] = fps_style_values_[std::size_t(ft_i)];
         values["discord"] = SendMessageW(discord_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0";
         values["updates"] = SendMessageW(updates_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0";
         if (write_port_settings(file, std::move(values))) return true;
@@ -966,8 +1004,8 @@ private:
         };
 
         draw_card(18, 78, 662, 148, brush_status_, nullptr);
-        draw_card(18, 158, 334, 448, brush_card_, L"Vídeo y rendimiento");
-        draw_card(346, 158, 662, 448, brush_card_, L"Juego, audio y controles");
+        draw_card(18, 158, 334, 492, brush_card_, L"Vídeo y rendimiento");
+        draw_card(346, 158, 662, 492, brush_card_, L"Juego, audio y controles");
 
         SelectObject(dc, old_pen);
         DeleteObject(border_pen);
@@ -1076,17 +1114,19 @@ private:
             }
             break;
         case WM_DROPFILES:
-            if (self && !self->busy_) {
+            if (self) {
                 HDROP drop = reinterpret_cast<HDROP>(wp);
-                const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
                 std::vector<std::filesystem::path> isos;
-                for (UINT i = 0; i < count; ++i) {
-                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
-                    std::wstring buf(len + 1, L'\0');
-                    DragQueryFileW(drop, i, buf.data(), len + 1);
-                    buf.resize(len);
-                    std::filesystem::path p(buf);
-                    if (std::filesystem::is_regular_file(p)) isos.push_back(std::move(p));
+                if (!self->busy_) {
+                    const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+                    for (UINT i = 0; i < count; ++i) {
+                        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                        std::wstring buf(len + 1, L'\0');
+                        DragQueryFileW(drop, i, buf.data(), len + 1);
+                        buf.resize(len);
+                        std::filesystem::path p(buf);
+                        if (std::filesystem::is_regular_file(p)) isos.push_back(std::move(p));
+                    }
                 }
                 DragFinish(drop);
                 if (!isos.empty()) self->start_install_isos(std::move(isos), false);
@@ -1107,6 +1147,9 @@ private:
             case launcher_ui_detail::kIdScreen:
             case launcher_ui_detail::kIdGpu:
             case launcher_ui_detail::kIdAudio:
+            case launcher_ui_detail::kIdFpsPos:
+            case launcher_ui_detail::kIdFpsSize:
+            case launcher_ui_detail::kIdFpsStyle:
                 if (HIWORD(wp) == CBN_SELCHANGE) self->save_settings_from_ui();
                 return 0;
             case launcher_ui_detail::kIdLanguage:
@@ -1116,6 +1159,11 @@ private:
                 }
                 return 0;
             case launcher_ui_detail::kIdShowFps:
+                if (HIWORD(wp) == BN_CLICKED) {
+                    self->sync_renderer_dependent_controls();
+                    self->save_settings_from_ui();
+                }
+                return 0;
             case launcher_ui_detail::kIdDiscord:
             case launcher_ui_detail::kIdUpdatesChk:
                 if (HIWORD(wp) == BN_CLICKED) self->save_settings_from_ui();
@@ -1245,6 +1293,7 @@ private:
     HWND fps_combo_ = nullptr, scale_combo_ = nullptr, screen_combo_ = nullptr;
     HWND renderer_combo_ = nullptr, gpu_combo_ = nullptr;
     HWND lang_combo_ = nullptr, audio_combo_ = nullptr;
+    HWND fps_pos_combo_ = nullptr, fps_size_combo_ = nullptr, fps_style_combo_ = nullptr;
     HWND show_fps_chk_ = nullptr, discord_chk_ = nullptr, updates_chk_ = nullptr;
     HWND controls_btn_ = nullptr, add_iso_btn_ = nullptr, update_btn_ = nullptr;
     HWND saves_btn_ = nullptr, mods_btn_ = nullptr, rebuild_btn_ = nullptr, crash_btn_ = nullptr;
@@ -1258,6 +1307,7 @@ private:
 
     std::vector<unsigned> fps_values_, scale_values_;
     std::vector<std::string> renderer_values_, gpu_values_, audio_values_;
+    std::vector<std::string> fps_pos_values_, fps_size_values_, fps_style_values_;
     std::vector<launcher_ui_detail::LangOption> lang_options_;
     std::optional<ReleaseInfo> available_update_;
     COLORREF status_color_ = launcher_ui_detail::kColText;

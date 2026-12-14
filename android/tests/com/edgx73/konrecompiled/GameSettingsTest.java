@@ -46,6 +46,19 @@ public final class GameSettingsTest {
         disc(rootPath, "ja");
         disc(rootPath, "en");
         check("ja".equals(GameSettings.language(root)), "read language");
+        final byte[] initial = Files.readAllBytes(settings);
+        java.util.Map<String,String> batch = new java.util.LinkedHashMap<>();
+        batch.put("logic_fps","120");
+        batch.put("internal_scale","2\nextra=1");
+        try {
+            GameSettings.setAll(root,batch);
+            throw new AssertionError("invalid batch accepted");
+        } catch (java.io.IOException expected) {
+            check(java.util.Arrays.equals(initial,Files.readAllBytes(settings)), "no partial settings");
+        }
+        batch.put("internal_scale","3");
+        GameSettings.setAll(root,batch);
+        check("120".equals(GameSettings.get(root,"logic_fps")), "batch saved");
         check(GameSettings.installedLanguages(root).size() == 2, "both discs");
 
         GameSettings.set(root, "show_fps", "0");
@@ -57,6 +70,22 @@ public final class GameSettingsTest {
         check("30".equals(GameSettings.get(root, "logic_fps")), "fps 30");
         GameSettings.set(root, "logic_fps", "60");
         check("60".equals(GameSettings.get(root, "logic_fps")), "fps 60");
+
+        check("top_left".equals(GameSettings.fpsPosition(root)), "default fps position");
+        check("small".equals(GameSettings.fpsSize(root)), "default fps size");
+        check("clean".equals(GameSettings.fpsStyle(root)), "default fps style");
+        GameSettings.set(root, GameSettings.FPS_POSITION, "bottom_right");
+        GameSettings.set(root, GameSettings.FPS_SIZE, "large");
+        GameSettings.set(root, GameSettings.FPS_STYLE, "pill");
+        check("bottom_right".equals(GameSettings.fpsPosition(root)), "saved fps position");
+        check("large".equals(GameSettings.fpsSize(root)), "saved fps size");
+        check("pill".equals(GameSettings.fpsStyle(root)), "saved fps style");
+        GameSettings.set(root, GameSettings.FPS_POSITION, "invalid");
+        GameSettings.set(root, GameSettings.FPS_SIZE, "huge");
+        GameSettings.set(root, GameSettings.FPS_STYLE, "box");
+        check("top_left".equals(GameSettings.fpsPosition(root)), "invalid fps position fallback");
+        check("small".equals(GameSettings.fpsSize(root)), "invalid fps size fallback");
+        check("clean".equals(GameSettings.fpsStyle(root)), "invalid fps style fallback");
 
         check(GameSettings.setLanguage(root, "en"), "write language");
         check("en".equals(GameSettings.language(root)), "round-trip language");

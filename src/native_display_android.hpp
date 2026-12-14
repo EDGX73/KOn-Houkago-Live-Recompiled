@@ -3,6 +3,7 @@
 // framebuffer; this window copies finished frames to the Activity's
 // ANativeWindow. There is no separate message loop: the Activity owns the
 // lifecycle and feeds input through the JNI hooks below.
+#include "native_port_settings.hpp"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -53,6 +54,9 @@ public:
     static bool& hidden(){static bool value=false;return value;}
     static bool& start_fullscreen(){static bool value=true;return value;}
     static std::atomic<bool>& show_fps(){static std::atomic<bool> value{true};return value;}
+    static std::atomic<int>& fps_position(){static std::atomic<int> value{int(FpsPosition::TopLeft)};return value;}
+    static std::atomic<int>& fps_size(){static std::atomic<int> value{int(FpsSize::Small)};return value;}
+    static std::atomic<int>& fps_style(){static std::atomic<int> value{int(FpsStyle::Clean)};return value;}
     // Measured FPS published by NativeDisplay for the presenter overlay.
     static std::atomic<double>& fps_value(){static std::atomic<double> value{0.0};return value;}
     static std::function<void(bool)>& fps_toggled(){static std::function<void(bool)> f;return f;}
@@ -158,53 +162,6 @@ private:
     void present_pixels(const std::uint32_t* source,unsigned width,unsigned height){
         android_window::present(source,width,height);
     }
-    // 5x7 glyphs, 2x scale: "FPS 60.0" in a black box, white on black so the
-    // Android R/B swap of the copy cannot alter it.
-    static const std::uint8_t* glyph_for(char c){
-        static const std::uint8_t digits[10][7]={
-            {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
-            {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F},{0x1F,0x01,0x01,0x0E,0x01,0x01,0x1E},
-            {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
-            {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E},{0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
-            {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},{0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}};
-        static const std::uint8_t F[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};
-        static const std::uint8_t P[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};
-        static const std::uint8_t S[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};
-        static const std::uint8_t dot[7]={0,0,0,0,0,0x06,0x06};
-        static const std::uint8_t dash[7]={0,0,0,0x1F,0,0,0};
-        if(c>='0' && c<='9')return digits[c-'0'];
-        if(c=='F')return F;if(c=='P')return P;if(c=='S')return S;
-        if(c=='.')return dot;if(c=='-')return dash;return nullptr;
-    }
-    static void draw_fps_overlay(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height){
-        if(!width || !height || pixels.size()<std::size_t(width)*height)return;
-        const double fps=fps_value().load();
-        char text[24]{};if(fps>0.0)std::snprintf(text,sizeof(text),"FPS %.1f",fps);else std::snprintf(text,sizeof(text),"FPS --");
-        const unsigned kScale=2u*std::max(1u,width/480u);
-        constexpr unsigned glyph_w=5,glyph_h=7,advance=6;
-        const unsigned length=static_cast<unsigned>(std::strlen(text));
-        const unsigned pad=std::max(3u,3u*(width/480u));
-        const unsigned box_x=pad,box_y=pad,box_w=length*advance*kScale+pad*2u,box_h=glyph_h*kScale+pad*2u;
-        const auto put=[&](unsigned x,unsigned y,std::uint32_t colour){
-            if(x<width && y<height)pixels[std::size_t(y)*width+x]=colour;
-        };
-        for(unsigned y=box_y;y<box_y+box_h;++y)for(unsigned x=box_x;x<box_x+box_w;++x)put(x,y,0xFF000000u);
-        unsigned pen=box_x+pad;
-        for(unsigned n=0;n<length;++n){
-            if(const auto* glyph=glyph_for(text[n])){
-                for(unsigned row=0;row<glyph_h;++row)for(unsigned col=0;col<glyph_w;++col)
-                    if(glyph[row] & (1u<<(glyph_w-1u-col)))
-                        for(unsigned sy=0;sy<kScale;++sy)for(unsigned sx=0;sx<kScale;++sx)
-                            put(pen+col*kScale+sx,box_y+pad+row*kScale+sy,0xFFFFFFFFu);
-            }
-            pen+=advance*kScale;
-        }
-    }
-public:
-    static void blit_fps_if_enabled(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height){
-        if(show_fps().load(std::memory_order_relaxed))draw_fps_overlay(pixels,width,height);
-    }
-private:
 #endif
 };
 }

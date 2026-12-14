@@ -48,12 +48,14 @@
 
         <activity
             android:name=".SettingsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.KonRecompiled" />
 
         <activity
             android:name=".ControlsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="false"
             android:label="@string/controls_remap_title"
             android:theme="@style/Theme.KonRecompiled" />

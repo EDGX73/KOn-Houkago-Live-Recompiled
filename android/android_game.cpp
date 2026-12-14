@@ -26,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include "native_present_filter.hpp"
 #include <string>
 #include <thread>
 #include <vector>
@@ -74,7 +75,7 @@ void ensure_presenter_started(){
     if(present_thread.joinable())return;
     present_stop=false;
     present_thread=std::thread([]{
-        std::vector<std::uint32_t> work_pixels;
+        std::vector<std::uint32_t> work_pixels,enlarged;
         for(;;){
             std::function<void(std::uint32_t*)> compose;
             unsigned w=0,h=0;
@@ -97,8 +98,11 @@ void ensure_presenter_started(){
                 compose(work_pixels.data());
             }
             if(work_pixels.size()>=static_cast<std::size_t>(w)*h){
-                NativeWindow::blit_fps_if_enabled(work_pixels,w,h);
-                present(work_pixels.data(),w,h);
+                if(w==480 && h==272){
+                    enlarged.resize(std::size_t(w)*h*4);
+                    enlarge_scanout_2x(work_pixels.data(),w,h,enlarged.data());
+                    present(enlarged.data(),2*w,2*h);
+                }else present(work_pixels.data(),w,h);
             }
         }
     });
@@ -152,9 +156,7 @@ void set_surface(ANativeWindow* value){
     window=value;
     window_w=0;window_h=0;
     if(window){
-        ANativeWindow_setBuffersGeometry(window,480,272,WINDOW_FORMAT_RGBA_8888);
         apply_frame_rate_hint(window,target_fps_.load(std::memory_order_relaxed));
-        window_w=480;window_h=272;
     }
 }
 
@@ -257,17 +259,23 @@ void request_text(std::wstring description,std::wstring initial,unsigned limit){
         if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;
         attached=true;
     }
-    if(activity){
+    jobject target=nullptr;
+    {
+        std::lock_guard lock(game_mutex);
+        if(activity)target=env->NewLocalRef(activity);
+    }
+    if(target){
         const auto description_text=narrow(description),initial_text=narrow(initial);
         jstring d=env->NewStringUTF(description_text.c_str());
         jstring i=env->NewStringUTF(initial_text.c_str());
-        jclass cls=env->GetObjectClass(activity);
+        jclass cls=env->GetObjectClass(target);
         jmethodID method=env->GetMethodID(cls,"requestTextInput","(Ljava/lang/String;Ljava/lang/String;I)V");
-        if(method)env->CallVoidMethod(activity,method,d,i,jint(limit));
+        if(method)env->CallVoidMethod(target,method,d,i,jint(limit));
         if(env->ExceptionCheck())env->ExceptionClear();
         if(d)env->DeleteLocalRef(d);
         if(i)env->DeleteLocalRef(i);
         env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(target);
     }
     if(attached)vm->DetachCurrentThread();
 }
@@ -288,7 +296,7 @@ std::string g_root;
 std::string g_language;
 std::string g_module_error;
 
-void stop_game_thread(){
+void stop_game_thread(JNIEnv* env=nullptr){
     set_closed(true);
     std::thread thread;
     {
@@ -298,12 +306,15 @@ void stop_game_thread(){
     if(thread.joinable())thread.join();
     stop_presenter();
     void* old_handle=nullptr;
+    jobject old_activity=nullptr;
     {
         std::lock_guard lock(game_mutex);
         kon_android_game_register=nullptr;
         old_handle=loaded_module_handle;
         loaded_module_handle=nullptr;
+        if(env && activity){old_activity=activity;activity=nullptr;}
     }
+    if(old_activity && env)env->DeleteGlobalRef(old_activity);
     if(old_handle)dlclose(old_handle);
 }
 }
@@ -317,13 +328,19 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* java,void* reserved){
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,jstring root,jstring language,jstring module){
     const std::string module_path=utf8(env,module);
+    const std::string root_path=utf8(env,root);
+    const std::string lang_value=utf8(env,language);
     g_module_error.clear();
+    if(root_path.empty()){
+        g_module_error="ruta de datos vacía";
+        return JNI_FALSE;
+    }
     if(module_path.empty()){
         g_module_error="ruta del módulo vacía";
         KON_LOG("game module path is empty");
         return JNI_FALSE;
     }
-    stop_game_thread();
+    stop_game_thread(env);
     void* module_handle=dlopen(module_path.c_str(),RTLD_NOW|RTLD_LOCAL);
     if(!module_handle){
         const char* reason=dlerror();
@@ -353,12 +370,12 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
         if(activity)env->DeleteGlobalRef(activity);
         activity=env->NewGlobalRef(thiz);
     }
-    g_root=utf8(env,root);
-    g_language=utf8(env,language);
-    if(g_root.empty())return JNI_FALSE;
+    g_root=root_path;
+    g_language=lang_value;
     set_closed(false);
     set_focused(true);
     first_present_logged.store(false);
+    kon::NativeWindow::fps_value().store(0.0,std::memory_order_relaxed);
     {
         std::lock_guard lock(game_mutex);
         game_thread=std::thread([]{
@@ -385,8 +402,8 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_edgx73_konrecompiled_GameActivity_nativeStop(JNIEnv*,jobject){
-    stop_game_thread();
+Java_com_edgx73_konrecompiled_GameActivity_nativeStop(JNIEnv* env,jobject){
+    stop_game_thread(env);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -454,6 +471,11 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeKey(JNIEnv*,jobject,jint key,jb
 extern "C" JNIEXPORT void JNICALL
 Java_com_edgx73_konrecompiled_GameActivity_nativeTextResult(JNIEnv* env,jobject,jstring text,jboolean accepted){
     deliver_text_result(widen(utf8(env,text)),accepted==JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jdouble JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeFps(JNIEnv*,jclass){
+    return kon::NativeWindow::show_fps().load()?kon::NativeWindow::fps_value().load():-1.;
 }
 
 extern "C" JNIEXPORT void JNICALL

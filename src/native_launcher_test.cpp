@@ -97,6 +97,25 @@ int main() {
         assert(!kon::write_port_settings(ini, {{"logic_fps","30"},{"audio_block_ms","12"}}));
         assert(kon::read_port_setting(ini,"logic_fps") == "60");
         assert(kon::read_port_setting(ini,"audio_block_ms") == "17.5");
+        std::filesystem::remove(ini.string() + ".tmp", ec);
+
+        // FPS counter customization parsing & persistence.
+        assert(kon::parse_fps_position("top_left") == kon::FpsPosition::TopLeft);
+        assert(kon::parse_fps_position("top_right") == kon::FpsPosition::TopRight);
+        assert(kon::parse_fps_position("bottom_left") == kon::FpsPosition::BottomLeft);
+        assert(kon::parse_fps_position("bottom_right") == kon::FpsPosition::BottomRight);
+        assert(kon::parse_fps_position("bogus") == kon::FpsPosition::TopLeft);
+        assert(kon::parse_fps_size("small") == kon::FpsSize::Small);
+        assert(kon::parse_fps_size("medium") == kon::FpsSize::Medium);
+        assert(kon::parse_fps_size("large") == kon::FpsSize::Large);
+        assert(kon::parse_fps_size("") == kon::FpsSize::Small);
+        assert(kon::parse_fps_style("clean") == kon::FpsStyle::Clean);
+        assert(kon::parse_fps_style("pill") == kon::FpsStyle::Pill);
+        assert(kon::parse_fps_style("unknown") == kon::FpsStyle::Clean);
+        assert(kon::write_port_settings(ini, {{"fps_position","bottom_right"},{"fps_size","medium"},{"fps_style","pill"}}));
+        assert(kon::read_port_setting(ini,"fps_position") == "bottom_right");
+        assert(kon::read_port_setting(ini,"fps_size") == "medium");
+        assert(kon::read_port_setting(ini,"fps_style") == "pill");
     }
 
     // 4. HostClock pause/resume freezes elapsed time and resumes monotonically.

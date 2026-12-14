@@ -25,6 +25,9 @@ import java.util.List;
 final class GameSettings {
     static final String FILE = "config/settings.ini";
     static final String LANGUAGE = "language";
+    static final String FPS_POSITION = "fps_position";
+    static final String FPS_SIZE = "fps_size";
+    static final String FPS_STYLE = "fps_style";
     static final String JA = "ja";
     static final String EN = "en";
 
@@ -132,6 +135,22 @@ final class GameSettings {
         }
     }
 
+    static String fpsPosition(File root) {
+        final String v = get(root, FPS_POSITION);
+        if ("top_right".equals(v) || "bottom_left".equals(v) || "bottom_right".equals(v)) return v;
+        return "top_left";
+    }
+
+    static String fpsSize(File root) {
+        final String v = get(root, FPS_SIZE);
+        if ("medium".equals(v) || "large".equals(v)) return v;
+        return "small";
+    }
+
+    static String fpsStyle(File root) {
+        return "pill".equals(get(root, FPS_STYLE)) ? "pill" : "clean";
+    }
+
     static String get(File root, String key) {
         final File file = file(root);
         if (!file.isFile()) {
@@ -153,12 +172,24 @@ final class GameSettings {
      * append it when absent. The write is atomic through a sibling temp file.
      */
     static void set(File root, String key, String value) throws IOException {
-        if (key == null || key.isEmpty() || key.indexOf('=') >= 0
-                || key.indexOf('\n') >= 0 || key.indexOf('\r') >= 0) {
-            throw new IOException("clave de ajuste no válida");
-        }
-        if (value == null || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
-            throw new IOException("valor de ajuste no válido");
+        setAll(root, Collections.singletonMap(key,value));
+    }
+
+    // Validate the entire selection before replacing the one settings file.
+    static synchronized void setAll(File root, java.util.Map<String,String> values) throws IOException {
+        java.util.Map<String,String> pending = new java.util.LinkedHashMap<>(values);
+        for (java.util.Map.Entry<String,String> item : pending.entrySet()) {
+            String key = item.getKey(), value = item.getValue();
+            if (key == null || key.isEmpty() || key.indexOf('=') >= 0
+                    || key.indexOf('\n') >= 0 || key.indexOf('\r') >= 0) {
+                throw new IOException("clave de ajuste no válida");
+            }
+            if (value == null || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
+                throw new IOException("valor de ajuste no válido");
+            }
+            if (LANGUAGE.equals(key) && !hasDisc(root,value)) {
+                throw new IOException("idioma no instalado");
+            }
         }
         final File target = file(root);
         final File parent = target.getParentFile();
@@ -166,22 +197,19 @@ final class GameSettings {
             throw new IOException("no se pudo crear config/");
         }
         final List<String> lines = new ArrayList<>();
-        boolean replaced = false;
         if (target.isFile()) {
             for (String line : Files.readAllLines(target.toPath(), StandardCharsets.UTF_8)) {
-                if (line.startsWith(key + "=")) {
-                    if (!replaced) {
-                        lines.add(key + "=" + value);
-                        replaced = true;
-                    }
+                int delimiter = line.indexOf('=');
+                String key = delimiter < 0 ? "" : line.substring(0,delimiter);
+                if (values.containsKey(key)) {
+                    if (pending.containsKey(key)) lines.add(key + "=" + pending.remove(key));
                 } else {
                     lines.add(line);
                 }
             }
         }
-        if (!replaced) {
-            lines.add(key + "=" + value);
-        }
+        for (java.util.Map.Entry<String,String> item : pending.entrySet())
+            lines.add(item.getKey() + "=" + item.getValue());
         final Path temporary = target.toPath().resolveSibling(target.getName() + ".tmp");
         Files.write(temporary, lines, StandardCharsets.UTF_8);
         try {

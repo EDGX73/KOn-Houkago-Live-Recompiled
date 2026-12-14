@@ -94,9 +94,26 @@ struct NativeVulkanClear::Impl {
         if(const auto found=texture_cache.find(token);found!=texture_cache.end() && found->second.size==texture.size()){found->second.used=recording_generation;++texture_cache_hits;return found->second.offset;}
         const auto busy=[&](const TextureEntry& e){return e.used==recording_generation || (batch_inflight && e.used==flight.generation);};
         const unsigned size=static_cast<unsigned>((texture.size()+1u)&~std::size_t(1));
-        if(texture_head+size>kTextureWords)texture_head=0;
-        const unsigned first=kTextureBase+texture_head,last=first+size;
-        for(const auto& [key,e]:texture_cache)if(e.offset<last && first<e.offset+e.size && busy(e))return 0;
+        // A busy allocation at the cursor used to block every later texture
+        // until that same allocation became idle, even with ample room left.
+        // Skip live intervals, wrap once and keep both generations protected.
+        if(const auto old=texture_cache.find(token);old!=texture_cache.end() && busy(old->second))return 0;
+        unsigned first=kTextureBase+texture_head;
+        bool wrapped=false;
+        for(;;){
+            if(first+size>kTextureBase+kTextureWords){
+                if(wrapped)return 0;
+                first=kTextureBase;wrapped=true;
+            }
+            unsigned next=first;
+            for(const auto& [key,e]:texture_cache)
+                if(e.offset<first+size && first<e.offset+e.size && busy(e))
+                    next=std::max(next,(e.offset+e.size+1u)&~1u);
+            if(next==first)break;
+            first=next;
+        }
+        texture_head=first-kTextureBase;
+        const unsigned last=first+size;
         std::erase_if(texture_cache,[&](const auto& item){const auto& e=item.second;return e.offset<last && first<e.offset+e.size;});
         texture_cache.erase(token);
         std::memcpy(static_cast<std::uint32_t*>(mapped)+first,texture.data(),texture.size_bytes());
@@ -520,6 +537,10 @@ struct NativeVulkanClear::Impl {
         p[31]=0;
         // Enlarged texture (2x or 4x): its word offset, with log2 of the factor in bits 28-29; 0 = none.
         p[26]=hires_offset && hires_offset<(1u<<28)?hires_offset|((hires_factor==4u?2u:1u)<<28):0u;
+        // A log2 factor of zero addresses the original texture. Interpolate
+        // UVs per output sample even for projected UI and cache misses.
+        static const bool full_samples=!std::getenv("KON_COARSE_TEXTURES");
+        if(full_samples && scale>1 && !p[26] && (p[11]&1u) && !texture.empty())p[26]=p[2];
         std::size_t added=0;for(const auto& job:jobs){const auto& b=job.state;added+=std::size_t((b[2]-1)/16-b[0]/16+1)*((b[3]-1)/16-b[1]/16+1);}
         if(input[23]>kBatchColumns*16 || cursor+2*(batch_entries.size()+added)+2*std::size_t(kBatchColumns)*64+kDirtyWords>batch_end)throw NativeGpuBatchFull();
         if(!batch_recording){batch_recording=true;batch_parameters=input;colors_valid=depths_valid=texture_valid=false;batch_entries.clear();}
@@ -763,7 +784,8 @@ struct NativeVulkanClear::Impl {
             vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&shaded,0,nullptr,0,nullptr);++raster_barriers;
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const auto& r=*present;
-            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),bgra_base(unsigned(hires.color),hires.image),batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,0u,0u,0u};
+            static const unsigned edge_aa=std::getenv("KON_NO_EDGE_AA")?0u:1u;
+            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),bgra_base(unsigned(hires.color),hires.image),batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,0u,0u};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(convert),convert.data());
             vkCmdDispatch(command,((r[2]-r[0])*n+7)/8,((r[3]-r[1])*n+7)/8,1);++raster_dispatches;
         }

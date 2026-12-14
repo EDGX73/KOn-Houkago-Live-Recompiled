@@ -31,6 +31,8 @@ public final class ControlsActivity extends Activity {
     private static final int COLOR_MUTED = 0xFF666666;
 
     private File gameRoot;
+    private ScrollView controlsScroll;
+    private FrameLayout touchDemo;
     private final Map<String, Spinner> spinners = new LinkedHashMap<>();
 
     @Override
@@ -40,18 +42,40 @@ public final class ControlsActivity extends Activity {
         setContentView(buildUi());
     }
 
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (controlsScroll != null) controlsScroll.requestApplyInsets();
+        updateDemoSize();
+    }
+
+    private void updateDemoSize() {
+        if (touchDemo == null) return;
+        final int width = getResources().getDisplayMetrics().widthPixels;
+        final int height = getResources().getDisplayMetrics().heightPixels;
+        final float aspect = Math.max(width, height) / (float) Math.min(width, height);
+        final int contentW = Math.min(width - dp(40), dp(680));
+        final int targetH = Math.min(Math.round(contentW / aspect), dp(260));
+        touchDemo.setLayoutParams(new LinearLayout.LayoutParams(-1, Math.max(dp(160), targetH)));
+    }
+
     private ViewGroup buildUi() {
         final int pad = dp(20);
         final ScrollView scroll = new ScrollView(this);
+        controlsScroll = scroll;
         scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
-        root.setBackgroundColor(0xFFFFF7FA);
+        Glass.backdrop(scroll);
         scroll.addView(root);
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(pad, pad + insets.getSystemWindowInsetTop(),
-                    pad, pad + insets.getSystemWindowInsetBottom());
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            final int left = insets.getSystemWindowInsetLeft();
+            final int right = insets.getSystemWindowInsetRight();
+            final int width = getResources().getDisplayMetrics().widthPixels - left - right;
+            final int side = Math.max(pad, (width - dp(680)) / 2);
+            view.setPadding(left + side, pad + insets.getSystemWindowInsetTop(),
+                    right + side, pad + insets.getSystemWindowInsetBottom());
             return insets;
         });
 
@@ -117,10 +141,7 @@ public final class ControlsActivity extends Activity {
     }
 
     private void styleAction(Button button, boolean primary) {
-        button.setAllCaps(false);
-        button.setTextColor(primary ? 0xFFFFFFFF : COLOR_PRIMARY);
-        button.setBackgroundTintList(ColorStateList.valueOf(primary ? COLOR_PRIMARY : 0xFFF4E4ED));
-        button.setMinHeight(dp(55));
+        Glass.style(button,primary);
     }
 
     private void buildTouch(LinearLayout parent) {
@@ -130,6 +151,7 @@ public final class ControlsActivity extends Activity {
                 new int[]{0xFF20172C, 0xFF63485B, 0xFF22172E});
         backdrop.setCornerRadius(dp(18));
         FrameLayout demo = new FrameLayout(this);
+        touchDemo = demo;
         demo.setBackground(backdrop);
         demo.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         TextView pressed = new TextView(this);
@@ -143,14 +165,12 @@ public final class ControlsActivity extends Activity {
             preview.getParent().requestDisallowInterceptTouchEvent(active);
             pressed.setText(pressedLabels(buttons));
         });
-        int width = getResources().getDisplayMetrics().widthPixels;
-        int height = getResources().getDisplayMetrics().heightPixels;
-        float aspect = Math.max(width, height) / (float) Math.min(width, height);
-        parent.addView(demo, new LinearLayout.LayoutParams(-1, Math.round((width-dp(40))/aspect)));
+        parent.addView(demo, new LinearLayout.LayoutParams(-1, dp(200)));
+        updateDemoSize();
         addText(parent, getString(R.string.touch_hint), 13, COLOR_MUTED);
         LinearLayout sliders = column(parent);
         sliders.setPadding(dp(16), dp(8), dp(16), dp(10));
-        sliders.setBackground(panel(0xFFFFFFFF, 18));
+        sliders.setBackground(Glass.surface(sliders,22,false));
         ((LinearLayout.LayoutParams)sliders.getLayoutParams()).setMargins(0,dp(16),0,dp(14));
         SeekBar size = slider(sliders, R.string.touch_size, 80, 115, prefs.getInt("size", 100));
         SeekBar vertical = slider(sliders, R.string.touch_position, 0, 100, prefs.getInt("height", 50));
@@ -178,7 +198,9 @@ public final class ControlsActivity extends Activity {
             setResult(RESULT_OK);
             finish();
         });
-        parent.addView(save, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(-1, -2);
+        saveLp.topMargin = dp(4);
+        parent.addView(save, saveLp);
         Button reset = new Button(this);
         styleAction(reset, false);
         reset.setText(R.string.touch_default);
@@ -187,7 +209,9 @@ public final class ControlsActivity extends Activity {
             vertical.setProgress(50);
             opacity.setProgress(85);
         });
-        parent.addView(reset, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(-1, -2);
+        resetLp.topMargin = dp(10);
+        parent.addView(reset, resetLp);
     }
 
     private static String pressedLabels(int buttons) {
@@ -267,15 +291,19 @@ public final class ControlsActivity extends Activity {
         save.setText(R.string.controls_save);
         styleAction(save, true);
         save.setOnClickListener(view -> save());
-        root.addView(save, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        saveLp.topMargin = dp(14);
+        root.addView(save, saveLp);
 
         final Button reset = new Button(this);
         reset.setText(R.string.controls_reset);
         styleAction(reset, false);
         reset.setOnClickListener(view -> reset());
-        root.addView(reset, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        resetLp.topMargin = dp(10);
+        root.addView(reset, resetLp);
 
         addText(root, getString(R.string.controls_remap_note), 12, COLOR_MUTED);
     }

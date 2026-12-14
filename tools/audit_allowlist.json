@@ -2,6 +2,138 @@
   "about": "Accepted exceptions of tools/audit_public.py. Each entry needs a path pattern, the rule it lifts and the reason. Never add game data, personal data or secrets here.",
   "allow": [
     {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk",
+      "rule": "large-binary",
+      "sha256": "689337027d53ce280dfba46fe6ae8aa3d7f3777d2d2b0b740927d97acd3c9c48",
+      "reason": "0.5.0 ARM64 container with on-device compiler and source archives. Signed payload inventory and runtime relink verified. Audit members recursively."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libLLVM.so",
+      "rule": "unexpected-binary",
+      "sha256": "de3a57eeb6db160351ee40a995d4a8dc3cfe88cdf082ce8e024d8e3f32c69170",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libc++_shared.so",
+      "rule": "unexpected-binary",
+      "sha256": "3fa975c388ee7407f75a562f8a157f3b329ccbea56d34511a30becfa19dd665a",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libcharset.so",
+      "rule": "unexpected-binary",
+      "sha256": "019c06084cbeba9f6e4d4fa6854c9dd80301d7319d55a0c13a8dfbdbfe89671d",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libclang-cpp.so",
+      "rule": "unexpected-binary",
+      "sha256": "cc4e4c9413173536026f491a7cccd677c467988fa0e71ec60f02b450b874839b",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libffi.so",
+      "rule": "unexpected-binary",
+      "sha256": "d6bb882aa233dd947e50f5584a793219d4120e170bc47261a06e736977641236",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libiconv.so",
+      "rule": "unexpected-binary",
+      "sha256": "d519e9a35dd3e329621ff9545c577b1d29dd8d876365548e300a6d0493b5ad31",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/liblzma.so.5",
+      "rule": "unexpected-binary",
+      "sha256": "58e3663dc94c263ba02f1a54c8c80fdc3477e065b2aec15e64e5293d5e1b0e93",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libxml2.so.16",
+      "rule": "unexpected-binary",
+      "sha256": "80398da0e280a0478b402d987bd47aba16784088781bb9b3c6f2be46f36af0dd",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libz.so.1",
+      "rule": "unexpected-binary",
+      "sha256": "129680416ac71b222a3fc38466c4378b7eec3dac64676a685df53e3ffc90e37b",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/lib/arm64-v8a/libzstd.so.1",
+      "rule": "unexpected-binary",
+      "sha256": "a0eeb8e19e98a1d040c0c52629ab3d497f4bf984a11381db2d3cd98431e4b4a4",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/29/crtbegin_so.o",
+      "rule": "unexpected-binary",
+      "sha256": "64f38ca7f2ad98fc5861700fdb1f87ca92047d2abc5d3ab7b29c9c3a46156001",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/29/crtend_so.o",
+      "rule": "unexpected-binary",
+      "sha256": "60ac71634f21a7b2ba70e0c60deaaeee2058f4aa06b7000dc63677771a87c3b6",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/29/libc.so",
+      "rule": "unexpected-binary",
+      "sha256": "2999ab43a24ec6b082d58090aff8943079da631878551b405f96d0a4d9ef804f",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/29/libdl.so",
+      "rule": "unexpected-binary",
+      "sha256": "12edfcbf02ba5a8051db55062eeaf080d16fdf414a2c1a7dca2e1af2ad97a613",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/29/libm.so",
+      "rule": "unexpected-binary",
+      "sha256": "f42e53a46ef7a2b0d29a15fdbd03539c4d1ddebc9702742dc56286a9dde89935",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_static.a",
+      "rule": "unexpected-binary",
+      "sha256": "111648eb99781b8a734f3557aa1bd1efbd875af6b35b545eae1d89d75cd41b2a",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/aarch64-linux-android/libc++abi.a",
+      "rule": "unexpected-binary",
+      "sha256": "da34de171d83e7e9fb0d7b99ce9b0ac88ce5368dd3b581efe13971ef6152edbe",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/clang/19/lib/linux/aarch64/libunwind.a",
+      "rule": "unexpected-binary",
+      "sha256": "cee1176cb585dbd90891470f8c40ae913922515edb225698d819290fc0132787",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/sysroot/usr/lib/clang/19/lib/linux/libclang_rt.builtins-aarch64-android.a",
+      "rule": "unexpected-binary",
+      "sha256": "9c94855d5c2e6db3797dc4b45fc4122927bd508944ac8ca4f4519c68a58f2ab1",
+      "reason": "Unchanged input from the published 0.2.0 toolchain, verified byte for byte. Notices and source payload retained; exception pinned to this SHA-256."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/assets/toolchain/SOURCES/kon-logic-patch/logic_rate_patch.cpp",
+      "rule": "game-code",
+      "sha256": "23731fb7e0adc01b49bc7e6c74f6dd6b650681de2d2f3734fb30e67fd1ed4da1",
+      "reason": "Project-owned FPS source transformer, not a game routine. Built from tools/logic_rate_patch.cpp (source hash 23731fb7e0adc01b49bc7e6c74f6dd6b650681de2d2f3734fb30e67fd1ed4da1); address strings are transformation anchors, as in apply_logic_rate_patch.py."
+    },
+    {
+      "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk!/lib/arm64-v8a/libkon_logicpatch.so",
+      "rule": "game-code",
+      "sha256": "9412d3308511c95ab68152dc309b9288328edc0279e8a44bea82e27b14d1a20f",
+      "reason": "Project-owned FPS source transformer, not a game routine. Built from tools/logic_rate_patch.cpp (source hash 23731fb7e0adc01b49bc7e6c74f6dd6b650681de2d2f3734fb30e67fd1ed4da1); address strings are transformation anchors, as in apply_logic_rate_patch.py."
+    },
+    {
       "path": "*KOn-Houkago-Live-Recompiled-0.4.0-android.apk",
       "rule": "large-binary",
       "sha256": "7982e253d77e3a15a7f2dc8347e411f46e6521de54418a539ce9c1ab78f7d76f",

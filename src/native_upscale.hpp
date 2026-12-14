@@ -103,7 +103,10 @@ inline void steepen_edges(std::vector<std::uint32_t>& big,std::span<const std::u
         for(unsigned c=0;c<4;++c){
             const int lo=r[c],hi=r[c+4],v=int((p>>(c*8u))&255u),span=hi-lo;
             int result=v;
-            if(span>=48){const int t=(v-lo)*256/span;result=lo+std::clamp((t-128)*2+128,0,256)*span/256;}
+            // Tighten high-contrast ink and masks gently. Keep painted
+            // midtones out of the old 2x contrast curve.
+            if(c==3 && span>=48)result=v+(2*v-lo-hi)/6;
+            else if(span>96 && (p>>24)>=224u)result=v+(2*v-lo-hi)*(span-96)/960;
             out|=std::uint32_t(std::clamp(result,lo,hi))<<(c*8u);
         }
         p=out;
@@ -136,8 +139,25 @@ inline std::vector<std::uint32_t> upscale_edges(std::span<const std::uint32_t> s
     std::vector<std::uint32_t> big;
     if(mode==1){big=upscale_edges_2x(src,width,height);if(factor>=4)big=upscale_edges_2x(big,width*2u,height*2u);}
     else{
-        // Hard diagonals follow their edge (xBR), then a smooth step, then the edges are steepened.
+        // Keep the edge estimate for sharp lines, but anchor interior colours
+        // to the original cubic reconstruction. Never average transparent RGB.
         big=upscale_edges_2x(src,width,height);
+        if(mode==0){
+            const auto smooth=upscale_cubic_2x(src,width,height);
+            for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+                const auto p=std::size_t(y)*width+x;
+                // Preserve uninterrupted horizontal and vertical strokes.
+                if(((x==0 || src[p-1]==src[p]) && (x+1==width || src[p+1]==src[p])) ||
+                   ((y==0 || src[p-width]==src[p]) && (y+1==height || src[p+width]==src[p])))continue;
+                for(unsigned sub=0;sub<4;++sub){
+                const auto i=std::size_t(2*y+(sub>>1))*width*2+2*x+(sub&1u);
+                if((big[i]>>24)>240u && (smooth[i]>>24)>240u){
+                    const auto a=big[i],b=smooth[i];
+                    big[i]=(a&0xff000000u)|((a&b&0x00ffffffu)+(((a^b)&0x00fefefeu)>>1));
+                }
+                }
+            }
+        }
         if(factor>=4)big=upscale_cubic_2x(big,width*2u,height*2u);
     }
     if(mode!=1 && !std::getenv("KON_NO_EDGE_STEEPEN"))steepen_edges(big,src,width,height,factor>=4?4u:2u);
@@ -157,7 +177,9 @@ public:
         std::lock_guard lock(mutex_);
         const auto key=(std::uint64_t(token)<<8)|factor;
         if(const auto found=ready_.find(key);found!=ready_.end()){lru_.splice(lru_.begin(),lru_,found->second.second);return found->second.first;}
-        if(queued_.insert({key,true}).second){
+        // Streaming screens can invalidate textures faster than the workers
+        // can enlarge them. Drop requests under pressure and retry next draw.
+        if(jobs_.size()<32 && queued_.insert({key,true}).second){
             jobs_.push_back({key,std::vector<std::uint32_t>(pixels.begin(),pixels.end()),width,height,factor});
             if(workers_.empty()){
                 const unsigned n=std::clamp(std::thread::hardware_concurrency()/4u,2u,6u);
@@ -184,7 +206,11 @@ private:
             while(bytes_>kBudgetBytes && lru_.size()>1){const auto old=lru_.back();lru_.pop_back();const auto it=ready_.find(old);bytes_-=it->second.first->size()*4u;ready_.erase(it);}
         }
     }
+#ifdef __ANDROID__
+    static constexpr std::size_t kBudgetBytes=96u*1024u*1024u;
+#else
     static constexpr std::size_t kBudgetBytes=384u*1024u*1024u;
+#endif
     std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::vector<std::thread> workers_;bool stop_=false;
     std::list<std::uint64_t> lru_;std::size_t bytes_=0;
     std::unordered_map<std::uint64_t,std::pair<std::shared_ptr<const std::vector<std::uint32_t>>,std::list<std::uint64_t>::iterator>> ready_;

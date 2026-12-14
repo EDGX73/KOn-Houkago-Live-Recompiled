@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Port settings file (config/settings.ini): one `key=value` per line.  Writing
@@ -43,5 +44,34 @@ inline bool write_port_settings(const std::filesystem::path& file,PortSettings c
 }
 inline bool write_port_setting(const std::filesystem::path& file,const std::string& key,const std::string& value){
     return write_port_settings(file,{{key,value}});
+}
+
+enum class FpsPosition : int { TopLeft=0, TopRight=1, BottomLeft=2, BottomRight=3 };
+enum class FpsSize : int { Small=0, Medium=1, Large=2 };
+enum class FpsStyle : int { Clean=0, Pill=1 };
+
+inline FpsPosition parse_fps_position(std::string_view value) noexcept {
+    if(value=="top_right")return FpsPosition::TopRight;
+    if(value=="bottom_left")return FpsPosition::BottomLeft;
+    if(value=="bottom_right")return FpsPosition::BottomRight;
+    return FpsPosition::TopLeft;
+}
+inline FpsSize parse_fps_size(std::string_view value) noexcept {
+    if(value=="medium")return FpsSize::Medium;
+    if(value=="large")return FpsSize::Large;
+    return FpsSize::Small;
+}
+inline FpsStyle parse_fps_style(std::string_view value) noexcept {
+    if(value=="pill")return FpsStyle::Pill;
+    return FpsStyle::Clean;
+}
+inline const char* fps_position_key(FpsPosition v) noexcept {
+    switch(v){case FpsPosition::TopRight:return "top_right";case FpsPosition::BottomLeft:return "bottom_left";case FpsPosition::BottomRight:return "bottom_right";default:return "top_left";}
+}
+inline const char* fps_size_key(FpsSize v) noexcept {
+    switch(v){case FpsSize::Medium:return "medium";case FpsSize::Large:return "large";default:return "small";}
+}
+inline const char* fps_style_key(FpsStyle v) noexcept {
+    return v==FpsStyle::Pill?"pill":"clean";
 }
 }

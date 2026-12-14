@@ -1,4 +1,5 @@
 #include "native_upscale.hpp"
+#include "native_present_filter.hpp"
 #include <iostream>
 #include <stdexcept>
 // Edge-directed enlargement: flat areas and transparent texels are kept, a
@@ -24,5 +25,14 @@ int main(){try{
     // A straight vertical edge stays straight.
     std::vector<std::uint32_t> half(n*n);for(unsigned y=0;y<n;++y)for(unsigned x=0;x<n;++x)half[y*n+x]=x<n/2?red:white;
     const auto h2=upscale_edges(half,n,n,2);for(unsigned y=0;y<2*n;++y)for(unsigned x=0;x<2*n;++x)check(h2[y*2*n+x]==(x<n?red:white),"Straight edges stay sharp");
+    std::vector<std::uint32_t> screen(4*n*n);
+    enlarge_scanout_2x(half.data(),n,n,screen.data());
+    check(screen==h2,"1x presentation preserves straight edges");
+    enlarge_scanout_2x(diag.data(),n,n,screen.data());
+    check(std::count_if(screen.begin(),screen.end(),[&](auto v){return v!=red && v!=white;})>=n,"1x staircase coverage");
+    check(std::all_of(screen.begin(),screen.end(),[](auto p){return (p&0xff0000ffu)==0xff0000ffu;}),"Opaque scanout, no cross-channel bleed");
+    std::array<std::uint32_t,4> dot{};
+    enlarge_scanout_2x(&red,1,1,dot.data());
+    check(std::all_of(dot.begin(),dot.end(),[&](auto p){return p==red;}),"Clamped singleton");
     std::cout<<"PASS: edge-directed 2x/4x texture enlargement ("<<mixed<<" blended corners on the diagonal)\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

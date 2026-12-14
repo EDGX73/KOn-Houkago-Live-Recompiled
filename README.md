@@ -18,13 +18,13 @@ static recompilation. No game data or code is included: bring your own ISO
 installer or xdelta — that keeps the original executable and sound bank).
 Updates install themselves from this repository's releases.*
 
-Versión actual **0.4.0 beta**. Notas completas en
-[docs/RELEASE_0.4.0.md](docs/RELEASE_0.4.0.md) e historial en
+Versión actual **0.5.0 beta**. Notas completas en
+[docs/RELEASE_0.5.0.md](docs/RELEASE_0.5.0.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Descargar y jugar en Android (ARM64)
 
-1. Descarga `KOn-Houkago-Live-Recompiled-0.4.0-android.apk` desde la
+1. Descarga `KOn-Houkago-Live-Recompiled-0.5.0-android.apk` desde la
    [última release](../../releases/latest) e instálala (si ya tenías una versión anterior,
    instálala encima sin desinstalar para conservar tus datos y partidas).
 2. Pulsa **Elegir ISO…** y selecciona tu propia ISO (japonesa ULJM05709 o
@@ -35,10 +35,11 @@ Versión actual **0.4.0 beta**. Notas completas en
    `game.kon` generado en tu PC con esa misma ISO.
 4. Pulsa **Jugar**. No compartas tu ISO ni el módulo generado.
 
-Para probar **60 FPS**, empieza en **Automático** a **1×**. Si Vulkan da
-problemas, selecciona el motor por CPU. En **Personalizar controles** puedes
-probar varias pulsaciones a la vez, ajustar el tamaño, la altura y la opacidad
-del diseño táctil o configurar un mando físico.
+Para probar **60 FPS**, empieza en **Automático** a **2×** (o **1×** si notas
+tirones). Si Vulkan da problemas, selecciona el motor por CPU. En **Ajustes**
+puedes personalizar el contador de FPS (posición, tamaño y fondo); en
+**Controles** puedes probar varias pulsaciones a la vez, ajustar el tamaño, la
+altura y la opacidad del diseño táctil o configurar un mando físico.
 
 ## Descargar y jugar en Windows
 
@@ -53,8 +54,9 @@ del diseño táctil o configurar un mando físico.
    xdelta). Con las dos puedes cambiar el idioma desde el lanzador.
 4. Después prepara el juego para tu PC: traduce y compila su código. Tarda
    unos minutos y solo pasa la primera vez y tras cada actualización.
-5. Elige FPS, resolución, audio y controles antes de pulsar **Jugar**.
-   Para saltarte el lanzador y usar los ajustes guardados, añade `--quick-play`.
+5. Elige FPS, resolución, contador de FPS, audio y controles antes de pulsar
+   **Jugar**. Para saltarte el lanzador y usar los ajustes guardados, añade
+   `--quick-play`.
 
 Al abrirlo mira si hay una versión nueva en las releases de este repositorio y
 pregunta si actualizar (descarga solo lo que cambia; tus partidas se

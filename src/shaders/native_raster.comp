@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0,std430) buffer Storage0 {uint w0[];};
@@ -364,9 +365,10 @@ void upscale(uint x,uint y){
 // Present colors (pc.a.x=0xfffffffd): enlarged plane words (pc.a.y, stride
 // pc.a.w in samples, format pc.b.x) to opaque BGRA over samples pc.b.y,pc.b.z -
 // pc.b.w,pc.c.x, written straight to host memory at pc.a.z (no readback copy).
+#include "present_edges.glsl"
 void present(uint x,uint y){
  if(x>=pc.b.w||y>=pc.c.x)return;
- uint c=decodeColor(wLoad(pc.a.y+y*pc.a.w+x),pc.b.x);
+ uint c=resolveEdges(x,y);
  host[pc.a.z-kHostBase+y*pc.a.w+x]=((c>>16)&255u)|(c&0xff00u)|((c&255u)<<16)|0xff000000u;
 }
 // Original pixels of an enlarged batch (pc.a.x=0xfffffffc): each takes its

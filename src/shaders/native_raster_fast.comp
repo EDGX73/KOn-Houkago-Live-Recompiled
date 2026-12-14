@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0,std430) buffer Storage0 {uint w0[];};
 layout(set=0,binding=1,std430) buffer Storage1 {uint w1[];};
@@ -103,19 +104,28 @@ uint fetchTexHi(int x,int y,uint hiReg,int baseTw,int baseTh,uint texWrap){
     return wTex((hiReg&0x0FFFFFFFu)+uint(y)*uint(tw)+uint(x));
 }
 
+// One 16-bit lane per channel pair. A weighted sum cannot exceed 255*16,
+// so the two lanes never carry into each other. Preserve PSP truncation
+// after each axis, including the alpha channel.
+uvec2 channelPairs(uint c){return uvec2(c,c>>8u)&0x00ff00ffu;}
+uvec2 lerpPairs(uvec2 a,uvec2 b,uint f){
+    return ((a*(16u-f)+b*f)>>4u)&0x00ff00ffu;
+}
 uint sampleTexHi(float u,float v,uint hiReg,int baseTw,int baseTh,uint texWrap){
     float S=float(1u<<(hiReg>>28u));
     float x=u*S-0.5,y=v*S-0.5,fx=floor(x),fy=floor(y);
     int ix=int(fx),iy=int(fy);
     uint fu=min(uint((x-fx)*16.0+0.5),16u),fv=min(uint((y-fy)*16.0+0.5),16u);
-    uvec4 t0=unpackRGBA(fetchTexHi(ix,iy,hiReg,baseTw,baseTh,texWrap));
-    uvec4 t1=unpackRGBA(fetchTexHi(ix+1,iy,hiReg,baseTw,baseTh,texWrap));
-    uvec4 t2=unpackRGBA(fetchTexHi(ix,iy+1,hiReg,baseTw,baseTh,texWrap));
-    uvec4 t3=unpackRGBA(fetchTexHi(ix+1,iy+1,hiReg,baseTw,baseTh,texWrap));
-    uvec4 top=(t0*(16u-fu)+t1*fu)>>4u;
-    uvec4 bot=(t2*(16u-fu)+t3*fu)>>4u;
-    uvec4 res=(top*(16u-fv)+bot*fv)>>4u;
-    return res.x|(res.y<<8u)|(res.z<<16u)|(res.w<<24u);
+    // At matching sprite and output scales most lookups land exactly at
+    // texel centres. Rounding to 16 is the next texel, even across a wrap.
+    if(((fu|fv)&15u)==0u)
+        return fetchTexHi(ix+int(fu>>4u),iy+int(fv>>4u),hiReg,baseTw,baseTh,texWrap);
+    uvec2 t0=channelPairs(fetchTexHi(ix,iy,hiReg,baseTw,baseTh,texWrap));
+    uvec2 t1=channelPairs(fetchTexHi(ix+1,iy,hiReg,baseTw,baseTh,texWrap));
+    uvec2 t2=channelPairs(fetchTexHi(ix,iy+1,hiReg,baseTw,baseTh,texWrap));
+    uvec2 t3=channelPairs(fetchTexHi(ix+1,iy+1,hiReg,baseTw,baseTh,texWrap));
+    uvec2 res=lerpPairs(lerpPairs(t0,t1,fu),lerpPairs(t2,t3,fu),fv);
+    return res.x|(res.y<<8u);
 }
 
 uint combineTex(uint c,uint t,uint texMode,uint texEnv){
@@ -536,17 +546,31 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                 if(mask==0u)continue;
                 counts.x+=bitCount(mask);
                 uint strideN=ds.stride*N,zstrideN=ds.zstride*N;
-                if(!loaded){
-                    if(tileColorDirty){for(uint s=0u;s<4u;++s)color[s]=nativeColorAt((bx+(s&1u))/N,(by+(s>>1u))/N);}
-                    else for(uint s=0u;s<4u;++s)color[s]=wLoad(ds.cbase+pixel+(s>>1u)*strideN+(s&1u));
-                    loaded=true;
-                }
                 if(!zloaded&&depth){
                     if(tileDepthDirty){for(uint s=0u;s<4u;++s){zold[s]=nativeDepthAt((bx+(s&1u))/N,(by+(s>>1u))/N);zbuffer[s]=zold[s];}}
                     else for(uint s=0u;s<4u;++s){zold[s]=wLoad(ds.zbase+zpixel+(s>>1u)*zstrideN+(s&1u));zbuffer[s]=zold[s];}
                     zloaded=true;
                 }
                 float invA=1.0/ea0;
+                float z0=float(int(w0[j+16u])),z1=float(int(w0[j+18u])),z2=float(int(w0[j+20u]));
+                uint zvals[4]=uint[4](0u,0u,0u,0u);
+                if((ds.rFlags&32u)!=0u){
+                    uint alive=0u;
+                    for(uint s=0u;s<4u;++s){
+                        if(((mask>>s)&1u)==0u)continue;
+                        float sa=eb[s]*invA,sb=ec[s]*invA,sc2=1.0-sa-sb;
+                        uint z=(flags&4u)!=0u?w0[j+13u]:uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
+                        if(!compareValue(ds.depthReg,z,zold[s])){counts.z++;continue;}
+                        zvals[s]=z;alive|=1u<<s;
+                    }
+                    mask=alive;
+                    if(mask==0u)continue;
+                }
+                if(!loaded){
+                    if(tileColorDirty){for(uint s=0u;s<4u;++s)color[s]=nativeColorAt((bx+(s&1u))/N,(by+(s>>1u))/N);}
+                    else for(uint s=0u;s<4u;++s)color[s]=wLoad(ds.cbase+pixel+(s>>1u)*strideN+(s&1u));
+                    loaded=true;
+                }
                 uint f0=findLSB(mask);
                 float fa=eb[f0]*invA,fb=ec[f0]*invA,fc=1.0-fa-fb;
                 uint source=w0[j+11u];bool hiBlock=false;
@@ -577,7 +601,6 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                 }
                 if(!hiBlock&&(ds.rFlags&64u)!=0u&&!compareValue(ds.alphaReg,(source>>24u)&((ds.alphaReg>>16u)&255u),(ds.alphaReg>>8u)&255u)){counts.y+=bitCount(mask);continue;}
                 uint base=source;
-                float z0=float(int(w0[j+16u])),z1=float(int(w0[j+18u])),z2=float(int(w0[j+20u]));
                 uint lastDst=0u,lastOut=0u;bool cached=false;
                 for(uint s=0u;s<4u;++s){
                     if(((mask>>s)&1u)==0u)continue;
@@ -588,8 +611,12 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                         if((ds.rFlags&64u)!=0u&&!compareValue(ds.alphaReg,(source>>24u)&((ds.alphaReg>>16u)&255u),(ds.alphaReg>>8u)&255u)){counts.y++;continue;}
                         cached=false;
                     }
-                    uint z=(flags&4u)!=0u?w0[j+13u]:uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
-                    if((ds.rFlags&8u)!=0u&&!compareValue(ds.depthReg,z,zold[s])){counts.z++;continue;}
+                    uint z;
+                    if((ds.rFlags&32u)!=0u){z=zvals[s];}
+                    else{
+                        z=(flags&4u)!=0u?w0[j+13u]:uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
+                        if((ds.rFlags&8u)!=0u&&!compareValue(ds.depthReg,z,zold[s])){counts.z++;continue;}
+                    }
                     counts.w++;
                     if(!cached||color[s]!=lastDst){
                         lastDst=color[s];
@@ -619,6 +646,7 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
 // ---------------------------------------------------------------------------
 // Mode 4: Utility passes (upscale, present, derive)
 // ---------------------------------------------------------------------------
+#include "present_edges.glsl"
 void runUtility(){
     if(pc.a.x==0xFFFFFFFCu){
         uint x=pc.b.y+gl_GlobalInvocationID.x,y=pc.b.z+gl_GlobalInvocationID.y;
@@ -629,7 +657,7 @@ void runUtility(){
     }else if(pc.a.x==0xFFFFFFFDu){
         uint x=pc.b.y+gl_GlobalInvocationID.x,y=pc.b.z+gl_GlobalInvocationID.y;
         if(x>=pc.b.w||y>=pc.c.x)return;
-        uint c=decodeColor(wLoad(pc.a.y+y*pc.a.w+x),pc.b.x);
+        uint c=resolveEdges(x,y);
         host[pc.a.z-kHostBase+y*pc.a.w+x]=((c>>16u)&255u)|(c&0xFF00u)|((c&255u)<<16u)|0xFF000000u;
     }else if(pc.a.x==0xFFFFFFFEu){
         uint n=pc.c.x,x=pc.b.y*n+gl_GlobalInvocationID.x,y=pc.b.z*n+gl_GlobalInvocationID.y;
