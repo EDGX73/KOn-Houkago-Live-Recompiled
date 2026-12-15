@@ -48,6 +48,7 @@ public final class SettingsActivity extends Activity {
     private LinearLayout fpsCustomBox;
     private ScrollView settingsScroll;
     private CheckBox showFps;
+    private CheckBox adaptiveScale;
     private CheckBox fullscreen;
     private String currentLanguage;
     private String currentRenderer;
@@ -205,10 +206,16 @@ public final class SettingsActivity extends Activity {
             checkTag(scales, currentScale);
             setGroupEnabled(scales, !"cpu".equals(currentRenderer));
             Glass.panel(root,8,10).addView(scales);
-            addText(root, "Prueba 2× para jugar a 60 FPS. Si notas tirones, baja la resolución.", 14, COLOR_MUTED);
+            adaptiveScale = new CheckBox(this);
+            adaptiveScale.setText("Resolución adaptable");
+            adaptiveScale.setChecked(booleanSetting("adaptive_scale", true));
+            adaptiveScale.setEnabled(!"cpu".equals(currentRenderer));
+            root.addView(adaptiveScale);
+            addText(root, "Baja la resolución si caen los FPS y vuelve a subirla cuando se estabilizan. El valor elegido es el máximo.", 14, COLOR_MUTED);
             rendererGroup.setOnCheckedChangeListener((group, checkedId) -> {
                 final Object tag = checkedTag(rendererGroup);
                 setGroupEnabled(scales, !"cpu".equals(tag));
+                adaptiveScale.setEnabled(!"cpu".equals(tag));
             });
         }
 
@@ -398,6 +405,7 @@ public final class SettingsActivity extends Activity {
                 scale = 0; // no change: Android CPU renderer ignores internal scale
             }
             selection.put("show_fps",showFps.isChecked() ? "1" : "0");
+            if (adaptiveScale != null) selection.put("adaptive_scale", adaptiveScale.isChecked() ? "1" : "0");
             final Object posTag = checkedTag(fpsPosGroup);
             if (posTag != null) selection.put(GameSettings.FPS_POSITION, String.valueOf(posTag));
             final Object sizeTag = checkedTag(fpsSizeGroup);

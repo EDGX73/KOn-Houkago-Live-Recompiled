@@ -46,14 +46,13 @@ struct Huffman {
         fail("invalid Huffman code");
     }
 };
-// zlib stream (RFC 1950) to bytes; never more than `limit` bytes.
-inline std::vector<std::uint8_t> inflate(const std::vector<std::uint8_t>& z,std::size_t limit){
-    if(z.size()<2 || (z[0]&0x0F)!=8 || ((z[0]<<8)|z[1])%31 || (z[1]&0x20))fail("unsupported zlib stream");
+// Raw deflate stream (RFC 1951) to bytes; never more than `limit` bytes.
+inline std::vector<std::uint8_t> inflate_raw(const std::uint8_t* raw,std::size_t raw_size,std::size_t limit){
     static constexpr std::uint16_t length_base[29]{3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
     static constexpr std::uint8_t length_extra[29]{0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
     static constexpr std::uint16_t distance_base[30]{1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
     static constexpr std::uint8_t distance_extra[30]{0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
-    Bits in(z.data()+2,z.size()-2);std::vector<std::uint8_t> out;out.reserve(limit);
+    Bits in(raw,raw_size);std::vector<std::uint8_t> out;out.reserve(limit);
     for(bool last=false;!last;){
         last=in.bit();const auto type=in.bits(2);
         if(type==0){
@@ -101,6 +100,11 @@ inline std::vector<std::uint8_t> inflate(const std::vector<std::uint8_t>& z,std:
         }
     }
     return out;
+}
+// zlib stream (RFC 1950) to bytes; never more than `limit` bytes.
+inline std::vector<std::uint8_t> inflate(const std::vector<std::uint8_t>& z,std::size_t limit){
+    if(z.size()<2 || (z[0]&0x0F)!=8 || ((z[0]<<8)|z[1])%31 || (z[1]&0x20))fail("unsupported zlib stream");
+    return inflate_raw(z.data()+2,z.size()-2,limit);
 }
 inline std::uint32_t be32(const std::uint8_t* p){return (std::uint32_t(p[0])<<24)|(std::uint32_t(p[1])<<16)|(std::uint32_t(p[2])<<8)|p[3];}
 inline std::uint8_t paeth(int a,int b,int c){const int p=a+b-c,pa=std::abs(p-a),pb=std::abs(p-b),pc=std::abs(p-c);return static_cast<std::uint8_t>(pa<=pb && pa<=pc?a:pb<=pc?b:c);}

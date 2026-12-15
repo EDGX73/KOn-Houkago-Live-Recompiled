@@ -21,6 +21,49 @@ std::uint64_t run(kon::NativeLogicRate& rate,std::uint64_t now,std::uint64_t unt
 }
 }
 int main(){
+    for(unsigned target:{30u,60u,120u,165u}){
+        kon::NativeLogicRate slow;
+        slow.set_target(target);
+        std::uint64_t t=10'000;
+        slow.pace(t);
+        const auto initial=slow.published_ticks;
+        for(unsigned i=0;i<600;++i){
+            t+=i%2?40'000:100'000;
+            check(slow.pace(t)==t,"Do not wait a second time on a late frame");
+            check(kon_logic_fps>0 && std::isfinite(kon_logic_frame_ticks_f),"Finite late frame");
+        }
+        check(std::abs(double(slow.published_ticks-initial)*slow.kTickUs-42'000'000.0)<slow.kTickUs,
+              "Maintain wall time below 15 FPS even in original mode");
+        slow.pace(t+20'000'000);
+        check(kon_logic_frame_ticks_f<=15.0f,"Long interruption must not jump a whole scene");
+    }
+    {
+        kon::AdaptiveScale scale;scale.reset(3);
+        std::uint64_t now=100;scale.sample(now,60);
+        for(unsigned i=1;i<=90;++i){
+            const auto next=scale.sample(now+=33'334,60);
+            check(next==(i==60?2u:0u),"Downshift after sustained pressure only");
+        }
+        for(unsigned i=1;i<=1200;++i)
+            check(scale.sample(now+=16'667,60)==(i==1200?3u:0u),"Slow recovery");
+        // Mid-song suppression: when allow_recover=false, keep lowered scale steady without upshift spikes.
+        scale.reset(2);now=100;scale.sample(now,60);
+        for(unsigned i=1;i<=60;++i)scale.sample(now+=33'334,60);
+        for(unsigned i=1;i<=1800;++i)
+            check(scale.sample(now+=16'667,60,false)==0u,"Must not upshift mid-song while allow_recover is false");
+        unsigned recovered=0;
+        for(unsigned i=1;i<=1200;++i)recovered=std::max(recovered,scale.sample(now+=16'667,60,true));
+        check(recovered==2u,"Must recover once allow_recover returns true");
+        scale.reset(2);now=100;scale.sample(now,60,false);
+        for(unsigned i=1;i<=54;++i)
+            check(scale.sample(now+=18'519,60,false)==(i==54?1u:0u),"54 FPS in 3D must downshift after one second");
+        scale.reset(2);now=100;scale.sample(now,60,false);
+        check(!scale.sample(now+=520'000,60,false),"A single stall should not downshift");
+        for(unsigned i=1;i<=90;++i)
+            check(!scale.sample(now+=16'667,60,false),"Normal frames after a stall must keep the original scale");
+        scale.reset(1);
+        for(int i=0;i<200;++i)check(scale.sample(now+=60'000,60)==0,"Respect 1x floor");
+    }
     kon::NativeLogicRate rate;
     rate.original_frame();
     check(kon_logic_frame_ticks==2 && kon_logic_step30==1 && kon_logic_fps==30 && kon_logic_smooth_factor==0.5f,"30 FPS mode must publish the original constants");

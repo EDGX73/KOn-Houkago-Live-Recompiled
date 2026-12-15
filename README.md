@@ -14,21 +14,43 @@ en tu dispositivo a partir de tu propia ISO, igual que Ship of Harkinian o los
 
 *English: native Windows and Android port of K-On! Houkago Live!! (PSP) by
 static recompilation. No game data or code is included: bring your own ISO
-(Japanese ULJM05709 or any valid English fan translation patch — custom
-installer or xdelta — that keeps the original executable and sound bank).
+(PSP ULJM05709, Japanese or a compatible pre-patched English PSP image).
+The PS3 HD edition, archives and standalone patches cannot be used as the
+game disc. The development build also accepts standard CISO v1 files.
+If the English translation fails, test a clean Japanese PSP ISO first,
+then apply the PSP installer or xdelta patch to a fresh copy. Choose the
+resulting ISO. If it still fails, report the exact error, app version and
+patch method without uploading game files.
 Updates install themselves from this repository's releases.*
 
-Versión actual **0.5.0 beta**. Notas completas en
-[docs/RELEASE_0.5.0.md](docs/RELEASE_0.5.0.md) e historial en
+Versión actual **0.6.0 beta**. Notas completas en
+[docs/RELEASE_0.6.0.md](docs/RELEASE_0.6.0.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
+## ¿Qué archivo elijo?
+
+Usa tu copia de **K-On! Hōkago Live!! para PSP, ULJM05709**. Windows y
+Android aceptan **ISO** y **CSO estándar (CISO v1)**.
+
+| Si tienes… | Qué hacer |
+|---|---|
+| Una ISO japonesa de PSP | Selecciónala directamente. Conserva una copia limpia. |
+| La traducción inglesa de PSP | Aplica el parche del instalador o xdelta a una copia limpia siguiendo sus instrucciones. Elige la **ISO resultante**. El ejecutable original y el banco de sonido deben conservarse. Algunas variantes pueden fallar. |
+| Un ZIP, 7z o RAR | Extráelo antes de seleccionar el disco. Cambiar la extensión no convierte el archivo. |
+| La edición HD de PS3 (BLJM60472 o NPJB40002), PKG o PBP | Necesitas el disco de **PSP ULJM05709**. La edición de PS3 es incompatible. |
+| Un paquete de texturas HD | Es opcional y se instala por separado en la 0.6.0. Necesitas igualmente el disco de PSP. |
+
+Si la traducción falla, prueba primero la ISO japonesa sin modificar. Si esta
+funciona, vuelve a aplicar el parche sobre una copia limpia. Al comunicar un
+fallo incluye la versión del programa, el método de parcheado y el mensaje
+exacto. No adjuntes el juego ni los archivos extraídos.
 
 ## Descargar y jugar en Android (ARM64)
 
-1. Descarga `KOn-Houkago-Live-Recompiled-0.5.0-android.apk` desde la
+1. Descarga `KOn-Houkago-Live-Recompiled-0.6.0-android.apk` desde la
    [última release](../../releases/latest) e instálala (si ya tenías una versión anterior,
    instálala encima sin desinstalar para conservar tus datos y partidas).
-2. Pulsa **Elegir ISO…** y selecciona tu propia ISO (japonesa ULJM05709 o
-   traducción inglesa, tanto instalador como parche xdelta).
+2. Pulsa **Elegir ISO…** y selecciona la imagen de PSP indicada arriba.
 3. Pulsa **Preparar juego en el teléfono…** para traducir y compilar el módulo
    localmente en el dispositivo (tarda unos minutos y funciona en segundo plano;
    solo se hace una vez o tras actualizar). Como alternativa puedes importar un
@@ -48,10 +70,8 @@ altura y la opacidad del diseño táctil o configurar un mando físico.
    Todo se guarda dentro de esa carpeta (partidas, ajustes, el juego
    instalado): se puede mover o copiar entera.
 2. Abre `K-On Houkago Live Recompiled.exe`.
-3. Añade tu ISO desde el lanzador. Vale la
-   japonesa original (ULJM05709) o cualquier variante válida de la traducción
-   inglesa *K-ON! Houkago Live!! / After School Live!!* (instalador o parche
-   xdelta). Con las dos puedes cambiar el idioma desde el lanzador.
+3. Añade tu ISO de PSP desde el lanzador. Si instalas las dos imágenes
+   compatibles puedes cambiar el idioma desde el lanzador.
 4. Después prepara el juego para tu PC: traduce y compila su código. Tarda
    unos minutos y solo pasa la primera vez y tras cada actualización.
 5. Elige FPS, resolución, contador de FPS, audio y controles antes de pulsar

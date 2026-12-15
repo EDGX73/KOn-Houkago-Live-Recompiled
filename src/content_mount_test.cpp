@@ -67,10 +67,31 @@ int main(int argc, char** argv) {
         require(extensible.resolve("disc0:/PSP_GAME/USRDIR/std.cpk")==std::filesystem::weakly_canonical(fixture/"mods/20-second/disc/PSP_GAME/USRDIR/std.cpk"),"Highest-priority mod must win");
         require(extensible.resolve("disc0:/PSP_GAME/USRDIR/snd.cpk")==std::filesystem::weakly_canonical(fixture/"analysis/extracted/jp/PSP_GAME/USRDIR/snd.cpk"),"Disabled mod was used");
         auto& textures=kon::TextureMods::instance();
+        const std::uint8_t abc[]={'a','b','c'};
+        require(kon::pack::hash64({},0)==0xef46db3751d8e999ull &&
+                kon::pack::hash64(abc,0)==0x44bc2cf5ad770999ull &&
+                kon::pack::hash32({},0)==0x02cc5d05u && kon::pack::hash32(abc,0)==0x32d153ffu,
+                "Texture key reference vectors");
         require(textures.load(mods,&kon::decode_image_file)==1 && textures.active(),"Texture mod index");
         const auto replaced=textures.find(0x00112233445566ffull,2,1);
         require(replaced && (*replaced)[0]==0x80302010u && (*replaced)[1]==0xFF010203u,"Texture mod pixels (BMP with alpha)");
         require(!textures.find(0x00112233445566ffull,4,4) && !textures.find(1,2,1),"Texture mod size or hash mismatch must not replace");
+        const auto pack=fixture/"pack-fixture";
+        std::filesystem::create_directories(pack/"textures");
+        std::ofstream(pack/"textures.ini")<<"[options]\nhash = xxh64\nignoreAddress=true\nreduceHash=true\n";
+        const std::uint8_t data[]={11,22,33,44,55,66,77,88};
+        const auto digest=kon::pack::data_hash(data,2,2,2,16,true);
+        char name[40];std::snprintf(name,sizeof(name),"0000000000000101%08x.png",digest);
+        std::ofstream(pack/"textures"/name)<<"fixture";
+        textures.load({{"hd",pack,true}},+[](const std::filesystem::path&,unsigned& w,unsigned& h){
+            w=h=8;return std::vector<std::uint32_t>(64,0xff123456u);
+        });
+        const auto id=textures.identify(data,2,2,2,16,0x101,{},0);
+        unsigned factor=0;
+        const auto hd=textures.enlarged(id,2,2,factor);
+        require(hd && hd->size()==64 && factor==4,"4x replacement lookup");
+        require(!textures.enlarged(id,2,1,factor) && !textures.identify(data,2,2,2,16,0x101,abc,1).id,
+                "Layout or palette mismatch must preserve the original");
         std::cout << "PASS: actual JP/EN content mounts, shared sound, persistence, missing locale, path checks and resource mods\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

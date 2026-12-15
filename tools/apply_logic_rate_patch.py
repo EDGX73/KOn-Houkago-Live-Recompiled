@@ -135,12 +135,15 @@ def patch_2d_animation(text):
 
 # --- per-frame +/-1 timers authored in 30 FPS frames ------------------------------
 # Measured with tools/instrument_frame_counters.py + classify_frame_counters.py
-# (one update per logic frame for long runs).  Excluded: 0087 L_08963E28/E88
-# (paired +1/-1 on 12 objects, 1.24 per frame: reference counting, not time).
+# (one update per logic frame for long runs).  Excluded:
+# - 0087 L_08963E28/E88 (paired +1/-1 on 12 objects, 1.24 per frame: reference counting, not time).
+# - 0060 L_088F6AAC [+40] ((buf + 1) & 1: 2D sprite list / vertex double-buffer swap;
+#   gating it by kon_logic_step30 caused two consecutive 60+ FPS frames to collide in one
+#   buffer and flash wrong textures/UVs on UI transitions and note hits).
 # 0089 L_0896BB4C [+56] is set to 3 x fps (0x088EAC3C) frames; those sites use
 # the original 30 (FPS_AS_30 below) so the 30 FPS count lasts exactly 3 s.
 FRAME_TIMERS=[
-    ('0060','088F6AAC',40,+1),('0059','088F17E0',3912,+1),('0078','0893CB68',20,+1),
+    ('0059','088F17E0',3912,+1),('0078','0893CB68',20,+1),
     ('0113','089CA7D4',1352,+1),('0113','089CAE98',1348,+1),('0093','0897877C',104,-1),
     ('0093','0897887C',108,-1),('0090','0896CDD0',0,-1),('0037','0889827C',128,-1),
     ('0037','088982CC',130,-1),('0040','088A5F64',16,-1),('0037','0889845C',74,-1),
@@ -148,6 +151,11 @@ FRAME_TIMERS=[
     ('0026','0886C280',64,-1),('0026','0886C2D0',64,-1),('0024','08864048',200,-1),
     ('0024','08866770',80,-1),
 ]
+# Revert the 2D double-buffer swap if an already-patched corpus still has the old timer patch.
+def revert_2d_buffer_swap(text):
+    return text.replace(
+        '    ctx.set_gpr(5, ctx.gpr[5] + kon_logic_step30); // PC FPS patch: 30 FPS frame timer (offset 40 )\n',
+        '    ctx.set_gpr(5, ctx.gpr[5] + static_cast<std::uint32_t>(1));\n')
 TIMER_MARK='// PC FPS patch: 30 FPS frame timer'
 def patch_timers(entries):
     def change(text):
@@ -327,6 +335,7 @@ def main():
     for unit,addresses in FLOAT_SITES.items():run(unit,patch_float_ticks(addresses))
     for unit,addresses in DIVIDE_SITES.items():run(unit,patch_divides(addresses))
     run('0061',patch_2d_animation)
+    run('0060',revert_2d_buffer_swap)
     for unit in sorted({t[0] for t in FRAME_TIMERS}):run(unit,patch_timers([t for t in FRAME_TIMERS if t[0]==unit]))
     for unit in sorted({s[0] for s in SMOOTH_SITES}):run(unit,patch_smoothing([s for s in SMOOTH_SITES if s[0]==unit]))
     run('0125',patch_pad_repeat)

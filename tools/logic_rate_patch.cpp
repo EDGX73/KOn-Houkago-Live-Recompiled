@@ -332,8 +332,10 @@ struct TimerSite {
     int step;
 };
 
+// Excluded: 0060 L_088F6AAC [+40] is the 2D sprite list / vertex double-buffer
+// flip `(buf + 1) & 1`, not a 30 FPS timer.
 const vector<TimerSite> FRAME_TIMERS = {
-    {"0060", "088F6AAC", 40, 1},    {"0059", "088F17E0", 3912, 1},
+    {"0059", "088F17E0", 3912, 1},
     {"0078", "0893CB68", 20, 1},    {"0113", "089CA7D4", 1352, 1},
     {"0113", "089CAE98", 1348, 1},  {"0093", "0897877C", 104, -1},
     {"0093", "0897887C", 108, -1},  {"0090", "0896CDD0", 0, -1},
@@ -344,6 +346,12 @@ const vector<TimerSite> FRAME_TIMERS = {
     {"0026", "0886C2D0", 64, -1},   {"0024", "08864048", 200, -1},
     {"0024", "08866770", 80, -1},
 };
+string revert_2d_buffer_swap(const string &text) {
+    return replace_all(
+        text,
+        "    ctx.set_gpr(5, ctx.gpr[5] + kon_logic_step30); // PC FPS patch: 30 FPS frame timer (offset 40 )\n",
+        "    ctx.set_gpr(5, ctx.gpr[5] + static_cast<std::uint32_t>(1));\n");
+}
 const string TIMER_MARK = "// PC FPS patch: 30 FPS frame timer";
 
 std::function<string(const string &)> patch_timers(vector<TimerSite> entries) {
@@ -690,6 +698,7 @@ int apply(const std::filesystem::path &corpus) {
     for (const auto &[unit, addresses] : DIVIDE_SITES)
         run(unit, patch_divides(addresses));
     run("0061", patch_2d_animation);
+    run("0060", revert_2d_buffer_swap);
     {
         vector<std::pair<string, string>> timers;
         for (const auto &timer : FRAME_TIMERS) timers.push_back({timer.unit, timer.label});

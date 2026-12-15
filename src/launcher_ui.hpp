@@ -411,7 +411,7 @@ private:
 
         status_detail_ = CreateWindowExW(0, L"STATIC", L"",
             WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-            sc(32), sc(110), sc(616), sc(20), hwnd_, nullptr, inst, nullptr);
+            sc(32), sc(108), sc(616), sc(34), hwnd_, nullptr, inst, nullptr);
         SendMessageW(status_detail_, WM_SETFONT, reinterpret_cast<WPARAM>(font_small_), TRUE);
 
         progress_bar_ = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
@@ -503,7 +503,7 @@ private:
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             rx, ry, sc(138), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdControlsBtn)), inst, nullptr);
-        add_iso_btn_ = CreateWindowExW(0, L"BUTTON", L"Añadir ISO…",
+        add_iso_btn_ = CreateWindowExW(0, L"BUTTON", L"Añadir ISO/CSO…",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             rx + sc(148), ry, sc(140), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdAddIsoBtn)), inst, nullptr);
@@ -746,8 +746,10 @@ private:
             ShowWindow(progress_bar_, SW_HIDE);
             if (!installed) {
                 status_color_ = launcher_ui_detail::kColWarn;
-                SetWindowTextW(status_title_, L"Falta tu ISO de PSP de K-On! Houkago Live!! (ULJM05709)");
-                SetWindowTextW(status_detail_, L"Arrastra un archivo .iso a esta ventana o pulsa «Añadir ISO…» para comenzar.");
+                SetWindowTextW(status_title_, L"Falta tu ISO/CSO de PSP de K-On! Houkago Live!! (ULJM05709)");
+                SetWindowTextW(status_detail_,
+                    L"Compatible: .iso/.cso de PSP ULJM05709 (JP original o parche inglés PSP). "
+                    L"NO sirve la versión HD de PS3 ni .zip/.7z/.xdelta. Arrastra el archivo aquí o pulsa «Añadir ISO/CSO…».");
                 SetWindowTextW(play_btn_, L"Instalar ISO y jugar");
             } else if (!ready && build_.has_toolkit()) {
                 status_color_ = launcher_ui_detail::kColPrimary;
@@ -768,7 +770,8 @@ private:
                 status_color_ = launcher_ui_detail::kColOk;
                 SetWindowTextW(status_title_, (L"✓ Juego listo para jugar · Idiomas: " + discs).c_str());
                 SetWindowTextW(status_detail_,
-                    L"Arrastra otra ISO aquí para añadir japonés/inglés · F1: controles · F8: online · F11: pantalla completa.");
+                    L"Compatible: PSP ULJM05709 (.iso/.cso JP o parche inglés PSP; no PS3 HD). "
+                    L"F1: controles · F8: online · F11: pantalla completa.");
                 SetWindowTextW(play_btn_, L"▶  Jugar");
             }
             InvalidateRect(status_title_, nullptr, TRUE);
@@ -1220,7 +1223,11 @@ private:
                 if (self->work_thread_.joinable()) self->work_thread_.join();
                 self->refresh_state_ui();
                 if (!d->ok) {
-                    MessageBoxW(hwnd, d->error.c_str(), L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONERROR);
+                    const wchar_t* title = (d->kind == launcher_ui_detail::WorkKind::InstallIso
+                                         || d->kind == launcher_ui_detail::WorkKind::InstallAndPlay)
+                        ? L"Imagen no compatible o error al instalar"
+                        : L"K-On! Houkago Live!! Recompiled";
+                    MessageBoxW(hwnd, d->error.c_str(), title, MB_OK | MB_ICONERROR);
                 } else if (d->kind == launcher_ui_detail::WorkKind::InstallAndPlay) {
                     if (self->build_.has_toolkit() && !self->build_.up_to_date()) self->start_build_game(true);
                     else self->launch_game_now();

@@ -1,16 +1,20 @@
 // Presentation only. Never feed filtered pixels back into the guest framebuffer.
 // At staircase corners, estimate coverage from the two neighbours on the
 // opposite side of the edge. Straight strokes and flat interiors stay intact.
-vec3 presentRGB(uint index) {
-    uint v=decodeColor(wLoad(index),pc.b.x);
+// Enlarged planes live strictly inside Storage1 ([kPlaneBase..kBgraBase)).
+vec3 presentRGB(uint rawWord) {
+    uint v=decodeColor(rawWord,pc.b.x);
     return vec3(v&255u,(v>>8u)&255u,(v>>16u)&255u);
 }
 uint resolveEdges(uint x,uint y) {
-    uint pitch=pc.a.w,i=pc.a.y+y*pitch+x;
-    uint raw=decodeColor(wLoad(i),pc.b.x);
+    uint pitch=pc.a.w,i=(pc.a.y-kChunk)+y*pitch+x;
+    uint rawWord=w1[i];
+    uint raw=decodeColor(rawWord,pc.b.x);
     if(pc.c.y==0u || x<=pc.b.y || y<=pc.b.z || x+1u>=pc.b.w || y+1u>=pc.c.x)return raw;
+    uint rn=w1[i-pitch],rs=w1[i+pitch],rw=w1[i-1u],re=w1[i+1u];
+    if(rn==rawWord && rs==rawWord && rw==rawWord && re==rawWord)return raw;
     vec3 m=vec3(raw&255u,(raw>>8u)&255u,(raw>>16u)&255u);
-    vec3 n=presentRGB(i-pitch),s=presentRGB(i+pitch),w=presentRGB(i-1u),e=presentRGB(i+1u);
+    vec3 n=presentRGB(rn),s=presentRGB(rs),w=presentRGB(rw),e=presentRGB(re);
     const vec3 lum=vec3(0.299,0.587,0.114);
     float dy=dot(n-s,lum),dx=dot(w-e,lum);
     float slope=min(abs(dx),abs(dy)),contrast=max(abs(dx),abs(dy));

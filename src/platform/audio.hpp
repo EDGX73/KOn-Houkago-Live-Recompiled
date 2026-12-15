@@ -133,11 +133,22 @@ public:
         if(!stream_)throw std::runtime_error("AAudio output is not open");
         const auto frames=static_cast<std::int32_t>(samples.size()/2u);
         std::int32_t written=0;
+        bool retried_disconnect=false;
         while(written<frames){
             const auto n=AAudioStream_write(stream_,samples.data()+std::size_t(written)*2u,frames-written,100000000);
             // A zero-length write exhausted the full timeout. Retrying forever
             // here prevents the mixer from seeing pause and shutdown requests.
             if(n<=0){
+                if(n==AAUDIO_ERROR_DISCONNECTED && !retried_disconnect){
+                    retried_disconnect=true;
+                    __android_log_print(ANDROID_LOG_WARN,"kon","native_audio_disconnected: reopening stream immediately");
+                    reopen();
+                    if(!stream_ || fallback_){
+                        submitted_+=std::uint64_t(written);
+                        return;
+                    }
+                    continue;
+                }
                 submitted_+=std::uint64_t(written);
                 note_write_failure(n<0?n:AAUDIO_ERROR_TIMEOUT);
                 return;

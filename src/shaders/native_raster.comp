@@ -6,11 +6,10 @@ layout(set=0,binding=0,std430) buffer Storage0 {uint w0[];};
 layout(set=0,binding=1,std430) buffer Storage1 {uint w1[];};
 layout(set=0,binding=2,std430) buffer Storage2 {uint w2[];};
 const uint kChunk=33554432u; // 128 MiB words: the guaranteed maxStorageBufferRange
-const uint kHostBase=59244544u; // kBgraBase: first presentable word in the host buffer
 uint wLoad(uint i){if(i<kChunk)return w0[i];i-=kChunk;if(i<kChunk)return w1[i];i-=kChunk;return w2[i];}
 void wStore(uint i,uint v){if(i<kChunk){w0[i]=v;return;}i-=kChunk;if(i<kChunk){w1[i]=v;return;}i-=kChunk;w2[i]=v;}
 
-uint wAtomicAdd(uint i,uint v){if(i<kChunk)return atomicAdd(w0[i],v);i-=kChunk;if(i<kChunk)return atomicAdd(w1[i],v);i-=kChunk;return atomicAdd(w2[i],v);}// Host-visible copy of the storage: presentable images only, relative to kHostBase.
+uint wAtomicAdd(uint i,uint v){if(i<kChunk)return atomicAdd(w0[i],v);i-=kChunk;if(i<kChunk)return atomicAdd(w1[i],v);i-=kChunk;return atomicAdd(w2[i],v);}// Host-visible copy of the storage: presentable images only, relative to binding 3.
 layout(set=0,binding=3,std430) writeonly buffer Host {uint host[];};
 
 // Pipeline variant (specialization constant 0): 1 compiles only the 4x block
@@ -59,11 +58,13 @@ uint sampleTexSharp(int ux,int vy,float ku,float kv){
 // see native_upscale.hpp), used by 2D draws at internal resolution: plain
 // bilinear at the sample's position, given in original texels.
 uint fetchTexHi(int x,int y){uint S=1u<<(H(26)>>28);int tw=int(H(18)*S),th=int(H(19)*S);x=(H(20)&1)!=0?clamp(x,0,tw-1):x&(tw-1);y=(H(20)&256)!=0?clamp(y,0,th-1):y&(th-1);return wLoad((H(26)&0x0FFFFFFFu)+uint(y)*uint(tw)+uint(x));}
-uint sampleTexHi(float u,float v){
- float S=float(1u<<(H(26)>>28)),x=u*S-0.5,y=v*S-0.5,fx=floor(x),fy=floor(y);int ix=int(fx),iy=int(fy);
+uint sampleTexHi(float u,float v,bool linear){
+ uint shift=H(26)>>28;
+ if(shift==0u&&!linear)return fetchTexHi(int(floor(u)),int(floor(v)));
+ float S=float(1u<<shift),x=u*S-0.5,y=v*S-0.5,fx=floor(x),fy=floor(y);int ix=int(fx),iy=int(fy);
  uint fu=min(uint((x-fx)*16.0+0.5),16u),fv=min(uint((y-fy)*16.0+0.5),16u);
  uint t[4]=uint[4](fetchTexHi(ix,iy),fetchTexHi(ix+1,iy),fetchTexHi(ix,iy+1),fetchTexHi(ix+1,iy+1));uint color=0;
- for(uint shift=0;shift<32;shift+=8){uint top=(((t[0]>>shift)&255)*(16-fu)+((t[1]>>shift)&255)*fu)>>4;uint bottom=(((t[2]>>shift)&255)*(16-fu)+((t[3]>>shift)&255)*fu)>>4;color|=((top*(16-fv)+bottom*fv)>>4)<<shift;}return color;
+ for(uint s=0;s<32;s+=8){uint top=(((t[0]>>s)&255)*(16-fu)+((t[1]>>s)&255)*fu)>>4;uint bottom=(((t[2]>>s)&255)*(16-fu)+((t[3]>>s)&255)*fu)>>4;color|=((top*(16-fv)+bottom*fv)>>4)<<s;}return color;
 }
 uint combineTex(uint c,uint t){uint mode=H(17)&7;bool rgba=(H(17)&256)!=0,doubled=(H(17)&65536)!=0;uint color=0;
  for(uint shift=0;shift<24;shift+=8){uint a=(c>>shift)&255,b=(t>>shift)&255,e=(H(27)>>shift)&255,alpha=t>>24,value=0;
@@ -168,7 +169,7 @@ void shadeJob(uint j,uint x,uint y,inout uint color,inout uint zold,inout uvec4 
    }
   }
   if(textured){
-   source=combineTex(source,hi?sampleTexHi(hu,hv):sharp?sampleTexSharp(ux,vy,sharpU,sharpV):sampleTex(ux,vy,(flags&1)!=0));}
+   source=combineTex(source,hi?sampleTexHi(hu,hv,(flags&1)!=0):sharp?sampleTexSharp(ux,vy,sharpU,sharpV):sampleTex(ux,vy,(flags&1)!=0));}
   if((H(11)&64)!=0&&!compareValue(H(12),(source>>24)&((H(12)>>16)&255),(H(12)>>8)&255)){counts.y++;return;}
   if((H(11)&8)!=0&&(H(11)&32)==0&&!compareValue(H(13),z,zold)){counts.z++;return;}
   if((H(11)&4)!=0)source=N>1u?blendColorVec(source,decodeColor(color,H(9))):blendColor(source,decodeColor(color,H(9)));
@@ -299,7 +300,7 @@ void shadeJobBlock(uint j,uint bx,uint by,inout uint color[4],inout uint zold[4]
    // Enlarged texture: its own texel position per sample (through mode, affine).
    float u0=float(r64(j+34)),u1=float(r64(j+36)),u2=float(r64(j+38)),v0=float(r64(j+40)),v1=float(r64(j+42)),v2=float(r64(j+44)),sc2=1.0-sa-sb;
    float d=(H(11)&2)!=0?256.0:(float(int(wLoad(j+46)))*sa+float(int(wLoad(j+47)))*sb+float(int(wLoad(j+48)))*sc2)*256.0;
-   source=combineTex(base,sampleTexHi((u0*sa+u1*sb+u2*sc2)/d*(1.0/16.0),(v0*sa+v1*sb+v2*sc2)/d*(1.0/16.0)));
+   source=combineTex(base,sampleTexHi((u0*sa+u1*sb+u2*sc2)/d*(1.0/16.0),(v0*sa+v1*sb+v2*sc2)/d*(1.0/16.0),(flags&1)!=0));
    if((H(11)&64)!=0&&!compareValue(H(12),(source>>24)&((H(12)>>16)&255),(H(12)>>8)&255)){counts.y++;continue;}
    cached=false;
   }
@@ -369,7 +370,7 @@ void upscale(uint x,uint y){
 void present(uint x,uint y){
  if(x>=pc.b.w||y>=pc.c.x)return;
  uint c=resolveEdges(x,y);
- host[pc.a.z-kHostBase+y*pc.a.w+x]=((c>>16)&255u)|(c&0xff00u)|((c&255u)<<16)|0xff000000u;
+ host[pc.a.z+y*pc.a.w+x]=((c>>16)&255u)|(c&0xff00u)|((c&255u)<<16)|0xff000000u;
 }
 // Original pixels of an enlarged batch (pc.a.x=0xfffffffc): each takes its
 // block's sample (N/2,N/2). Color plane pc.a.y into pc.a.z (stride pc.a.w

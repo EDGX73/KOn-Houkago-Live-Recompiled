@@ -51,7 +51,7 @@ final class GameBuilder {
     }
 
     static final String MODULE_ABI = "kon-android-game-v1";
-    static final String LOGIC_PATCH_VERSION = "logic-rate-v1+sha256:23731fb7e0adc01b49bc7e6c74f6dd6b650681de2d2f3734fb30e67fd1ed4da1";
+    static final String LOGIC_PATCH_VERSION = "logic-rate-v2+sha256:e090dbd6f7abfe7d4173fd426525ecfcdce7abaeeea5262d111b0503fa536795";
     /** sha256 of the decrypted pkon.elf (src/boot_probe.cpp, kElfHash). */
     static final String ELF_SHA256 =
             "eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1";
@@ -397,49 +397,64 @@ final class GameBuilder {
             publish(status, BuildStatus.PHASE_DECRYPT, 1, 1, "pkon.elf ya descifrado");
             return ELF_SHA256;
         }
-        final File eboot = findEboot();
-        if (eboot == null) {
-            throw new IOException("falta la ISO: elige tu ISO primero");
+        final List<File> candidates = findEbootCandidates();
+        if (candidates.isEmpty()) {
+            throw new IOException("falta la ISO: elige tu ISO/CSO de PSP (ULJM05709) primero");
         }
-        final long total = Math.max(1L, eboot.length());
-        publish(status, BuildStatus.PHASE_DECRYPT, 0, (int) Math.min(Integer.MAX_VALUE, total),
-                "Descifrando EBOOT.BIN");
         final File part = new File(elf.getPath() + ".part");
-        part.delete();
-        if (ELF_SHA256.equalsIgnoreCase(sha256(eboot))) {
-            copyFile(eboot, part);
-        } else {
-            runProcess("decrypt", new String[]{
-                    binary("libkon_pspdecrypt.so").getAbsolutePath(),
-                    eboot.getAbsolutePath(), "-o", part.getAbsolutePath()}, null, status);
-        }
-        if (!part.isFile() || part.length() < 1024L * 1024L) {
+        String lastHash = "";
+        for (File eboot : candidates) {
+            final long total = Math.max(1L, eboot.length());
+            publish(status, BuildStatus.PHASE_DECRYPT, 0, (int) Math.min(Integer.MAX_VALUE, total),
+                    "Descifrando " + eboot.getName());
             part.delete();
-            throw new IOException("el descifrado no produjo un ELF");
-        }
-        final String hash = sha256(part);
-        if (!ELF_SHA256.equalsIgnoreCase(hash)) {
+            if (ELF_SHA256.equalsIgnoreCase(sha256(eboot))) {
+                copyFile(eboot, part);
+            } else {
+                try {
+                    runProcess("decrypt", new String[]{
+                            binary("libkon_pspdecrypt.so").getAbsolutePath(),
+                            eboot.getAbsolutePath(), "-o", part.getAbsolutePath()}, null, status);
+                } catch (Exception ignored) {
+                    part.delete();
+                    continue;
+                }
+            }
+            if (!part.isFile() || part.length() < 1024L * 1024L) {
+                part.delete();
+                continue;
+            }
+            final String hash = sha256(part);
+            lastHash = hash;
+            if (ELF_SHA256.equalsIgnoreCase(hash)) {
+                elf.delete();
+                if (!part.renameTo(elf)) {
+                    throw new IOException("no se pudo instalar pkon.elf");
+                }
+                publish(status, BuildStatus.PHASE_DECRYPT, (int) Math.min(Integer.MAX_VALUE, total),
+                        (int) Math.min(Integer.MAX_VALUE, total), "pkon.elf verificado");
+                return ELF_SHA256;
+            }
             part.delete();
-            throw new IOException("el ELF descifrado no coincide con esta ISO (SHA-256 " + hash + ")");
         }
-        elf.delete();
-        if (!part.renameTo(elf)) {
-            throw new IOException("no se pudo instalar pkon.elf");
-        }
-        publish(status, BuildStatus.PHASE_DECRYPT, (int) Math.min(Integer.MAX_VALUE, total),
-                (int) Math.min(Integer.MAX_VALUE, total), "pkon.elf verificado");
-        return ELF_SHA256;
+        throw new IOException(
+                "el ejecutable descifrado no corresponde a K-On! Houkago Live!! de PSP (ULJM05709)"
+                + (lastHash.isEmpty() ? "" : " (SHA-256 " + lastHash + ")")
+                + ". Usa una ISO/CSO japonesa limpia de PSP (ULJM05709) o el parche inglés de PSP (no la versión HD de PS3).");
     }
 
-    private File findEboot() {
+    private List<File> findEbootCandidates() {
+        final List<File> out = new ArrayList<>();
         for (String language : new String[]{"jp", "en"}) {
-            final File candidate = new File(gameRoot,
-                    "analysis/extracted/" + language + "/PSP_GAME/SYSDIR/EBOOT.BIN");
-            if (candidate.isFile()) {
-                return candidate;
+            for (String name : new String[]{"EBOOT.BIN", "EBOOT.OLD", "BOOT.BIN"}) {
+                final File candidate = new File(gameRoot,
+                        "analysis/extracted/" + language + "/PSP_GAME/SYSDIR/" + name);
+                if (candidate.isFile() && candidate.length() >= 1024L * 1024L) {
+                    out.add(candidate);
+                }
             }
         }
-        return null;
+        return out;
     }
 
     // ---------------------------------------------------------------- codegen

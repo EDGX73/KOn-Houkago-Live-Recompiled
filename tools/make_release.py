@@ -54,14 +54,29 @@ INSTALAR Y JUGAR
 2. Abre "K-On Houkago Live Recompiled.exe". Se abre el lanzador previo al
    juego, desde donde puedes configurar FPS, resolucion interna, pantalla
    completa, motor grafico/GPU, idioma, audio, Discord y controles.
-3. La primera vez pulsa "Anadir ISO..." (o arrastra tu ISO dentro de la
-   ventana del lanzador). Vale la japonesa original (ULJM05709) o cualquier
-   variante de la traduccion inglesa "K-ON! Houkago Live!! / After School Live!!"
-   que conserve el ejecutable y sonido originales. Con las dos puedes cambiar
-   el idioma directamente en el lanzador.
+3. La primera vez pulsa "Anadir ISO..." (o arrastra tu disco dentro de la
+   ventana del lanzador).
+   DISCOS COMPATIBLES:
+   - ISO o CSO estandar (CISO v1) de PSP "K-On! Hokago Live!!" (ULJM05709):
+     tanto la edicion japonesa original como cualquier imagen de PSP con la
+     traduccion inglesa ya aplicada (instalador o parche xdelta sobre una
+     copia limpia) que conserve el ejecutable (EBOOT.BIN o EBOOT.OLD) y el
+     banco de sonido originales.
+   - NO son compatibles: la edicion HD de PS3 (BLJM60472 / NPJB40002), otros
+     juegos de PSP, archivos comprimidos (ZIP/7z/RAR: extraelos primero),
+     parches xdelta sueltos, PBP ni ZSO.
+   - Si instalas las dos ediciones compatibles (JP y EN) puedes cambiar el
+     idioma directamente en el lanzador.
 4. Al pulsar "Jugar", la primera vez y tras cada actualizacion prepara el juego
    para tu PC con barra de progreso dentro del propio lanzador.
 5. Tambien puedes usar "--quick-play" si quieres saltar el lanzador.
+
+TEXTURAS HD OPCIONALES
+El juego funciona sin paquetes de texturas (no se incluye ninguno). Si tienes
+un paquete de reemplazo de texturas en formato PPSSPP (textures.ini con
+hash = xxh64 e ignoreAddress = true, mas carpeta textures/ con los PNG),
+copialo en "mods\\hd\\" y reinicia el juego. Para desactivarlo, renombra la
+carpeta a "mods\\-hd".
 
 ACTUALIZACIONES
 El lanzador comprueba en segundo plano si hay una version nueva en GitHub sin

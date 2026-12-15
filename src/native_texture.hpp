@@ -83,6 +83,7 @@ public:
     static std::uint32_t next_decoded_token(){static std::atomic<std::uint32_t> counter{0};auto token=++counter;if(!token)token=++counter;return token;}
     static std::uint64_t& compared_bytes(){static std::uint64_t bytes=0;return bytes;} // diagnostic
     std::uint32_t decoded_token()const{return cached_?cached_token_:0;}
+    TextureMods::PackKey pack_key()const{return pack_key_;}
     void prepare_cache(std::vector<std::uint32_t>& storage){
         // One immutable draw only. The caller excludes framebuffer/depth
         // feedback before decoding; the next draw reconstructs this texture.
@@ -101,6 +102,7 @@ public:
             std::vector<std::uint32_t> decoded;
             std::uint64_t last_use=0,validated_epoch=0;
             std::uint32_t token=0; // unique per decode: equal tokens mean equal pixels
+            TextureMods::PackKey pack_key{};
             std::uint8_t glyph_style=no_glyphs; // button glyphs redrawn for this style
             // Pinned by draws queued for the render thread: never destroyed
             // while pinned. A pinned entry whose source changed turns stale
@@ -138,7 +140,7 @@ public:
             // A texture showing button glyphs drawn for another device decodes again.
             const bool glyphs_current=it->glyph_style==no_glyphs || it->glyph_style==current_glyph_style();
             if(glyphs_current && (!indexed || bytes_equal(it->palette.data(),state_.clut.data(),state_.clut.size())) && (trusted || texels_->matches(it->source))){
-                it->last_use=++cache.clock_;it->validated_epoch=cache.epoch_;cached_=it->decoded.data();cached_token_=it->token;return false;
+                it->last_use=++cache.clock_;it->validated_epoch=cache.epoch_;cached_=it->decoded.data();cached_token_=it->token;pack_key_=it->pack_key;return false;
             }
             if(it->pins)it->stale=true;else cache.entries_.erase(it);break;
         }
@@ -157,10 +159,18 @@ public:
             const auto hash=texture_hash(entry.decoded,width_,height_);
             dump_decoded_texture(entry.decoded,width_,height_,hash);
             if(const auto replacement=TextureMods::instance().find(hash,width_,height_))entry.decoded=*replacement; // mods/<name>/textures
+            else if(format_<8 && !has_button_glyphs(hash,width_,height_)){
+                const auto fmt=state_.registers[0xC5];
+                const auto base=((fmt>>16u)&31u)*16u*((fmt&3u)==3u?4u:2u);
+                const auto count=std::min<std::size_t>(state_.clut.size(),base+state_.clut_loaded_bytes);
+                entry.pack_key=TextureMods::instance().identify(entry.source,width_,height_,stride_,bits_,
+                    state_.registers[0xB8]&0x0f0fu,pack::Bytes(state_.clut).first(indexed?count:0),fmt);
+            }
             // Glyphs follow the original layout, also on a replaced texture.
             if(has_button_glyphs(hash,width_,height_)){entry.glyph_style=current_glyph_style();apply_button_glyphs(entry.decoded,width_,height_,hash,entry.glyph_style);}
         }
         entry.token=next_decoded_token();
+        pack_key_=entry.pack_key;
         cache.entries_.push_back(std::move(entry));cached_=cache.entries_.back().decoded.data();cached_token_=cache.entries_.back().token;return true;
     }
     bool parallel_safe(const NativeMemoryView& color,const NativeMemoryView& depth)const{
@@ -213,6 +223,7 @@ private:
     psprecomp::GuestMemory& memory_;const GeState& state_;unsigned format_,width_,height_,stride_,bits_,row_bytes_;std::uint32_t address_;bool swizzled_;
     std::optional<NativeMemoryView> texels_;
     const std::uint32_t* cached_=nullptr;std::uint32_t cached_token_=0;
+    TextureMods::PackKey pack_key_{};
     unsigned texel_offset(unsigned x,unsigned y) const{
         const unsigned byte_x=x*bits_/8u;
         return swizzled_?(y/8u)*row_bytes_*8u+(byte_x/16u)*128u+(y%8u)*16u+byte_x%16u:y*row_bytes_+byte_x;

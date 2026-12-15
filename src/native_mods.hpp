@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <cctype>
+#include "native_pack_hash.hpp"
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,18 +45,89 @@ public:
     // Later folders override earlier ones; returns the number of textures indexed.
     std::size_t load(const std::vector<ModFolder>& mods,Decoder decoder){
         std::lock_guard lock(mutex_);files_.clear();cache_.clear();decoder_=decoder;std::error_code error;
+        packs_.clear();hd_.clear();hd_bytes_=0;
         for(const auto& mod:mods){
             if(!mod.enabled)continue;
             const auto folder=mod.path/"textures";
             if(!std::filesystem::is_directory(folder,error))continue;
+            // Only index plain PNGs actually inside textures/. Never use
+            // paths from an external INI to open arbitrary files.
+            std::ifstream ini(mod.path/"textures.ini");
+            bool xxh=false,no_address=false,reduced=false,options=false;
+            for(std::string line;std::getline(ini,line);){
+                if(auto i=line.find_first_of("#;");i!=std::string::npos)line.resize(i);
+                std::erase_if(line,[](unsigned char c){return std::isspace(c);});
+                for(char& c:line)c=char(std::tolower(static_cast<unsigned char>(c)));
+                if(line.starts_with("["))options=line=="[options]";
+                if(!options)continue;
+                if(line=="hash=xxh64")xxh=true;
+                if(line=="ignoreaddress=true")no_address=true;
+                if(line=="reducehash=true")reduced=true;
+            }
             for(const auto& entry:std::filesystem::directory_iterator(folder,error)){
                 const auto stem=entry.path().stem().string();auto ext=entry.path().extension().string();
                 std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return char(std::tolower(c));});
                 if(ext!=".png" && ext!=".bmp")continue;
+                if(xxh && no_address && ext==".png" && stem.size()==24 && stem.starts_with("00000000")){
+                    if(auto key=parse_hash(stem.substr(8));key && *key && !entry.is_symlink(error))
+                        packs_[{*key,reduced}]=entry.path();
+                    continue;
+                }
                 const auto hash=parse_hash(stem);if(hash)files_[*hash]=entry.path();
             }
         }
-        active_.store(!files_.empty());return files_.size();
+        packed_.store(!packs_.empty());
+        active_.store(!files_.empty() || !packs_.empty());return files_.size()+packs_.size();
+    }
+    struct PackKey {std::uint64_t id=0;bool reduced=false;auto operator<=>(const PackKey&)const=default;};
+    PackKey identify(pack::Bytes src,unsigned width,unsigned height,unsigned stride,unsigned bits,
+                     unsigned dim,pack::Bytes clut,unsigned format){
+        if(!packed_.load(std::memory_order_relaxed))return {};
+        const auto top=dim^(clut.empty()?0u:pack::hash32(clut)^format);
+        std::lock_guard lock(mutex_);
+        for(bool reduced:{true,false}){
+            const auto hash=pack::data_hash(src,width,height,stride,bits,reduced);
+            PackKey key{(std::uint64_t(top)<<32)|hash,reduced};
+            if(hash && packs_.contains(key))return key;
+        }
+        return {};
+    }
+    using Image=std::shared_ptr<const std::vector<std::uint32_t>>;
+    Image enlarged(PackKey key,unsigned width,unsigned height,unsigned& factor){
+        if(!key.id)return {};
+        std::lock_guard lock(mutex_);
+        const auto file=packs_.find(key);
+        if(file==packs_.end())return {};
+        auto cached=hd_.find(key);
+        if(cached==hd_.end()){
+            unsigned w=0,h=0;std::vector<std::uint32_t> pixels;
+            try{if(decoder_)pixels=decoder_(file->second,w,h);}catch(const std::exception&){pixels.clear();}
+            if(pixels.empty() || pixels.size()!=std::size_t(w)*h || w>4096 || h>4096){
+                packs_.erase(file);return {};
+            }
+            const auto bytes=pixels.size()*4u;
+            while(!hd_.empty() && hd_bytes_+bytes>64u*1024u*1024u){
+                const auto oldest=std::min_element(hd_.begin(),hd_.end(),[](const auto& a,const auto& b){
+                    return a.second.used<b.second.used;
+                });
+                hd_bytes_-=oldest->second.pixels->size()*4u;
+                hd_.erase(oldest);
+            }
+            cached=hd_.emplace(key,Loaded{w,h,std::make_shared<const std::vector<std::uint32_t>>(std::move(pixels))}).first;
+            hd_bytes_+=bytes;
+        }
+        auto& hit=cached->second;hit.used=++clock_;
+        for(unsigned scale:{4u,2u}){
+            if(hit.width==width*scale && hit.height==height*scale){
+                if(!hit.reported){
+                    std::fprintf(stderr,"HD texture matched %016llx %ux%u scale=%u\n",
+                        static_cast<unsigned long long>(key.id),width,height,scale);
+                    hit.reported=true;
+                }
+                factor=scale;return hit.pixels;
+            }
+        }
+        return {};
     }
     bool active()const{return active_.load(std::memory_order_relaxed);}
     // Replacement pixels for a texture (same size only), or nullptr.
@@ -85,7 +159,12 @@ public:
         return value;
     }
 private:
-    struct Loaded {unsigned width=0,height=0;std::shared_ptr<const std::vector<std::uint32_t>> pixels;};
+    struct Loaded {unsigned width=0,height=0;Image pixels;std::uint64_t used=0;bool reported=false;};
+    std::map<PackKey,std::filesystem::path> packs_;
+    std::map<PackKey,Loaded> hd_;
+    std::size_t hd_bytes_=0;
+    std::uint64_t clock_=0;
+    std::atomic<bool> packed_{false};
     std::mutex mutex_;std::map<std::uint64_t,std::filesystem::path> files_;std::map<std::uint64_t,Loaded> cache_;
     Decoder decoder_=nullptr;std::atomic<bool> active_{false};
 };

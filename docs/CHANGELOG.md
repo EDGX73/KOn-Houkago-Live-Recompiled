@@ -3,6 +3,37 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.6.0](RELEASE_0.6.0.md) — 15 de diciembre
+
+- Vulkan en Android reserva 128 MiB menos en dispositivos que usan cachés
+  separadas para la transferencia y el renderizado, como el Galaxy S24 Ultra.
+- Seguimiento de un fallo visual intermitente en Humming Bird. Sigue abierto.
+
+- **Compatibilidad de discos y diagnósticos (Windows y Android, issue #1):**
+  soporte de **ISO** y **CSO estándar (CISO v1)** de PSP `ULJM05709` (edición
+  japonesa y traducciones inglesas ya aplicadas, incluyendo `EBOOT.OLD` en
+  imágenes reparcheadas y `EBOOT.BIN` con relleno o ya descifrado). Cambio
+  automático de idioma al instalar la edición inglesa y mensajes claros con
+  pasos concretos al detectar archivos incompatibles (edición HD de PS3
+  `BLJM60472`/`NPJB40002`, otros juegos de PSP, ZIP/7z/RAR, parches xdelta,
+  PBP o ZSO).
+- **Estabilidad visual y de audio:** eliminado el destello de un fotograma de
+  la hoja de aciertos (`Perfect`/`Great`/`Good`/`Bad`/`Miss`) drenando listas
+  GE pendientes antes de la siguiente trama y filtrando quads obsoletos del
+  atlas de aciertos; reconexión inmediata de AAudio en Android ante
+  `AAUDIO_ERROR_DISCONNECTED`.
+- **Velocidad constante y rendimiento sostenido:** el reloj de ritmo compensa
+  retrasos de fotogramas también a 30 FPS (con tope de 250 ms por actualización
+  en Windows y Android para mantener la velocidad de juego si bajan los FPS sin
+  provocar saltos tras pausas); nueva opción **Resolución adaptable** en
+  Android (`Ajustes`) que reduce dinámicamente de 2× a 1× bajo carga térmica y
+  recupera 2× al estabilizarse.
+- **Paquetes opcionales de texturas HD (formato PPSSPP):** carga opcional por
+  hash XXH64 (`ignoreAddress = true`) desde `mods/hd/` en Windows y mediante
+  **Archivos del juego → Importar texturas HD (ZIP)** en Android, con aplicación
+  a texturas compartidas entre las ediciones japonesa e inglesa (no se incluyen
+  texturas ni archivos del juego).
+
 ## [0.5.0](RELEASE_0.5.0.md) — 14 de diciembre
 
 - **Calidad gráfica y antialiasing (Windows y Android):** filtro de bordes en

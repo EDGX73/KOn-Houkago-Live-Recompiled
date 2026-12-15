@@ -51,6 +51,8 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_ISO = 1003;
     private static final int REQUEST_GAME_PACK = 1004;
     private static final int REQUEST_NOTIFICATIONS = 1005;
+    private static final int REQUEST_TEXTURES = 1006;
+    private Button toggleTextures;
     private static final int COLOR_PRIMARY = 0xFF880E4F;
     private static final int COLOR_TEXT = 0xFF2B2B2B;
     private static final int COLOR_MUTED = 0xFF666666;
@@ -268,9 +270,26 @@ public final class MainActivity extends Activity {
 
         LinearLayout list = Glass.panel(menu,14,7);
         LinearLayout libraryPanel = section(list,"Archivos del juego",Glass.DISC);
-        installIsoButton = action(libraryPanel,"Elegir ISO",Glass.DISC,false,v -> pickIso());
+        addText(libraryPanel,getString(R.string.compatible_roms_note),13,Glass.MUTED,false);
+        installIsoButton = action(libraryPanel,"Elegir ISO / CSO",Glass.DISC,false,v -> pickIso());
         prepareButton = action(libraryPanel,"Preparar juego",Glass.PLAY,false,v -> startPrepare());
         importGameButton = action(libraryPanel,"Importar game.kon",-1,false,v -> pickGamePack());
+        action(libraryPanel,"Importar texturas HD (ZIP)",Glass.DISC,false,v -> {
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip"), REQUEST_TEXTURES);
+            } catch (ActivityNotFoundException e) {
+                setStatus("Necesitas un selector de archivos para elegir el ZIP.");
+            }
+        });
+        addText(libraryPanel,"Opcional. El ZIP debe contener textures.ini y la carpeta textures con los PNG. Solo se aplican las coincidencias en Vulkan a partir de 2×.",14,Glass.MUTED,false);
+        toggleTextures = action(libraryPanel,"", -1,false,v -> {
+            try {
+                TexturePack.toggle(gameRoot);
+                refreshTextureButton();
+            } catch (java.io.IOException e) { setStatus(describe(e)); }
+        });
+        refreshTextureButton();
         LinearLayout saves = section(list,"Partidas guardadas",Glass.SAVE);
         action(saves,"Exportar partidas",-1,false,v -> startExport());
         action(saves,"Importar partidas",-1,false,v -> startImportPicker());
@@ -539,6 +558,22 @@ public final class MainActivity extends Activity {
             installGamePack(uri);
         } else if (requestCode == REQUEST_ISO) {
             installIso(uri);
+        } else if (requestCode == REQUEST_TEXTURES) {
+            setBusy(true);
+            setStatus("Comprobando texturas HD…");
+            new Thread(() -> {
+                try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
+                    if (input == null) throw new java.io.IOException("No se pudo abrir el ZIP.");
+                    int count = TexturePack.install(gameRoot, input);
+                    ui(() -> {
+                        setBusy(false);
+                        refreshTextureButton();
+                        setStatus("Paquete activo. Se han importado " + count + " PNG. El juego usará los que coincidan.");
+                    });
+                } catch (Exception e) {
+                    ui(() -> { setBusy(false); setStatus("Revisa el paquete HD. " + describe(e)); });
+                }
+            }, "kon-textures").start();
         } else if (requestCode == REQUEST_IMPORT) {
             new AlertDialog.Builder(this)
                     .setTitle(R.string.import_confirm_title)
@@ -549,6 +584,13 @@ public final class MainActivity extends Activity {
                             (dialog, which) -> setStatus(R.string.status_import_cancelled))
                     .show();
         }
+    }
+
+    private void refreshTextureButton() {
+        boolean enabled = TexturePack.folder(gameRoot,true).isDirectory();
+        toggleTextures.setVisibility(enabled || TexturePack.folder(gameRoot,false).isDirectory()
+                ? View.VISIBLE : View.GONE);
+        toggleTextures.setText(enabled ? "Desactivar texturas HD" : "Activar texturas HD");
     }
 
     private void runExport(Uri uri) {
@@ -739,15 +781,17 @@ public final class MainActivity extends Activity {
         prepareButton.setEnabled(available && iso);
         primary.setEnabled(available);
         primary.setVisibility(buildRunning || !gameLibraryLoaded ? View.GONE : View.VISIBLE);
-        settingsSummaryView.setVisibility(iso ? View.VISIBLE : View.GONE);
+        settingsSummaryView.setVisibility(View.VISIBLE);
         playStatusView.setTextColor(Glass.INK);
         if (!gameLibraryLoaded) {
             playStatusView.setText(R.string.play_no_library);
+            settingsSummaryView.setVisibility(View.GONE);
         } else if (buildRunning) {
             playStatusView.setText("Preparando el juego…");
         } else if (!iso) {
-            playStatusView.setText("Elige tu ISO de PSP para empezar");
-            primary.setText("Elegir ISO");
+            playStatusView.setText("Elige tu ISO o CSO de PSP (ULJM05709)");
+            settingsSummaryView.setText(R.string.compatible_roms_short);
+            primary.setText("Elegir ISO / CSO");
             Glass.symbol(primary,Glass.DISC,0xffffffff);
             primary.setOnClickListener(v -> pickIso());
         } else if (!module || problem != null) {
@@ -789,6 +833,9 @@ public final class MainActivity extends Activity {
             }
             if (!actual.equalsIgnoreCase(json.optString("elf_sha256", ""))) {
                 return getString(R.string.module_stale);
+            }
+            if (!GameBuilder.LOGIC_PATCH_VERSION.equals(json.optString("fps_patch_version", ""))) {
+                return getString(R.string.module_patch_stale);
             }
             return null;
         } catch (Exception error) {
@@ -1039,6 +1086,31 @@ public final class MainActivity extends Activity {
         }, "kon-game-pack").start();
     }
 
+    // Called by android_iso.cpp on the installation worker. Native code
+    // checks the resulting file's identity before publishing the directory.
+    private boolean verifyStagedExecutable(String path) {
+        File candidate = new File(path);
+        File verified = new File(candidate.getParentFile(), "eboot.check");
+        try {
+            File tool = new File(getApplicationInfo().nativeLibraryDir,"libkon_pspdecrypt.so");
+            if (verified.exists() && !verified.delete()) return false;
+            Process p = new ProcessBuilder(tool.getPath(), path, "-o", verified.getPath())
+                    .redirectErrorStream(true).redirectOutput(new File("/dev/null")).start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return false;
+            }
+            return p.exitValue()==0 && verified.isFile() && verified.renameTo(candidate);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException e) {
+            return false;
+        } finally {
+            verified.delete();
+        }
+    }
+
     private void installIso(Uri uri) {
         ParcelFileDescriptor descriptor = null;
         try {
@@ -1063,10 +1135,19 @@ public final class MainActivity extends Activity {
                 ui(() -> {
                     setBusy(false);
                     if (result != null && result.startsWith("ERROR:")) {
-                        setStatus(getString(R.string.iso_error, result.substring(6).trim()));
+                        final String detail = result.substring(6).trim();
+                        setStatus(getString(R.string.iso_error, detail));
+                        new AlertDialog.Builder(this)
+                                .setTitle(R.string.iso_error_title)
+                                .setMessage(detail)
+                                .setPositiveButton(android.R.string.ok, null)
+                                .show();
                     } else {
-                        GameSettings.ensureLanguage(gameRoot, result == null ? "en" : result);
-                        setStatus(getString(R.string.iso_installed, result));
+                        final String lang = (result == null || result.isEmpty()) ? GameSettings.EN : result;
+                        if (!GameSettings.setLanguage(gameRoot, lang)) {
+                            GameSettings.ensureLanguage(gameRoot, lang);
+                        }
+                        setStatus(getString(R.string.iso_installed, languageLabel(lang)));
                         refreshSettingsSummary();
                         refreshPlayState();
                     }

@@ -253,6 +253,7 @@ public:
         if(request.scale){
             if(gpu_raster_backend_){
                 const auto scale=std::clamp(request.scale,1u,4u);
+                adaptive_scale.reset(scale);
                 renderer_.request_internal_scale(scale);
                 const bool saved=kon::write_port_setting(port_settings_file(),"internal_scale",std::to_string(scale));
                 calls.push_back("VideoSettings internal_scale="+std::to_string(scale)+" saved="+std::to_string(saved));
@@ -532,6 +533,10 @@ public:
         std::cout<<"freeze_report="<<freeze_report_path.string()<<"\n";
     }
     kon::NativeLogicRate logic_rate;
+    kon::AdaptiveScale adaptive_scale;
+    bool adaptive_enabled=false;
+    std::uint64_t adaptive_proj_stamp=0,adaptive_proj_last=0;
+    bool adaptive_in_3d=false;
     // Diagnostic (--ram-snapshots dir start_ms count): user RAM at consecutive
     // logic frames, used offline to find values that advance once per frame.
     std::string ram_snapshot_dir;std::uint64_t ram_snapshot_start_us=0,ram_snapshot_interval_us=0;unsigned ram_snapshot_count=0,ram_snapshots_taken=0;
@@ -1119,30 +1124,48 @@ public:
             // PC frame-rate modes: the finished frame is shown at once and the next
             // starts at the target rate's deadline (immediately if this one ran
             // late); the patched game code advances by the real time in between.
-            // The original 30 FPS mode keeps the game's own vblank wait.
+            // Only the explicit vblank diagnostic retains the raw wait.
             if(logic_vblank_cycles)cycles=logic_vblank_cycles;
             std::uint64_t pc_start=0;
             language_restart_step();
             if(settings_fps_)settings_fps_->frame_end();
             scale_schedule_step();follow_window_screen_mode();apply_video_request();
+            const bool raw_wait=logic_rate.original() && (logic_vblank_cycles || cycles!=2 || logic_rate.needs_initial_vblank());
             controls_.set_frame_interval(logic_rate.original()?0u:1000000u/logic_rate.target());
-            display_.set_pc_presentation(!logic_rate.original());
-            if(logic_rate.original())logic_rate.original_frame();
-            else{
+            display_.set_pc_presentation(!raw_wait);
+            if(!raw_wait){
                 // The finished frame is shown at once. With the GPU batch shading
                 // in parallel it is usually done by now (deferring the latch to
                 // the next frame measured no FPS gain and up to a frame more lag).
-                display_.latch_now();pc_start=logic_rate.pace(clock_.system_microseconds());cycles=1;
+                display_.latch_now();cycles=1;
             }
             // At most two finished frames wait for the render thread to show them.
             try{renderer_.wait_presents(2);}catch(const std::exception& error){rt.stop(error.what());return;}
+            if(!raw_wait){
+                const auto stamp=clock_.system_microseconds();
+                pc_start=logic_rate.pace(stamp);
+                if(adaptive_enabled){
+                    if(!adaptive_proj_stamp || stamp<adaptive_proj_stamp || stamp-adaptive_proj_stamp>=1000000){
+                        adaptive_in_3d=adaptive_proj_stamp && stamp>=adaptive_proj_stamp && (projected_draws_-adaptive_proj_last)>500;
+                        adaptive_proj_last=projected_draws_;adaptive_proj_stamp=stamp;
+                    }
+                    if(const unsigned next=adaptive_scale.sample(stamp,logic_rate.target(),!adaptive_in_3d)){
+                        renderer_.request_internal_scale(next);
+                        std::cout<<"adaptive_scale="<<next<<" time_us="<<stamp<<'\n';
+#ifdef __ANDROID__
+                        __android_log_print(ANDROID_LOG_INFO,"kon","adaptive_scale=%u target=%u",next,logic_rate.target());
+#endif
+                    }
+                }
+            }
             ++vblank_waits_[std::min<std::uint32_t>(cycles,3u)];
             ++kon_logic_frame_index;
             if(ram_snapshot_count)ram_snapshot(clock_.system_microseconds());
             if(!ram_variation_file.empty())ram_variation(clock_.system_microseconds());
             if(speed_audit_end_us)speed_audit(clock_.system_microseconds());
             const auto now=clock_.system_microseconds();
-            const auto delay=logic_rate.original()?display_.until_vblank(now,cycles):(pc_start>now?pc_start-now:std::uint64_t{1}); // a 0 us wait would mean no timeout
+            const auto delay=raw_wait?display_.until_vblank(now,cycles):(pc_start>now?pc_start-now:std::uint64_t{1}); // a 0 us wait would mean no timeout
+            if(raw_wait)logic_rate.align_original(now+delay);
             trace(5,delay);calls.push_back("DisplayWaitVblankStartMultiCB cycles="+std::to_string(cycles)+" elapsed_us="+std::to_string(now)+" delay_us="+std::to_string(delay));
             block_wait(c,WaitKind::Delay,0,0,0,0,0,delay,true);
         });
@@ -1874,7 +1897,7 @@ public:
         }
     }
     void mark_running(std::uint32_t uid) {threads.at(uid).ready=false;running_uid_=uid;running_since_=clock_.system_microseconds();}
-    void import_boundary(psprecomp::AllegrexContext& c) {record_interrupt_snapshot(c,InterruptObservation::PostImport);if(callback_depth_)return;dispatch_waiting_callbacks(c,true);pump_timeouts();pump_ge_interrupts(c);maybe_preempt(c);check_visible_checkpoint();}
+    void import_boundary(psprecomp::AllegrexContext& c) {record_interrupt_snapshot(c,InterruptObservation::PostImport);if(callback_depth_)return;dispatch_waiting_callbacks(c,true);pump_timeouts();pump_graphics(c);maybe_preempt(c);check_visible_checkpoint();}
     void dispatch_boundary(psprecomp::AllegrexContext& c) {if(callback_depth_)return;dispatch_waiting_callbacks(c,false);pump_timeouts();pump_graphics(c);maybe_preempt(c,false);}
 private:
     std::vector<std::array<std::uint64_t,6>> frame_samples_;
@@ -2059,12 +2082,20 @@ private:
             wake_waiters(WaitKind::GeList,pending.list_id);
         }
     }
-    // Execute queued native graphics at a cooperative work boundary, rather
-    // than inside enqueue/sync. A blocking sync can then release the CPU to
-    // resource-loading tasks until the actual rendering work completes. Keep
-    // memory access on one host thread: guest RAM and VRAM are shared buffers.
+    // Execute queued native graphics as soon as a list becomes runnable (at
+    // import/dispatch boundaries) and drain every ready command before returning
+    // to guest code. The game submits frame N's display list and immediately
+    // builds frame N+1, reusing single-buffered 2D effect vertex memory; slicing
+    // GE execution mid-list lets guest code overwrite unread vertices (causing
+    // 1-frame texture/UV mismatches such as the judgment atlas flashing on note
+    // hits). In async/resident mode this only snapshots vertices and submits the
+    // Vulkan batch without blocking the GPU. Keep memory access on one thread.
     void pump_graphics(psprecomp::AllegrexContext& c) {
-        if(!rt.stopped() && !ge_.queue.empty() && ge_.draw_status()!=3){process_ge(c);pump_timeouts();}
+        if(!rt.stopped() && !ge_.queue.empty() && ge_.draw_status()!=3){
+            auto& front=ge_.lists.at(ge_.queue.front());
+            if(front.pc==front.stall){front.status=3;front.commands_since_stall=0;}
+            else{process_ge(c);pump_timeouts();}
+        }
         pump_ge_interrupts(c);
     }
 public:
@@ -2094,7 +2125,7 @@ private:
     void process_ge(psprecomp::AllegrexContext& c) {
         trace(6,0);const auto draws_before=renderer_.draw_primitives+renderer_.clear_primitives;in_ge.store(true,std::memory_order_relaxed);
         struct TraceEnd {BootstrapServices& s;std::uint64_t before;~TraceEnd(){s.in_ge.store(false,std::memory_order_relaxed);s.trace(7,s.renderer_.draw_primitives+s.renderer_.clear_primitives-before);}} trace_end{*this,draws_before};
-        const auto quantum_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
+        auto next_audio_poll=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
         try {
             renderer_.begin_guest_epoch(); // guest code may have run since the last GE pass
             if(gpu_batch)renderer_.begin_gpu_batch();
@@ -2133,7 +2164,15 @@ private:
                 const auto pixels_before=renderer_.draw_pixels,covered_before=renderer_.draw_covered_pixels;
                 const auto render_start=std::chrono::steady_clock::now();
                 bool rendered=false;std::string render_error;
+                const auto stale_before=renderer_.stale_judgement_quads;
                 try{rendered=renderer_.draw(state,kind,count);}catch(const std::exception& error){render_error=error.what();}
+                if(renderer_.stale_judgement_quads!=stale_before && stale_before<8){
+#ifdef __ANDROID__
+                    __android_log_print(ANDROID_LOG_INFO,"kon","discarded stale judgement quad #%u",unsigned(stale_before+1));
+#else
+                    std::cout<<"stale_judgement_quad="<<(stale_before+1)<<'\n';
+#endif
+                }
                 const auto render_category=(state.registers[0xD3]&1u)?0u:(state.registers[0x12]&0x800000u)?1u:2u;
                 const auto render_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-render_start).count();
                 render_time_us_[render_category]+=render_us;
@@ -2179,7 +2218,11 @@ private:
                     }
                 }
                 wake_waiters(WaitKind::GeList,list.id);
-            },[&]{return std::chrono::steady_clock::now()>=quantum_deadline;});
+            },[&]{
+                const auto now=std::chrono::steady_clock::now();
+                if(now>=next_audio_poll){audio_.poll();next_audio_poll=now+std::chrono::milliseconds(2);}
+                return rt.stopped();
+            });
             // Resident mode submits without waiting (collection happens on the
             // first dependent access); the copy-back mode completes each pass.
             // Queued draws are built and recorded before original code runs again.
@@ -2778,7 +2821,12 @@ int main(int argc,char** argv) {
                 if(mod.enabled && std::filesystem::is_directory(mod.path/"disc"))disc.push_back(mod.path/"disc");
             }
             content.set_disc_overrides(disc);
-            const auto textures=kon::TextureMods::instance().load(mods,&kon::decode_image_file);
+            auto texture_mods=mods;
+#ifndef __ANDROID__
+            if(const auto* pack=std::getenv("KON_TEXTURE_PACK");pack && *pack)
+                texture_mods.push_back({"external",std::filesystem::path(pack),true});
+#endif
+            const auto textures=kon::TextureMods::instance().load(texture_mods,&kon::decode_image_file);
             if(!mods.empty())std::cout<<"mods="<<mods.size()<<" disc_folders="<<disc.size()<<" texture_replacements="<<textures<<'\n';
         }
         // Button remapping (config/controls.ini); a commented template is written when missing.
@@ -2926,6 +2974,10 @@ int main(int argc,char** argv) {
             // Internal resolution: --internal-scale, else settings.ini internal_scale (1 = original).
             if(!internal_scale){const auto saved=kon::read_port_setting(services.port_settings_file(),"internal_scale");try{internal_scale=saved?std::stoul(*saved):1u;}catch(const std::exception&){internal_scale=1u;}}
             if(internal_scale<1 || internal_scale>4 || !gpu_clear->set_internal_scale(internal_scale))internal_scale=1;
+#ifdef __ANDROID__
+            services.adaptive_enabled=kon::read_port_setting(services.port_settings_file(),"adaptive_scale").value_or("1")=="1";
+            services.adaptive_scale.reset(internal_scale);
+#endif
             services.set_sync_show(internal_scale>1 && std::getenv("KON_SYNC_HIRES_SHOW"));
             // Settings offers the multiples of 272 lines up to the screen's height (nearest).
             if(services.settings_fps_ && gpu_clear->set_internal_scale(internal_scale)){

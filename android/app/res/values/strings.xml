@@ -11,7 +11,7 @@
     <string name="section_play">Jugar</string>
     <string name="play_description">Elige tu propia ISO para extraer los datos del juego y pulsa «Preparar juego» para compilarlo en el teléfono. Como alternativa, puedes importar un paquete game.kon generado en el PC con esa misma ISO. Esta APK no incluye el juego ni sus datos.</string>
     <string name="button_play">Jugar</string>
-    <string name="button_install_iso">Elegir ISO…</string>
+    <string name="button_install_iso">Elegir ISO / CSO…</string>
     <string name="button_import_game">Importar juego (game.kon)…</string>
     <string name="button_prepare_game">Preparar juego en el teléfono…</string>
     <string name="button_cancel_build">Cancelar preparación</string>
@@ -32,6 +32,7 @@
     <string name="build_notification_channel_description">Progreso de la compilación del juego en el teléfono.</string>
     <string name="build_notification_title">Preparando K-On!</string>
     <string name="module_stale">El módulo es de otra ISO o de otra versión del toolchain: vuelve a preparar el juego.</string>
+    <string name="module_patch_stale">Hay una mejora gráfica disponible para el módulo del juego: pulsa «Preparar juego» para actualizarlo (tus partidas se conservan).</string>
     <string name="module_abi_mismatch">El módulo usa una ABI distinta a la de esta app: vuelve a prepararlo.</string>
     <string name="module_invalid">Los metadatos del módulo no son válidos: vuelve a preparar el juego.</string>
     <string name="play_missing_module">Falta el módulo del juego. Pulsa «Preparar juego» para generarlo en el teléfono, o importa un game.kon generado en el PC.</string>
@@ -39,13 +40,16 @@
     <string name="game_pack_done">Módulo importado (%1$d archivos). Pulsa Jugar.</string>
     <string name="game_pack_error">No se pudo importar el juego: %1$s</string>
     <string name="play_ready">Juego preparado. Pulsa Jugar para empezar.</string>
-    <string name="play_missing_iso">Falta la ISO. Elige tu copia original (japonesa o traducción inglesa) para extraer los datos.</string>
+    <string name="play_missing_iso">Falta la ISO/CSO. Elige tu copia de PSP ULJM05709 (japonesa original o parche inglés para PSP; no sirve la versión HD de PS3).</string>
+    <string name="compatible_roms_short">PSP ULJM05709 (.iso / .cso · JP o parche inglés PSP) · No compatible con PS3 HD</string>
+    <string name="compatible_roms_note">ROMs compatibles: imagen .iso o .cso de PSP de K-On! Houkago Live!! (ULJM05709), japonesa original o parcheada al inglés para PSP (xdelta o instalador de Frain_Breeze). No es compatible con la versión HD de PS3 (BLJM60472/NPJB40002), ni con .zip/.7z/.rar sin descomprimir ni con archivos .xdelta sin aplicar.</string>
+    <string name="iso_error_title">Imagen no compatible o error al instalar</string>
     <string name="play_missing_elf">Falta el ejecutable del juego (pkon.elf). Usa la APK jugable preparada en el PC.</string>
     <string name="play_no_library">Esta APK no pudo cargar el runtime del juego. Reinstala la APK.</string>
-    <string name="iso_pick_title">Elige tu ISO de K-On! Houkago Live!!</string>
-    <string name="iso_installing">Extrayendo los datos de la ISO…</string>
-    <string name="iso_installed">ISO preparada (%1$s).</string>
-    <string name="iso_error">No se pudo preparar la ISO: %1$s</string>
+    <string name="iso_pick_title">Elige tu ISO o CSO de PSP (ULJM05709)</string>
+    <string name="iso_installing">Extrayendo los datos de la imagen…</string>
+    <string name="iso_installed">Imagen preparada (%1$s).</string>
+    <string name="iso_error">No se pudo preparar la imagen: %1$s</string>
 
     <string name="section_saves">Partidas y ajustes</string>
     <string name="saves_description">Exporta o importa un ZIP con las partidas (userdata) y los ajustes (config). Importar reemplaza los datos actuales de la app.</string>

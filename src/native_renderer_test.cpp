@@ -46,6 +46,31 @@ int main(){try{
     bool invalid_view=false;try{kon::NativeMemoryView invalid(mem,0x09FFFFFEu,4,true);}catch(const std::exception&){invalid_view=true;}
     check(invalid_view,"Native view accepted an unmapped range");
     constexpr std::uint32_t vertices=0x08810000u,frame=0x04000000u,depth=0x04100000u;
+    {
+        kon::GeState effect;
+        effect.vertex_address=vertices;effect.registers[0x12]=0x1280011Au;
+        effect.registers[0x1E]=1;effect.registers[0xC3]=5;effect.registers[0xB8]=0x607;
+        for(unsigned n=0;n<4;++n){
+            mem.store16(vertices+n*12,n<2?202:254);
+            mem.store16(vertices+n*12+2,n%2?202:150);
+        }
+        check(draw.stale_judgement_quad(effect,4,4),"Stale note UVs on the judgement atlas");
+        effect.registers[0xB8]=0x909;
+        check(!draw.stale_judgement_quad(effect,4,4),"Note texture must retain its UVs");
+        effect.registers[0xB8]=0x607;
+        mem.store16(vertices,127);
+        check(!draw.stale_judgement_quad(effect,4,4),"Partial overlap or single-axis wrapping must be preserved");
+        mem.store16(vertices,202);
+        check(draw.draw(effect,4,4) && effect.vertex_address==vertices+48,"Rejected quad must consume its vertices");
+        effect.vertex_address=vertices;
+        for(unsigned n=0;n<4;++n){
+            mem.store16(vertices+n*12,n<2?0:128);
+            mem.store16(vertices+n*12+2,n%2?128:0);
+        }
+        check(draw.stale_judgement_quad(effect,4,4),"Repeated full judgement atlas");
+        for(unsigned n=0;n<4;++n)mem.store16(vertices+n*12+2,n%2?64:0);
+        check(!draw.stale_judgement_quad(effect,4,4),"A whole page must remain valid");
+    }
     s.vertex_address=vertices;s.registers[0x12]=0x1280011Cu;s.registers[0xD3]=0xD3000701u;
     s.registers[0x9D]=0x9D000200u;s.registers[0x9E]=0x9E100000u;s.registers[0x9F]=0x9F000200u;
     s.registers[0xD2]=0xD2000003u;s.registers[0xD4]=0xD4000000u;s.registers[0xD5]=0xD5043DDFu;

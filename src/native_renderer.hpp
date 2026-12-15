@@ -146,6 +146,7 @@ private:
         std::vector<std::uint8_t> vertices; // asynchronous mode: copy of the vertex bytes
         // Asynchronous mode: texture decoded and pinned when the draw was queued.
         bool texture_ready=false;std::span<const std::uint32_t> texels;std::uint32_t token=0;
+        TextureMods::PackKey pack_key{};
     };
     static constexpr std::uint64_t kQueueSlots=2048;
     std::vector<PendingDraw> pending_=std::vector<PendingDraw>(kQueueSlots);
@@ -404,12 +405,38 @@ public:
     // Opt-in (the game enables it): callers that inspect results right after
     // draw() keep the synchronous behaviour.
     void set_draw_queue(bool enabled){drain();process_pending();draw_queue_=enabled;}
+    // A reused effect buffer can still contain the note quad when the game
+    // binds its smaller judgement atlas. Wrapping that quad shows every
+    // judgement for one frame. Restrict the workaround to the game's packed
+    // 2D CLUT8 strips. A single judgement cannot span two rows of tiles
+    // or lie completely outside the page on both axes.
+    bool stale_judgement_quad(const GeState& state,unsigned kind,unsigned count) const {
+        const auto& r=state.registers;
+        if(kind!=4 || count!=4 || (r[0x12]&0xFFFFFFu)!=0x80011Au ||
+           !(r[0x1E]&1u) || (r[0xD3]&1u) || (r[0xC3]&15u)!=5 ||
+           (r[0xB8]&0xF0Fu)!=0x607u || !memory_.contains(state.vertex_address,48))return false;
+        unsigned u0=65535,v0=65535,u1=0,v1=0;
+        for(unsigned n=0;n<4;++n){
+            const auto v=state.vertex_address+n*12u;
+            const unsigned x=memory_.load16(v),y=memory_.load16(v+2);
+            u0=std::min(u0,x);u1=std::max(u1,x);
+            v0=std::min(v0,y);v1=std::max(v1,y);
+        }
+        return (u0>=128 && v0>=64) || u1-u0>128 || v1-v0>64;
+    }
+    std::uint64_t stale_judgement_quads=0;
     bool draw(GeState& state,unsigned kind,unsigned count) {
+        if(stale_judgement_quad(state,kind,count)){
+            ++stale_judgement_quads;
+            state.vertex_address+=48;
+            return true;
+        }
         const bool vram_source=((state.vertex_address&0x3F000000u)==0x04000000u) || ((state.index_address&0x3F000000u)==0x04000000u) || ((state.registers[0x1E]&1u) && (((state.registers[0xA8]<<8)&0x0F000000u)==0x04000000u));
         const bool clear_draw=state.registers[0xD3]&1u;
         if(draw_queue_ && !clear_draw && !vram_source && gpu_raster_ && (async_ || gpu_batch_open_) && !frame_stream_ && !native_write_watch_enabled()){
             if(const auto stride=flat_vertex_stride(state,kind,count)){
                 bool queueable=true,texture_ready=false;std::span<const std::uint32_t> texels;std::uint32_t token=0;
+                TextureMods::PackKey pack_key{};
                 if(async_main() && (state.registers[0x1E]&1u)){
                     // The render thread must not read guest memory: decode now and pin.
                     try{
@@ -422,6 +449,7 @@ public:
                         else{
                             if(texture.prepare_cache(gpu_decoded_texture_cache_))++texture_cache_preparations;else ++texture_cache_hits;
                             texels=texture.decoded_pixels();token=texture.decoded_token();
+                            pack_key=texture.pack_key();
                             if(texels.empty() || !token)queueable=false;else{gpu_decoded_texture_cache_.pin(token);texture_ready=true;}
                         }
                     }catch(const std::exception&){queueable=false;}
@@ -435,6 +463,7 @@ public:
                     start_builders();
                     const auto n=produced_;
                     {auto& p=slot(n);p.state=state;p.kind=kind;p.count=count;p.texture_ready=texture_ready;p.texels=texels;p.token=token;
+                     p.pack_key=pack_key;
                      if(async_main()){p.vertices.resize(static_cast<std::size_t>(count)*stride);memory_.copy_out(state.vertex_address,p.vertices);}else p.vertices.clear();
                      std::lock_guard lock(queue_mutex_);++produced_;if(builders_waiting_)queue_work_.notify_one();}
                     if(async_main())push({n,{},false});
@@ -1015,9 +1044,16 @@ private:
                 // 2D draws at internal resolution sample an enlarged copy of their
                 // texture once the background upscaler has made it (native_upscale.hpp).
                 std::shared_ptr<const std::vector<std::uint32_t>> hires;unsigned hires_factor=0;
-                if(textured && through && texture_token && texture && !gpu_texels.empty()){
+                if(textured && texture_token && texture && !gpu_texels.empty()){
                     if(const auto scale=gpu_raster_?gpu_raster_->internal_scale():1u;scale>1u){
-                        hires_factor=scale>=3u?4u:2u;hires=TextureUpscaler::instance().find(texture_token,gpu_texels,texture->width(),texture->height(),hires_factor);}}
+                        const auto key=recording_slot_ && recording_slot_->texture_ready?recording_slot_->pack_key:texture->pack_key();
+                        if(key.id)hires=TextureMods::instance().enlarged(key,texture->width(),texture->height(),hires_factor);
+                        if(!hires && through){
+                            hires_factor=scale>=3u?4u:2u;
+                            hires=TextureUpscaler::instance().find(texture_token,gpu_texels,texture->width(),texture->height(),hires_factor);
+                        }
+                    }
+                }
                 {static const bool trace=std::getenv("KON_UPSCALE_TRACE")!=nullptr; // diagnostic: 2D draws and enlarged-texture use
                  if(trace && textured){static std::uint64_t n[4]{};++n[0];if(through)++n[1];if(through && !texture_token)++n[2];if(hires)++n[3];
                   {static std::set<std::uint64_t> pairs;const auto tex=(r[0xA0]&0xFFFFF0u)|((r[0xA8]<<8u)&0x0F000000u);

@@ -12,7 +12,7 @@
 //   kon_logic_step30         whole 30 FPS frames this frame (for 30 FPS timers)
 //   kon_logic_fps            logic frames per second
 //   kon_logic_smooth_factor  per-frame factor equivalent to the original 1/2
-// The 30 FPS mode keeps the original vblank pacing and constants.
+// The 30 FPS mode targets two PSP vblanks, including elapsed time on late frames.
 extern "C" {
 extern std::uint32_t kon_logic_frame_ticks,kon_logic_step30,kon_logic_fps;
 extern float kon_logic_frame_ticks_f,kon_logic_smooth_factor;
@@ -48,6 +48,11 @@ public:
     void set_target(unsigned fps){if(supported(fps) && fps!=target_){target_=fps;have_last_=false;}}
     unsigned target()const{return target_;}
     bool original()const{return target_==kOriginal;}
+    bool needs_initial_vblank()const{return original() && !have_last_;}
+    void align_original(std::uint64_t deadline){
+        original_frame();
+        due_=last_start_=double(deadline);have_last_=true;
+    }
     // Diagnostics (RAM snapshots, traces): every frame is exactly one period of
     // game time regardless of how long it really took.
     void set_fixed_step(bool fixed){fixed_step_=fixed;}
@@ -68,7 +73,7 @@ public:
     std::uint64_t pace(std::uint64_t now){
         // PC rates are exact (165 FPS is 165 frames per real second); game time
         // still counts PSP ticks of 1001000/60 us from the real elapsed time.
-        double period=1000000.0/double(target_);
+        double period=original()?2.0*kTickUs:1000000.0/double(target_);
         if(jitter_)period*=(flip_=!flip_)?0.6:1.4;
         double start=double(now),elapsed=period;
         if(have_last_){
@@ -76,12 +81,14 @@ public:
             start=std::max(double(now),due_);elapsed=fixed_step_?period:start-last_start_;
         }else due_=start;
         last_start_=start;have_last_=true;
-        const double ticks=std::min(elapsed/kTickUs,4.0); // at most 1/15 s per frame
+        // Keep elapsed time even below 15 FPS. Bound long discontinuities
+        // separately. Do not divide by zero on identical clock readings.
+        const double ticks=std::clamp(elapsed,1.0,250000.0)/kTickUs;
         acc60_+=ticks;const auto whole=std::floor(acc60_+1e-9);acc60_-=whole;
         acc30_+=ticks*0.5;const auto step30=std::floor(acc30_+1e-9);acc30_-=step30;
         published_ticks+=std::uint64_t(whole);published_steps30+=std::uint64_t(step30);
         publish(static_cast<std::uint32_t>(whole),ticks,static_cast<std::uint32_t>(step30),
-                static_cast<std::uint32_t>(std::clamp(std::lround(60.0/ticks),15l,long(target_))));
+                static_cast<std::uint32_t>(std::clamp(std::lround(60.0/ticks),1l,long(target_))));
         return static_cast<std::uint64_t>(std::ceil(start));
     }
 private:
@@ -94,5 +101,39 @@ private:
         }
     }
     unsigned target_=kOriginal;double last_start_=0.0,due_=0.0;bool have_last_=false,fixed_step_=false,jitter_=false,flip_=false;double acc60_=0.0,acc30_=0.0;
+};
+
+// Evaluate windows of delivered frames, not individual shader compilation
+// stalls. Never persist a temporary scale. A failed recovery backs off to
+// avoid repeatedly reallocating GPU planes during a song.
+class AdaptiveScale {
+    unsigned limit_=1, current_=1, frames_=0, slow_=0, fast_=0, recovery_=20;
+    std::uint64_t start_=0;
+public:
+    void reset(unsigned limit){
+        limit_=current_=std::clamp(limit,1u,4u);
+        frames_=slow_=fast_=0;start_=0;recovery_=20;
+    }
+    unsigned sample(std::uint64_t now,unsigned target,bool allow_recover=true){
+        if(limit_==1)return 0;
+        if(!start_ || now<start_ || now-start_>2000000){
+            frames_=slow_=fast_=0;start_=now;return 0;
+        }
+        ++frames_;
+        // In sustained 3D scenes react after two slow half-seconds. Require
+        // two separate windows so a single long frame cannot lower quality.
+        if(now-start_<(allow_recover?1000000u:500000u))return 0;
+        const double fraction=frames_*1000000.0/(double(now-start_)*target);
+        frames_=0;start_=now;
+        slow_=fraction<(allow_recover?0.88:0.93)?slow_+1:0;
+        fast_=allow_recover && fraction>=0.98?fast_+1:0;
+        if(slow_>=2 && current_>1){
+            slow_=fast_=0;return --current_;
+        }
+        if(allow_recover && fast_>=recovery_ && current_<limit_){
+            fast_=0;recovery_=std::min(300u,recovery_*2);return ++current_;
+        }
+        return 0;
+    }
 };
 }

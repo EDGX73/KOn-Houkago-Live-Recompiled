@@ -38,7 +38,14 @@ struct NativeVulkanClear::Impl {
     // Storage is persistent, but host data is copied before every submission:
     // compiled game code can write VRAM directly between native draw calls.
     // Two batch slots of kSlotWords, then the persistent texture region.
-    static constexpr unsigned kSlotWords=8u*1024u*1024u,kTextureWords=32u*1024u*1024u,kTextureBase=2u*kSlotWords;
+    // Two allocations (mapped upload and device-local raster) share this
+    // layout. Keep the 4x planes in Storage1 but halve the mobile texture pool.
+    static constexpr unsigned kSlotWords=8u*1024u*1024u,kTextureBase=2u*kSlotWords;
+#ifdef __ANDROID__
+    static constexpr unsigned kTextureWords=16u*1024u*1024u;
+#else
+    static constexpr unsigned kTextureWords=32u*1024u*1024u;
+#endif
     // Internal resolution planes (color or depth of a displayed buffer at up
     // to 4x, 512x272 original words) after the textures; mirrored on the host.
     static constexpr unsigned kMaxScale=4,kPlaneWords=512u*kMaxScale*272u*kMaxScale,kPlanes=4,kPlaneBase=kTextureBase+kTextureWords;
@@ -391,22 +398,46 @@ struct NativeVulkanClear::Impl {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=requirements.size;allocation.memoryTypeIndex=memory_type;
         checked(vkAllocateMemory(device,&allocation,nullptr,&memory),"Allocate persistent clear storage");checked(vkBindBufferMemory(device,buffer,memory,0),"Bind persistent clear storage");
 #ifdef __ANDROID__
-        // Unified-memory mobile GPUs (e.g. Adreno DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED)
-        // can shade directly in the mapped buffer without allocating a duplicate 344 MiB buffer or copying.
-        uma_shared=((allocation_flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0) && !std::getenv("KON_NO_UMA_ZERO_COPY");
+        // Prefer pure DEVICE_LOCAL (0x1) for GPU raster/planes/textures on mobile
+        // SoCs like Adreno so 2x planes (>L2) avoid coherent CPU-bus snooping.
+        const bool prefer_uma=((allocation_flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0) && std::getenv("KON_UMA_ZERO_COPY")!=nullptr;
 #else
-        uma_shared=false;
+        const bool prefer_uma=false;
 #endif
+        uma_shared=prefer_uma;
+        unsigned chosen_gpu_type=~0u;
         if(uma_shared){
             raster_buffer=buffer;
+            chosen_gpu_type=memory_type;
         }else{
             checked(vkCreateBuffer(device,&buffer_info,nullptr,&raster_buffer),"Create device-local raster storage");
             VkMemoryRequirements gpu_requirements{};vkGetBufferMemoryRequirements(device,raster_buffer,&gpu_requirements);
-            unsigned gpu_type=~0u;for(unsigned n=0;n<memory_properties.memoryTypeCount;++n)if((gpu_requirements.memoryTypeBits&(1u<<n)) && (memory_properties.memoryTypes[n].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){gpu_type=n;break;}
+            // Prefer pure DEVICE_LOCAL (without HOST_VISIBLE) so the GPU uses full device caching.
+            unsigned gpu_type=~0u;
+            for(unsigned n=0;n<memory_properties.memoryTypeCount;++n){
+                const auto f=memory_properties.memoryTypes[n].propertyFlags;
+                if((gpu_requirements.memoryTypeBits&(1u<<n)) && (f&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){
+                    if(gpu_type==~0u || ((f&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)==0 && (memory_properties.memoryTypes[gpu_type].propertyFlags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)!=0))
+                        gpu_type=n;
+                }
+            }
             if(gpu_type==~0u)throw std::runtime_error("No device-local raster memory");
             VkMemoryAllocateInfo gpu_allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};gpu_allocation.allocationSize=gpu_requirements.size;gpu_allocation.memoryTypeIndex=gpu_type;
-            checked(vkAllocateMemory(device,&gpu_allocation,nullptr,&raster_memory),"Allocate device-local raster memory");checked(vkBindBufferMemory(device,raster_buffer,raster_memory,0),"Bind device-local raster storage");
+            const VkResult alloc_res=vkAllocateMemory(device,&gpu_allocation,nullptr,&raster_memory);
+            if(alloc_res!=VK_SUCCESS && (allocation_flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){
+                vkDestroyBuffer(device,raster_buffer,nullptr);
+                raster_buffer=buffer;raster_memory=nullptr;uma_shared=true;chosen_gpu_type=memory_type;
+            }else{
+                checked(alloc_res,"Allocate device-local raster memory");
+                checked(vkBindBufferMemory(device,raster_buffer,raster_memory,0),"Bind device-local raster storage");
+                chosen_gpu_type=gpu_type;
+            }
         }
+#ifdef __ANDROID__
+        __android_log_print(ANDROID_LOG_INFO,"kon","vk_mem uma=%d stageMem=%u(0x%x) gpuMem=%u(0x%x)",
+            uma_shared?1:0,memory_type,allocation_flags,chosen_gpu_type,
+            chosen_gpu_type<memory_properties.memoryTypeCount?memory_properties.memoryTypes[chosen_gpu_type].propertyFlags:0u);
+#endif
         // Three working-storage chunks plus the host-visible scanout buffer.
         std::array<VkDescriptorSetLayoutBinding,4> bindings{};for(unsigned n=0;n<4;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
         VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor_info.bindingCount=4;descriptor_info.pBindings=bindings.data();
@@ -785,7 +816,7 @@ struct NativeVulkanClear::Impl {
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const auto& r=*present;
             static const unsigned edge_aa=std::getenv("KON_NO_EDGE_AA")?0u:1u;
-            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),bgra_base(unsigned(hires.color),hires.image),batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,0u,0u};
+            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),bgra_base(unsigned(hires.color),hires.image)-kBgraBase,batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,0u,0u};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(convert),convert.data());
             vkCmdDispatch(command,((r[2]-r[0])*n+7)/8,((r[3]-r[1])*n+7)/8,1);++raster_dispatches;
         }
@@ -820,7 +851,13 @@ struct NativeVulkanClear::Impl {
             // Diagnostic (KON_GPU_SPLIT): original, enlarged and conversion passes.
             static const bool split=std::getenv("KON_GPU_SPLIT")!=nullptr;
             if(split){split_ns[0]+=ns(1,4);split_ns[1]+=ns(4,5);split_ns[2]+=ns(5,2);
-                if(++split_batches%500==0){std::cout<<"gpu_split batches=500 native_us="<<split_ns[0]/500000<<" hires_us="<<split_ns[1]/500000<<" convert_us="<<split_ns[2]/500000<<'\n';split_ns={};}}}
+                if(++split_batches%500==0){
+                    std::cout<<"gpu_split batches=500 native_us="<<split_ns[0]/500000<<" hires_us="<<split_ns[1]/500000<<" convert_us="<<split_ns[2]/500000<<'\n';
+#ifdef __ANDROID__
+                    __android_log_print(ANDROID_LOG_INFO,"kon","vk_split b=500 scale=%u native_us=%llu hires_us=%llu conv_us=%llu",scale,static_cast<unsigned long long>(split_ns[0]/500000),static_cast<unsigned long long>(split_ns[1]/500000),static_cast<unsigned long long>(split_ns[2]/500000));
+#endif
+                    split_ns={};}}
+        }
         auto* words=static_cast<std::uint32_t*>(mapped);
         for(const auto& packet:flight.packets){if(words[packet.header+31])throw std::runtime_error("GPU batch rejected coordinates before guest commit");
             const auto count=[&](unsigned n){return std::uint64_t(words[packet.stats+n*2])|(std::uint64_t(words[packet.stats+n*2+1])<<32u);};
