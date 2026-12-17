@@ -58,8 +58,8 @@ python tools\export_public.py "Mensaje del commit público"
 git -C dist\github\KOn-Houkago-Live-Recompiled show --stat
 ```
 
-Después, quien publica (no un agente) hace `git push` desde
-`dist\github\KOn-Houkago-Live-Recompiled`; el hook vuelve a auditar.
+Después se hace `git push` desde `dist\github\KOn-Houkago-Live-Recompiled`
+(el usuario o el agente, con la aprobación del usuario); el hook vuelve a auditar.
 
 ## Traer lo fusionado en GitHub
 
@@ -89,7 +89,8 @@ python tools\psprecomp_patch.py check   # lo comprueba export_public.py
 
 ## Releases
 
-Solo con una auditoría satisfactoria y la autorización expresa del autor.
+Solo con una auditoría satisfactoria y la aprobación expresa del usuario; con
+ella, el agente puede crear la release en GitHub y subir los activos.
 
 1. Subir `KON_VERSION_*` en `src/kon_version.h`, compilar y probar.
 2. `python tools\make_release.py`: genera la carpeta y los dos ZIP, y ejecuta
