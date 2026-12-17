@@ -1,6 +1,7 @@
 #pragma once
 #include "native_files.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <span>
@@ -55,12 +56,13 @@ struct NativeSaveContainer {
         // unknown file or discard a damaged save to hide a loading error.
         if(std::filesystem::exists(path)){const auto previous=read(path);if(previous.game!=game || previous.slot!=slot || previous.file!=file)throw std::runtime_error("PC save identity mismatch");if(!overwrite)throw std::runtime_error("Native save overwrite was not requested");}
         const auto data=encode();std::filesystem::create_directories(path.parent_path());
+        static std::atomic<std::uint64_t> sequence{0};
         const auto milliseconds=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        auto temporary=path;temporary+=".pending."+std::to_string(platform::current_process_id())+"."+std::to_string(milliseconds);
+        auto temporary=path;temporary+=".pending."+std::to_string(platform::current_process_id())+"."+std::to_string(milliseconds)+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed));
         const auto written=platform::write_new_file_durably(temporary,data);
         if(written==platform::DurableWrite::CannotCreate)throw std::runtime_error("Cannot create native save transaction");
-        if(written!=platform::DurableWrite::Ok)throw std::runtime_error("Native save transaction did not reach storage");
-        if(!platform::move_file_durably(temporary,path,overwrite))throw std::runtime_error("Cannot commit native save transaction");
+        if(written!=platform::DurableWrite::Ok){std::error_code ec;std::filesystem::remove(temporary,ec);throw std::runtime_error("Native save transaction did not reach storage");}
+        if(!platform::move_file_durably(temporary,path,overwrite)){std::error_code ec;std::filesystem::remove(temporary,ec);throw std::runtime_error("Cannot commit native save transaction");}
     }
 };
 }

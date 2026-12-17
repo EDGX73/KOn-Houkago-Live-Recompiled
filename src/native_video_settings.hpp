@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 namespace kon {
@@ -25,12 +26,20 @@ inline std::atomic<std::uint64_t>& video_request_bits() noexcept {
 }
 inline void request_video(VideoRequest request) noexcept {
     if (request.empty()) return;
-    std::uint64_t value = 0;
-    value |= std::uint64_t(request.fps & 0xFFu);
-    value |= std::uint64_t(request.scale & 0xFu) << 8;
-    value |= std::uint64_t(request.fullscreen < 0 ? 0u : (request.fullscreen ? 2u : 1u)) << 12;
-    value |= std::uint64_t(request.show_fps < 0 ? 0u : (request.show_fps ? 2u : 1u)) << 14;
-    video_request_bits().store(value, std::memory_order_release);
+    const std::uint64_t fps = std::min<unsigned>(request.fps, 255u);
+    const std::uint64_t scale = std::min<unsigned>(request.scale, 15u);
+    const std::uint64_t fs = request.fullscreen < 0 ? 0u : (request.fullscreen ? 2u : 1u);
+    const std::uint64_t sf = request.show_fps < 0 ? 0u : (request.show_fps ? 2u : 1u);
+    auto& bits = video_request_bits();
+    std::uint64_t cur = bits.load(std::memory_order_acquire);
+    for (;;) {
+        std::uint64_t next = cur;
+        if (fps) next = (next & ~std::uint64_t(0xFFu)) | fps;
+        if (scale) next = (next & ~(std::uint64_t(0xFu) << 8)) | (scale << 8);
+        if (fs) next = (next & ~(std::uint64_t(0x3u) << 12)) | (fs << 12);
+        if (sf) next = (next & ~(std::uint64_t(0x3u) << 14)) | (sf << 14);
+        if (bits.compare_exchange_weak(cur, next, std::memory_order_release, std::memory_order_acquire)) break;
+    }
 }
 inline bool take_video_request(VideoRequest& out) noexcept {
     const auto value = video_request_bits().exchange(0, std::memory_order_acquire);

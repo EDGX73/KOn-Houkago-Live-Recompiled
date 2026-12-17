@@ -124,13 +124,18 @@ inline std::wstring notes_text(const ReleaseInfo& release){
 
 class UpdateDialog {
 public:
-    UpdateDialog(std::filesystem::path root,std::optional<ReleaseInfo> initial,bool auto_install)
-        : root_(std::move(root)),initial_(std::move(initial)),auto_install_(auto_install),
+    UpdateDialog(std::filesystem::path root,std::optional<ReleaseInfo> initial,bool auto_install,HWND owner=nullptr)
+        : root_(std::move(root)),initial_(std::move(initial)),auto_install_(auto_install),owner_(owner),
           shared_(std::make_shared<update_dialog_detail::SharedState>()){
         if(HDC dc=GetDC(nullptr)){dpi_=GetDeviceCaps(dc,LOGPIXELSX);ReleaseDC(nullptr,dc);}
         if(dpi_<96)dpi_=96;
     }
     ~UpdateDialog(){
+        {
+            std::lock_guard<std::mutex> lock(shared_->mutex);
+            shared_->alive=false;
+        }
+        if(hwnd_ && IsWindow(hwnd_))DestroyWindow(hwnd_);
         if(search_thread_.joinable())search_thread_.detach();  // only posts to SharedState after this
         if(install_thread_.joinable())install_thread_.join();
         if(font_)DeleteObject(font_);
@@ -172,9 +177,10 @@ private:
     std::optional<ReleaseInfo> initial_;
     std::optional<ReleaseInfo> release_;
     bool auto_install_=false,auto_install_done_=false;
-    bool update_available_=false,busy_=false,installing_=false,finished_=false;
+    bool update_available_=false,busy_=false,installing_=false,finished_=false,closed_=false;
     std::optional<UpdateDialogResult> result_;
     int dpi_=96;
+    HWND owner_=nullptr;
     HWND hwnd_=nullptr,version_=nullptr,status_=nullptr,notes_=nullptr,footer_=nullptr,footnote_=nullptr,progress_=nullptr;
     HWND search_=nullptr,install_=nullptr,later_=nullptr,skip_=nullptr;
     HFONT font_=nullptr,bold_=nullptr,small_=nullptr;
@@ -265,9 +271,14 @@ inline LRESULT CALLBACK UpdateDialog::window_proc(HWND hwnd,UINT message,WPARAM 
                 }
                 self->drain_messages();
                 self->finished_=true;
+                self->closed_=true;
             }
-            PostQuitMessage(0);
+            if(!self || !self->owner_)PostQuitMessage(0);
             return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
+            if(self)self->hwnd_=nullptr;
+            break;
     }
     return DefWindowProcW(hwnd,message,wparam,lparam);
 }
@@ -334,13 +345,24 @@ inline void UpdateDialog::set_notes(const std::wstring& text){
 }
 inline void UpdateDialog::set_marquee(bool on){
     if(!progress_)return;
+    LONG_PTR style=GetWindowLongPtrW(progress_,GWL_STYLE);
+    if(on)style|=PBS_MARQUEE;
+    else style&=~LONG_PTR(PBS_MARQUEE);
+    SetWindowLongPtrW(progress_,GWL_STYLE,style);
     ShowWindow(progress_,SW_SHOW);
     SendMessageW(progress_,PBM_SETMARQUEE,on?TRUE:FALSE,on?24:0);
 }
 inline void UpdateDialog::set_progress(std::uint64_t done,std::uint64_t total){
     if(!progress_)return;
+    // Unknown or zero total: keep the indeterminate bar moving instead of
+    // switching to a determinate bar stopped at zero.
+    if(!total){set_marquee(true);return;}
+    LONG_PTR style=GetWindowLongPtrW(progress_,GWL_STYLE);
+    if(style&PBS_MARQUEE){
+        SendMessageW(progress_,PBM_SETMARQUEE,FALSE,0);
+        SetWindowLongPtrW(progress_,GWL_STYLE,style&~LONG_PTR(PBS_MARQUEE));
+    }
     ShowWindow(progress_,SW_SHOW);
-    SendMessageW(progress_,PBM_SETMARQUEE,FALSE,0);
     const int position=total?int((done*1000)/total):0;
     SendMessageW(progress_,PBM_SETPOS,position,0);
 }
@@ -466,7 +488,10 @@ inline void UpdateDialog::on_install_result(update_dialog_detail::InstallOutcome
         SetTimer(hwnd_,1,1200,nullptr);
     }else{
         set_status(L"Error al instalar la actualización:\n"+(outcome.error.empty()?L"No se pudo completar.":outcome.error));
-        set_notes(L"No se ha cambiado nada. Comprueba la conexión y el espacio libre en el disco, y vuelve a intentarlo.\n\nTus partidas y ajustes se conservan.");
+        const bool partial=outcome.error.find(L"interrumpida")!=std::wstring::npos
+            || outcome.error.find(L"Reversi")!=std::wstring::npos;
+        if(partial)set_notes(L"La actualización no terminó y pueden haberse modificado archivos. Conserva recomp_cache/actualizacion/previous y vuelve a intentarlo.\n\nTus partidas y ajustes se conservan.");
+        else set_notes(L"No se ha cambiado nada. Comprueba la conexión y el espacio libre en el disco, y vuelve a intentarlo.\n\nTus partidas y ajustes se conservan.");
         if(progress_)ShowWindow(progress_,SW_HIDE);
         update_controls();
     }
@@ -503,15 +528,21 @@ inline std::optional<UpdateDialogResult> UpdateDialog::run(){
     window_class.hbrBackground=GetSysColorBrush(COLOR_WINDOW);
     window_class.lpszClassName=L"KOnUpdateDialog";
     RegisterClassExW(&window_class);  // a second call in the same process fails harmlessly
+    const DWORD ex_style=WS_EX_CONTROLPARENT|(owner_?0u:WS_EX_APPWINDOW);
     RECT rect{0,0,scale(660),scale(430)};
-    AdjustWindowRectEx(&rect,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,FALSE,WS_EX_CONTROLPARENT|WS_EX_APPWINDOW);
+    AdjustWindowRectEx(&rect,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,FALSE,ex_style);
     const int width=rect.right-rect.left,height=rect.bottom-rect.top;
     const int x=(GetSystemMetrics(SM_CXSCREEN)-width)/2,y=(GetSystemMetrics(SM_CYSCREEN)-height)/2;
-    hwnd_=CreateWindowExW(WS_EX_CONTROLPARENT|WS_EX_APPWINDOW,L"KOnUpdateDialog",
+    hwnd_=CreateWindowExW(ex_style,L"KOnUpdateDialog",
         L"Actualizaciones - K-On! Houkago Live!! Recompiled",
         WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,x,y,width,height,
-        nullptr,nullptr,window_class.hInstance,this);
+        owner_,nullptr,window_class.hInstance,this);
     if(!hwnd_)return std::nullopt;
+    struct OwnerGuard{
+        HWND owner;
+        explicit OwnerGuard(HWND o):owner(o){if(owner)EnableWindow(owner,FALSE);}
+        ~OwnerGuard(){if(owner && IsWindow(owner)){EnableWindow(owner,TRUE);SetActiveWindow(owner);}}
+    } owner_guard(owner_);
     SetWindowTextW(hwnd_,L"Actualizaciones - K-On! Houkago Live!! Recompiled");
     ShowWindow(hwnd_,SW_SHOWNORMAL);
     SetForegroundWindow(hwnd_);  // visible even when the launcher was started from a console
@@ -519,8 +550,14 @@ inline std::optional<UpdateDialogResult> UpdateDialog::run(){
     if(initial_)apply_release(*initial_);
     else start_search();
     MSG message{};
-    while(GetMessageW(&message,nullptr,0,0)>0){
-        if(!IsDialogMessageW(hwnd_,&message)){
+    while(!closed_){
+        const BOOL gm=GetMessageW(&message,nullptr,0,0);
+        if(gm<=0){
+            if(hwnd_ && IsWindow(hwnd_))DestroyWindow(hwnd_);
+            if(gm==0)PostQuitMessage(int(message.wParam));
+            break;
+        }
+        if(!hwnd_ || !IsDialogMessageW(hwnd_,&message)){
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -529,8 +566,8 @@ inline std::optional<UpdateDialogResult> UpdateDialog::run(){
 }
 
 inline std::optional<UpdateDialogResult> run_update_dialog(const std::filesystem::path& root,
-        std::optional<ReleaseInfo> initial,bool auto_install){
-    UpdateDialog dialog(root,std::move(initial),auto_install);
+        std::optional<ReleaseInfo> initial,bool auto_install,HWND owner=nullptr){
+    UpdateDialog dialog(root,std::move(initial),auto_install,owner);
     return dialog.run();
 }
 }  // namespace kon

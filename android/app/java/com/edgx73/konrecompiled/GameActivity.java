@@ -107,7 +107,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         @Override
         public void onInputDeviceRemoved(int deviceId) {
             pads.remove(deviceId);
-            if (runtimeLoaded) nativeGamepad(deviceId, "", 0, 128, 128, false);
+            if (runtimeLoaded) nativeGamepad(deviceId, "", 0, 128, 128, false, false);
             updateGamepadVisibility();
         }
 
@@ -310,10 +310,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
             }
         }
-        if (connected) {
+        if (connected && touchControls.getVisibility() != View.GONE) {
             touchControls.releaseAll();
             touchControls.setVisibility(View.GONE);
-        } else {
+        } else if (!connected) {
             touchControls.setVisibility(View.VISIBLE);
         }
         applyFpsStyle();
@@ -379,7 +379,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void releaseInputs() {
         if (touchControls != null) touchControls.releaseAll();
         if (runtimeLoaded) {
-            for (int id : pads.keySet()) nativeGamepad(id, "", 0, 128, 128, false);
+            for (int id : pads.keySet()) nativeGamepad(id, "", 0, 128, 128, false, false);
         }
         pads.clear();
     }
@@ -399,11 +399,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             HelpDialog.show(this);
             return true;
         }
-        if (runtimeLoaded && isGamepadKey(keyCode) && event.getDevice() != null) {
-            pad(event.getDevice()).key(keyCode, button(keyCode), true);
-            sendGamepad(event.getDevice());
-            return true;
-        }
+        if (handlePadKey(keyCode, event, true)) return true;
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (runtimeLoaded) nativeStop();
             finish();
@@ -414,65 +410,48 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (runtimeLoaded && isGamepadKey(keyCode) && event.getDevice() != null) {
-            pad(event.getDevice()).key(keyCode, button(keyCode), false);
-            sendGamepad(event.getDevice());
-            return true;
-        }
+        if (handlePadKey(keyCode, event, false)) return true;
         return super.onKeyUp(keyCode, event);
+    }
+
+    private boolean handlePadKey(int keyCode, KeyEvent event, boolean down) {
+        final int bit = button(keyCode);
+        if (!runtimeLoaded || bit == 0) return false;
+        final InputDevice device = event.getDevice();
+        if (device == null) return false;
+        final PadInputState state = pad(device);
+        state.key(keyCode, bit, down);
+        sendGamepad(device, state);
+        return true;
     }
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
         final InputDevice device = event.getDevice();
-        if (!runtimeLoaded || device == null || !isGamepad(device)) {
+        if (!runtimeLoaded || !isGamepad(device) || !event.isFromSource(InputDevice.SOURCE_CLASS_JOYSTICK)) {
             return super.onGenericMotionEvent(event);
         }
         if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            pad(device).motion(event.getAxisValue(MotionEvent.AXIS_X),
+            final PadInputState state = pad(device);
+            state.motion(event.getAxisValue(MotionEvent.AXIS_X),
                     event.getAxisValue(MotionEvent.AXIS_Y),
                     event.getAxisValue(MotionEvent.AXIS_HAT_X),
                     event.getAxisValue(MotionEvent.AXIS_HAT_Y));
-            sendGamepad(device);
+            sendGamepad(device, state);
             return true;
         }
         return super.onGenericMotionEvent(event);
     }
 
-    private static boolean isGamepadKey(int keyCode) {
-        switch (keyCode) {
-            case KeyEvent.KEYCODE_BUTTON_A:
-            case KeyEvent.KEYCODE_BUTTON_B:
-            case KeyEvent.KEYCODE_BUTTON_X:
-            case KeyEvent.KEYCODE_BUTTON_Y:
-            case KeyEvent.KEYCODE_BUTTON_L1:
-            case KeyEvent.KEYCODE_BUTTON_R1:
-            case KeyEvent.KEYCODE_BUTTON_L2:
-            case KeyEvent.KEYCODE_BUTTON_R2:
-            case KeyEvent.KEYCODE_BUTTON_START:
-            case KeyEvent.KEYCODE_BUTTON_SELECT:
-            case KeyEvent.KEYCODE_DPAD_UP:
-            case KeyEvent.KEYCODE_DPAD_DOWN:
-            case KeyEvent.KEYCODE_DPAD_LEFT:
-            case KeyEvent.KEYCODE_DPAD_RIGHT:
-                return true;
-            default:
-                return false;
+    private void sendGamepad(InputDevice device, PadInputState state) {
+        // A keyboard or remote can send D-pad events too. Only a connected
+        // controller hides touch controls (updateGamepadVisibility) and uses
+        // the physical [xbox] mapping in the native GamepadHub.
+        final boolean controller = isGamepad(device);
+        final int buttons = state.buttons(), x = state.x(), y = state.y();
+        if (state.changed(buttons, x, y, controller)) {
+            nativeGamepad(device.getId(), device.getName(), buttons, x, y, true, controller);
         }
-    }
-
-    private void sendGamepad(InputDevice device) {
-        if (device == null) {
-            return;
-        }
-        // These are physical positions in the same layout that ButtonMap::route
-        // expects. The native GamepadHub applies config/controls.ini once for
-        // InputStyle.Xbox, so mapping the file again here would double-remap.
-        // The Android editor writes [xbox] and leaves this physical path intact.
-        final PadInputState state = pad(device);
-        nativeGamepad(device.getId(), device.getName(), state.buttons(), state.x(), state.y(), true);
-        touchControls.releaseAll();
-        touchControls.setVisibility(View.GONE);
     }
 
     private PadInputState pad(InputDevice device) {
@@ -587,9 +566,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private native void nativeTouch(int buttons, int x, int y, boolean active);
 
-    private native void nativeGamepad(int deviceId, String name, int buttons, int x, int y, boolean connected);
+    private native void nativeGamepad(int deviceId, String name, int buttons, int x, int y,
+                                      boolean connected, boolean controller);
 
-    private native void nativeKey(int keyCode, boolean down);
 
     private native void nativeTextResult(String text, boolean accepted);
 }

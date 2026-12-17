@@ -8,9 +8,9 @@ import java.util.List;
 /** PC-only cache/resume decision test; mirrors the condition in GameBuilder. */
 public final class TuCacheResumeTest {
     public static void main(String[] args) throws Exception {
-        if (args.length < 6) {
+        if (args.length < 5) {
             throw new IllegalArgumentException(
-                    "usage: TuCacheResumeTest <compiler> <flags> <source> <depfile> <expectedKey> <fixture>");
+                    "usage: TuCacheResumeTest <compiler> <flags> <source> <depfile> <expectedKey>");
         }
         final File compiler = new File(args[0]);
         final String flags = args[1];
@@ -28,7 +28,7 @@ public final class TuCacheResumeTest {
         final File object = new File(temp, "unit.o");
         final File keyFile = new File(temp, "unit.key");
         Files.write(object.toPath(), new byte[]{1, 2, 3});
-        Files.write(keyFile.toPath(), (key + "\n").getBytes(StandardCharsets.UTF_8));
+        TuCache.atomicWrite(keyFile, (key + "\n").getBytes(StandardCharsets.UTF_8));
         final boolean cached = object.isFile()
                 && key.equals(new String(Files.readAllBytes(keyFile.toPath()),
                 StandardCharsets.UTF_8).trim());
@@ -37,6 +37,18 @@ public final class TuCacheResumeTest {
                 && key.equals(readOrEmpty(keyFile));
         if (!cached || pending) {
             throw new AssertionError("resume decision is wrong");
+        }
+        File blocked = new File(temp, "blocked.key");
+        Files.createDirectories(blocked.toPath());
+        Files.write(blocked.toPath().resolve("keep"), new byte[]{42});
+        try {
+            TuCache.atomicWrite(blocked, new byte[]{1});
+            throw new AssertionError("replaced a nonempty directory");
+        } catch (java.io.IOException expectedFailure) {
+            String[] leftovers = temp.list((dir, name) -> name.contains(".tmp-"));
+            if (leftovers == null || leftovers.length != 0 || !new File(blocked, "keep").isFile()) {
+                throw new AssertionError("failed cache write left temporary files or changed the target");
+            }
         }
         final String changedFlags = flags + " -O0";
         if (key.equals(TuCache.key(compilerHash, changedFlags, source, deps))) {

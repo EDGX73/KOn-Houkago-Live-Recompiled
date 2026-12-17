@@ -53,8 +53,7 @@ final class GameBuilder {
     static final String MODULE_ABI = "kon-android-game-v1";
     static final String LOGIC_PATCH_VERSION = "logic-rate-v2+sha256:e090dbd6f7abfe7d4173fd426525ecfcdce7abaeeea5262d111b0503fa536795";
     /** sha256 of the decrypted pkon.elf (src/boot_probe.cpp, kElfHash). */
-    static final String ELF_SHA256 =
-            "eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1";
+    static final String ELF_SHA256 = GamePack.ELF_SHA256;
 
     private static final String TAG = "kon-build";
     private static final long MIN_FREE_BYTES = 700L * 1024L * 1024L;
@@ -95,17 +94,7 @@ final class GameBuilder {
         this.cancelFlag = new File(cache, "cancel.flag");
         this.modules = new File(gameRoot, "modules");
 
-        String selectedAbi = null;
-        for (String candidate : Build.SUPPORTED_ABIS) {
-            if ("arm64-v8a".equals(candidate) || "x86_64".equals(candidate)) {
-                selectedAbi = candidate;
-                break;
-            }
-        }
-        if (selectedAbi == null) {
-            throw new IllegalStateException("ABI no soportada: " + String.join(",", Build.SUPPORTED_ABIS));
-        }
-        this.abi = selectedAbi;
+        this.abi = GamePack.supportedAbi(Build.SUPPORTED_ABIS);
         this.arch = "arm64-v8a".equals(abi) ? "aarch64" : "x86_64";
     }
 
@@ -427,10 +416,7 @@ final class GameBuilder {
             final String hash = sha256(part);
             lastHash = hash;
             if (ELF_SHA256.equalsIgnoreCase(hash)) {
-                elf.delete();
-                if (!part.renameTo(elf)) {
-                    throw new IOException("no se pudo instalar pkon.elf");
-                }
+                TuCache.atomicMove(part, elf);
                 publish(status, BuildStatus.PHASE_DECRYPT, (int) Math.min(Integer.MAX_VALUE, total),
                         (int) Math.min(Integer.MAX_VALUE, total), "pkon.elf verificado");
                 return ELF_SHA256;
@@ -765,22 +751,6 @@ final class GameBuilder {
     private void installModule(BuildStatus status, String elfSha) throws Exception {
         publish(status, BuildStatus.PHASE_INSTALL, 0, 1, "Instalando el módulo");
         final File source = new File(cache, "libkon_game.so.part");
-        final File staging = new File(modules, "libkon_game.so.new");
-        final File target = new File(modules, "libkon_game.so");
-
-        if (!source.isFile() || !isElfForAbi(source)) {
-            throw new IOException("falta el módulo enlazado");
-        }
-        if (!source.renameTo(staging)) {
-            copyFile(source, staging);
-            source.delete();
-        }
-        staging.setReadOnly();
-        target.delete();
-        if (!staging.renameTo(target)) {
-            throw new IOException("no se pudo instalar libkon_game.so");
-        }
-        target.setReadOnly();
 
         final JSONObject metadata = new JSONObject();
         metadata.put("abi", MODULE_ABI);
@@ -790,13 +760,7 @@ final class GameBuilder {
         metadata.put("built_at", System.currentTimeMillis() / 1000L);
         metadata.put("fps_patch", true);
         metadata.put("fps_patch_version", LOGIC_PATCH_VERSION);
-        writeText(new File(modules, "libkon_game.json.tmp"), metadata.toString(2));
-        final File metadataFile = new File(modules, "libkon_game.json");
-        final File temporary = new File(modules, "libkon_game.json.tmp");
-        metadataFile.delete();
-        if (!temporary.renameTo(metadataFile)) {
-            throw new IOException("no se pudo escribir libkon_game.json");
-        }
+        GamePack.installBuilt(gameRoot, source, abi, metadata.toString(2));
         publish(status, BuildStatus.PHASE_INSTALL, 1, 1, "Módulo instalado");
     }
 
@@ -895,25 +859,8 @@ final class GameBuilder {
                 + "const char* kon_game_abi() { return \"kon-android-game-v1\"; }\n";
     }
 
-    private static boolean isElf(File file) throws IOException {
-        if (!file.isFile() || file.length() < 1024) {
-            return false;
-        }
-        try (InputStream in = new FileInputStream(file)) {
-            return in.read() == 0x7f && in.read() == 'E' && in.read() == 'L' && in.read() == 'F';
-        }
-    }
-
-    /** ELF magic plus the machine field (AArch64 0xB7, x86-64 0x3E). */
     private boolean isElfForAbi(File file) throws IOException {
-        if (!isElf(file)) {
-            return false;
-        }
-        try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(file, "r")) {
-            input.seek(18);
-            final int machine = input.read() | (input.read() << 8);
-            return "aarch64".equals(arch) ? machine == 0xB7 : machine == 0x3E;
-        }
+        return GamePack.matchesAbi(file, abi);
     }
 
     private static String describe(Throwable error) {
@@ -933,15 +880,7 @@ final class GameBuilder {
     }
 
     private static String sha256(File file) throws IOException {
-        final MessageDigest digest = digest();
-        try (InputStream in = new FileInputStream(file)) {
-            final byte[] buffer = new byte[1 << 20];
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                digest.update(buffer, 0, read);
-            }
-        }
-        return hex(digest.digest());
+        return TuCache.sha256(file);
     }
 
     private static String sha256(String text) {

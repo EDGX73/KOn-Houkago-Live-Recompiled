@@ -1,20 +1,26 @@
 #include "native_savedata.hpp"
-#include <chrono>
+#include "test_directory.hpp"
 #include <fstream>
 #include <iostream>
 void check(bool yes,const char* error){if(!yes)throw std::runtime_error(error);}
 int main(int argc,char** argv){try{
     if(argc!=2)throw std::runtime_error("Project root required");
     const std::filesystem::path root=argv[1];kon::ContentMount content(root,"ja");
-    const auto unique=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    kon::NativeFiles files(content,root/"work"/("savedata_fixture_"+std::to_string(unique)));
+    const kon::test::TestDirectory fixture(root / "work/tests");
+    kon::NativeFiles files(content, fixture.path());
     psprecomp::GuestMemory memory;kon::NativeSavedata service(memory,files);
     const auto request=0x08810000u;
+    check(service.init(0x09ffffffu,0)==0x80000103u,"Invalid request accepted");
+    memory.store32(0x09fffffcu,1536);
+    check(service.init(0x09fffffcu,0)==0x80000103u,"Truncated request accepted");
     memory.store32(request,1536);memory.store32(request+28,0x12345678u);
     const auto field=[&](unsigned at,const char* value){for(unsigned n=0;value[n];++n)memory.store8(request+at+n,value[n]);};
     field(60,"TESTGAME");field(76,"EMPTY");field(100,"DATA.BIN");
     check(service.get_status(0)==service.wrong_type && service.update(0)==service.wrong_type,"Unstarted dialog accepted");
     check(service.init(request,100)==0 && service.init(request,101)==service.invalid_status,"Busy request overwritten");
+    memory.store32(request+124,123);
+    check(service.data_size()==0,"Savedata diagnostics re-read mutable guest data");
+    memory.store32(request+124,0);
     check(service.get_status(200099)==1 && service.update(200099)==service.invalid_status,"Initialization timing lost");
     check(service.get_status(200100)==2 && service.shutdown(200100)==service.invalid_status,"Dialog skipped running state");
     check(service.update(200100)==0 && memory.load32(request+28)==service.no_data && service.get_status(200101)==3,"Absent slot did not report actual absence");

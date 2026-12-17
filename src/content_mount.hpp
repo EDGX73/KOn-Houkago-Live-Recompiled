@@ -1,4 +1,5 @@
 #pragma once
+#include "native_port_settings.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -88,13 +89,9 @@ public:
         throw std::runtime_error("Missing language setting");
     }
     void save_setting(const std::filesystem::path& file) const {
-        const auto parent = file.parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent);
-        std::ofstream output(file, std::ios::trunc);
-        if (!output) throw std::runtime_error("Cannot write language settings");
-        output << "language=" << language_ << '\n';
-        output.flush();
-        if (!output) throw std::runtime_error("Cannot persist language settings");
+        if (!write_port_setting(file, "language", language_)) {
+            throw std::runtime_error("Cannot persist language settings");
+        }
     }
 private:
     std::filesystem::path language_base(std::string_view language)const{

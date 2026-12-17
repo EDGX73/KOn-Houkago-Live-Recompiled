@@ -91,7 +91,7 @@ inline std::vector<std::filesystem::path> choose_isos(HWND owner=nullptr){
     std::vector<wchar_t> buffer(32768,L'\0');OPENFILENAMEW o{};o.lStructSize=sizeof o;
     o.hwndOwner=owner;
     o.lpstrFilter=L"Imagen de disco de PSP (*.iso;*.cso)\0*.iso;*.cso\0Todos los archivos\0*.*\0";o.lpstrFile=buffer.data();o.nMaxFile=DWORD(buffer.size());
-    o.lpstrTitle=L"Elige tu ISO/CSO de PSP de K-On! Houkago Live!! (ULJM05709, JP o EN)";o.Flags=OFN_FILEMUSTEXIST|OFN_ALLOWMULTISELECT|OFN_EXPLORER;
+    o.lpstrTitle=L"Elige tu ISO/CSO de PSP de K-On! Houkago Live!! (ULJM05709, JP o EN)";o.Flags=OFN_FILEMUSTEXIST|OFN_ALLOWMULTISELECT|OFN_EXPLORER|OFN_NOCHANGEDIR;
     if(!GetOpenFileNameW(&o))return {};
     std::vector<std::filesystem::path> out;const wchar_t* p=buffer.data();std::filesystem::path first=p;p+=wcslen(p)+1;
     if(!*p)return {first};
@@ -181,7 +181,7 @@ inline int install_from_isos(std::filesystem::path root,std::vector<std::filesys
             report("Preparando banco de sonido compartido...",90);
             const auto from=extracted/"en/PSP_GAME/USRDIR/snd.cpk",to=extracted/"jp/PSP_GAME/USRDIR/snd.cpk";
             std::filesystem::create_directories(to.parent_path());
-            const auto staged=std::filesystem::path(to.string()+".instalando");
+            auto staged=to;staged+=".instalando";
             std::filesystem::copy_file(from,staged,std::filesystem::copy_options::overwrite_existing);
             disc_integrity::publish(staged,to);
         }
@@ -189,7 +189,7 @@ inline int install_from_isos(std::filesystem::path root,std::vector<std::filesys
         if(!std::filesystem::is_regular_file(elf) || psprecomp::sha256_file(elf)!=kElfSha){
             std::filesystem::create_directories(elf.parent_path());
             const auto eboot=extracted/(jp?"jp":"en")/"PSP_GAME/SYSDIR/EBOOT.BIN";
-            const auto staged=std::filesystem::path(elf.string()+".instalando");
+            auto staged=elf;staged+=".instalando";
             report("Descifrando el programa del juego...",94);
             std::string dec_err;
             if(!decrypt_eboot_to_elf(root,eboot,staged,dec_err))throw std::runtime_error(dec_err);

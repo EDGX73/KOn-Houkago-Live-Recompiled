@@ -96,7 +96,7 @@ public:
     class Cache {
         friend class NativeTexture;
         struct Entry {
-            std::array<std::uint32_t,7> key;
+            std::array<std::uint32_t,8> key;
             decltype(GeState::clut) palette{};
             std::vector<std::uint8_t> source;
             std::vector<std::uint32_t> decoded;
@@ -130,7 +130,16 @@ public:
     bool prepare_cache(Cache& cache){
         cached_=nullptr;
         const bool indexed=format_>=4u && format_<=7u;
-        const std::array<std::uint32_t,7> key{address_&0x1FFFFFFFu,width_,height_,stride_,format_,swizzled_?1u:0u,indexed?state_.registers[0xC5]:0u};
+        const auto fmt=indexed?state_.registers[0xC5]:0u;
+        // Partial loads retain the rest of the CLUT. Even if every byte is
+        // unchanged, a pack hashes just the loaded prefix, including its base.
+        // Distinct replacements also need distinct decoded tokens on the GPU.
+        unsigned prefix_size=0;
+        if(indexed && TextureMods::instance().packed()){
+            const auto base=((fmt>>16u)&31u)*16u*((fmt&3u)==3u?4u:2u);
+            prefix_size=std::min<unsigned>(state_.clut.size(),base+state_.clut_loaded_bytes);
+        }
+        const std::array<std::uint32_t,8> key{address_&0x1FFFFFFFu,width_,height_,stride_,format_,swizzled_?1u:0u,fmt,prefix_size};
         for(auto it=cache.entries_.begin();it!=cache.entries_.end();++it)if(!it->stale && it->key[0]==key[0] && it->key==key){ // address first: cheap reject
             // Exact byte comparison observes direct original-program writes,
             // DMA/file copies and mods without relying on guessed dirty flags.
@@ -160,11 +169,8 @@ public:
             dump_decoded_texture(entry.decoded,width_,height_,hash);
             if(const auto replacement=TextureMods::instance().find(hash,width_,height_))entry.decoded=*replacement; // mods/<name>/textures
             else if(format_<8 && !has_button_glyphs(hash,width_,height_)){
-                const auto fmt=state_.registers[0xC5];
-                const auto base=((fmt>>16u)&31u)*16u*((fmt&3u)==3u?4u:2u);
-                const auto count=std::min<std::size_t>(state_.clut.size(),base+state_.clut_loaded_bytes);
                 entry.pack_key=TextureMods::instance().identify(entry.source,width_,height_,stride_,bits_,
-                    state_.registers[0xB8]&0x0f0fu,pack::Bytes(state_.clut).first(indexed?count:0),fmt);
+                    state_.registers[0xB8]&0x0f0fu,pack::Bytes(state_.clut).first(prefix_size),fmt);
             }
             // Glyphs follow the original layout, also on a replaced texture.
             if(has_button_glyphs(hash,width_,height_)){entry.glyph_style=current_glyph_style();apply_button_glyphs(entry.decoded,width_,height_,hash,entry.glyph_style);}

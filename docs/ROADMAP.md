@@ -1,6 +1,9 @@
-# Roadmap de K-On! Hōkago Live!! para PC
+# Plan y pruebas de K-On! Hōkago Live!!
 
-Actualizado: 2026-10-25 (sesión de Claude). Tareas pendientes organizadas en [BACKLOG.md](BACKLOG.md).
+Consulta el [historial de versiones](CHANGELOG.md) para los cambios recientes,
+las [tareas pendientes](BACKLOG.md) para el trabajo abierto y la
+[guía de Android](ANDROID.md) para esa plataforma. Las mediciones y casillas
+de octubre describen las compilaciones de entonces.
 
 **Objetivo:** el juego original completo como port nativo de Windows. Un único `.exe` con selección automática de GPU (AMD Radeon 780M y NVIDIA RTX 5050), japonés e inglés seleccionables en Ajustes, estructura para añadir español y otros idiomas sin recompilar, resolución interna superior, FPS elegibles (30/60/120/165/personalizado) sin acelerar el juego, mando y teclado configurables, y mods de recursos sin editar las ISO.
 
@@ -8,7 +11,39 @@ Una casilla se marca solo cuando su criterio está comprobado con evidencia (bin
 
 ---
 
-## Plan de ejecución actual (orden de trabajo)
+## Pruebas de aceptación
+
+Las dos imágenes de PSP ULJM05709 comparten programa y sonido. El parche
+inglés modifica `std.cpk`. El motor debe ejecutar la lógica original con los
+datos del jugador. Documenta las instrucciones e importaciones pendientes
+con su nombre y dirección.
+
+| Sistema | Qué comprobar |
+| --- | --- |
+| Arranque y memoria | Inicialización en JA y EN, lectura de los contenedores, tareas, esperas, callbacks y reloj. |
+| Gráficos | Comparar texturas, geometría, escenas y menús con el original. Verificar resolución interna, ventana y pantalla completa. |
+| Audio y controles | Jugar de principio a resultados con teclado y mando. Medir latencia y comprobar notas, sonido, juicio y puntuación a distintas tasas. |
+| Partidas | Guardar, cerrar, volver a abrir y comprobar progreso, ajustes y desbloqueos. |
+| Idiomas y mods | Conservar el idioma tras el reinicio. Invalidar cachés y recargar desde un menú seguro. Admitir paquetes de texto, gráficos y fuentes sin modificar la ISO. |
+| Contenido | Probar canciones, instrumentos, dificultades, personalización, historia y demás modos. |
+| Multijugador | Verificar sincronización y resultados entre dos equipos. |
+| Entrega | Instalar desde una copia propia en un entorno limpio, probar actualizaciones y comprobar que el paquete excluye el contenido del juego. |
+
+### Primeras pruebas de Windows · 5 de octubre de 2026
+
+El recorrido con teclado cubrió la introducción, las seis páginas del
+tutorial, el club y la selección de canción. Se recargó DATA 1 en una segunda
+instancia. El arranque de *Hotchkiss* permitió comprobar las esperas del
+kernel, la llamada `WaitSemaCB` y la transferencia de audio al mezclador.
+La primera llegada a resultados tuvo 11 fallos y cero puntos. Más adelante
+se comprobaron las canciones completas en el apartado 4.
+
+Al probar el renderizado por lotes, la primera ejecución alcanzó el límite
+de almacenamiento durante la carga. La corrección publicó el lote antes de
+reintentar el dibujo y se comprobó con 1.100 dibujos. Las pruebas y sus
+límites se describen en el [historial de Vulkan](RENDERIZADO_VULKAN.md).
+
+## Historial de desarrollo de octubre de 2026
 
 ### 1. Vulkan rápido — COMPLETADO
 
@@ -345,4 +380,5 @@ Exactitud: 35 pruebas generales; cuatro suites Vulkan en AMD con 163 comparacion
 
 La traducción española completa es una ampliación posterior; el port base debe permitir añadirla sin volver a convertir el programa.
 
-Documentos relacionados: [RENDERIZADO_VULKAN.md](RENDERIZADO_VULKAN.md), [COMPATIBILIDAD_GPU.md](COMPATIBILIDAD_GPU.md), [ESTADO_ACTUAL.md](ESTADO_ACTUAL.md), [PLAN_DEL_PORT.md](PLAN_DEL_PORT.md).
+Consulta también [Vulkan y compatibilidad gráfica](RENDERIZADO_VULKAN.md),
+[controles](CONTROLES.md) y [paquetes de idioma](PAQUETES_DE_IDIOMA.md).

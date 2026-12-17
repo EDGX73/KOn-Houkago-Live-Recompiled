@@ -1,5 +1,7 @@
 package com.edgx73.konrecompiled;
 
+import static com.edgx73.konrecompiled.DiscFixture.disc;
+
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -12,20 +14,6 @@ public final class GameSettingsTest {
         if (!condition) {
             throw new AssertionError(message);
         }
-    }
-
-    private static void disc(Path root, String language) throws Exception {
-        final Path file = root.resolve("analysis/extracted/" + GameSettings.discFolder(language)
-                + "/PSP_GAME/USRDIR/std.cpk");
-        Files.createDirectories(file.getParent());
-        Files.write(file, new byte[]{1});
-        final Path eboot = root.resolve("analysis/extracted/" + GameSettings.discFolder(language)
-                + "/PSP_GAME/SYSDIR/EBOOT.BIN");
-        Files.createDirectories(eboot.getParent());
-        Files.write(eboot, new byte[]{2});
-        final Path sound = root.resolve("analysis/extracted/jp/PSP_GAME/USRDIR/snd.cpk");
-        Files.createDirectories(sound.getParent());
-        Files.write(sound, new byte[]{3});
     }
 
     private static void locale(Path root, String language) throws Exception {

@@ -1,0 +1,26 @@
+root = true
+
+[*.{c,cpp,h,hpp,comp,glsl,java,py,ps1,cmake,xml,json,yml,md,cmd}]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+[*.{c,cpp,h,hpp,comp,glsl,java,py,ps1,cmake,xml}]
+indent_style = space
+indent_size = 4
+trim_trailing_whitespace = true
+
+[CMakeLists.txt]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{json,yml}]
+indent_style = space
+indent_size = 2
+
+[*.cmd]
+end_of_line = crlf

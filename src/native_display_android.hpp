@@ -4,6 +4,7 @@
 // ANativeWindow. There is no separate message loop: the Activity owns the
 // lifecycle and feeds input through the JNI hooks below.
 #include "native_port_settings.hpp"
+#include "native_present_filter.hpp"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -25,19 +26,16 @@ namespace kon {
 class NativeWindow;
 namespace android_window {
 #ifdef __ANDROID__
-ANativeWindow* surface();
 void set_surface(ANativeWindow* surface);
 void clear_surface();
-void present(const std::uint32_t* pixels,unsigned width,unsigned height);
 void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height);
-void present_async_compose(std::function<void(std::uint32_t*)> compose,unsigned width,unsigned height);
+void present_async_compose(ScanoutCompose compose,unsigned width,unsigned height);
 void set_target_fps(unsigned fps);
 void stop_presenter();
 bool focused();
 void set_focused(bool focused);
 bool closed();
 void set_closed(bool closed);
-void key_press(std::uint32_t bit);
 void request_text(std::wstring description,std::wstring initial,unsigned limit);
 void set_active_window(NativeWindow* window);
 void clear_active_window(NativeWindow* window);
@@ -63,7 +61,7 @@ public:
     struct TextInput {std::wstring text;bool accepted=false;};
     enum class OnlineAction {Status,Host,Join,Leave,Code};
     using OnlineHandler=std::function<std::wstring(OnlineAction,const std::wstring&)>;
-    using Compose=std::function<void(std::uint32_t*)>;
+    using Compose=ScanoutCompose;
     struct Latency {std::uint64_t frames=0,total_us=0,max_us=0;};
 
     NativeWindow(){
@@ -73,6 +71,7 @@ public:
     }
     ~NativeWindow(){
 #ifdef __ANDROID__
+        android_window::stop_presenter();
         android_window::clear_active_window(this);
 #endif
     }
@@ -158,10 +157,5 @@ private:
     std::optional<TextInput> text_result_;
     OnlineHandler online_handler_;
 
-#ifdef __ANDROID__
-    void present_pixels(const std::uint32_t* source,unsigned width,unsigned height){
-        android_window::present(source,width,height);
-    }
-#endif
 };
 }

@@ -47,6 +47,16 @@ std::string install(JNIEnv* env,jobject activity,int fd,const std::filesystem::p
     }
     const auto staging=extracted/(std::string(disc_folder(kind))+".instalando");
     std::filesystem::remove_all(staging);
+    struct StagingGuard{
+        std::filesystem::path staging,progress_file;
+        bool active=true;
+        ~StagingGuard(){
+            if(!active)return;
+            std::error_code ec;
+            std::filesystem::remove_all(staging,ec);
+            std::filesystem::remove(progress_file,ec);
+        }
+    } guard{staging,root/"install_progress.txt"};
     std::uint64_t total=0,done=0;for(const auto& f:image.files())total+=f.size;
     std::ofstream progress(root/"install_progress.txt",std::ios::trunc);progress<<"0 "<<total<<"\n";progress.flush();
     for(const auto& f:image.files()){
@@ -61,27 +71,34 @@ std::string install(JNIEnv* env,jobject activity,int fd,const std::filesystem::p
     // Validate the new candidate even if an old compiled module or ELF exists.
     // Never publish based only on the container magic and approximate size.
     if(!normalize_verified_executable(staged_eboot,staged_eboot)){
-        auto cls=env->GetObjectClass(activity);
-        auto method=env->GetMethodID(cls,"verifyStagedExecutable","(Ljava/lang/String;)Z");
-        auto path=env->NewStringUTF(staged_eboot.c_str());
-        const bool ok=method && path && env->CallBooleanMethod(activity,method,path)==JNI_TRUE;
+        bool ok=false;
+        if(jclass cls=env->GetObjectClass(activity)){
+            jmethodID method=env->GetMethodID(cls,"verifyStagedExecutable","(Ljava/lang/String;)Z");
+            if(method && !env->ExceptionCheck()){
+                if(jstring path=env->NewStringUTF(staged_eboot.c_str())){
+                    if(!env->ExceptionCheck())ok=env->CallBooleanMethod(activity,method,path)==JNI_TRUE;
+                    env->DeleteLocalRef(path);
+                }
+            }
+            env->DeleteLocalRef(cls);
+        }
         if(env->ExceptionCheck())env->ExceptionClear();
         if(!ok || !matches_executable_file(staged_eboot)){
-            std::error_code cleanup;std::filesystem::remove_all(staging,cleanup);
             throw std::runtime_error("No se pudo verificar el programa. Usa tu ISO japonesa limpia ULJM05709 y aplica solo el parche para PSP. Se conserva la instalación anterior.");
         }
     }
     if(const auto problem=describe_disc_problem(staging,kind);!problem.empty()){
-        std::error_code cleanup;std::filesystem::remove_all(staging,cleanup);
         throw std::runtime_error(problem+" La instalación anterior se conserva.");
     }
     // The target may already exist with only the shared snd.cpk (for example
     // after installing the English disc). Rename cannot replace a non-empty
     // directory, so replace the extracted folder; it contains no saves.
     publish(staging,target);
+    guard.active=false;
     // The game always reads the shared sound bank from the Japanese folder.
     ensure_shared_sound(target,extracted);
-    std::filesystem::remove(root/"install_progress.txt");
+    std::error_code rm_ec;
+    std::filesystem::remove(root/"install_progress.txt",rm_ec);
     return disc_language(kind);
 }
 } // namespace

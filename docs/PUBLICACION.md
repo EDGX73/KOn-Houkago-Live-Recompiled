@@ -20,8 +20,8 @@ repositorio privado ──export_public.py──► copia pública ──git pus
   capturas, volcados de texturas ni extracciones.
 - Nada personal: nombre, correo, usuario de Windows o rutas de su perfil.
 - Ningún secreto: tokens, claves privadas.
-- Las notas internas del repositorio privado (`CLAUDE.md` privado,
-  `AGENTS.md`, `CONTEXTO_PARA_CLAUDE.md`...).
+- La guía de trabajo privada (`AGENTS.md`) y la configuración local de los
+  asistentes (`.claude/`). La guía pública procede de `public_overlay/`.
 
 ## Controles (antes de cualquier push)
 

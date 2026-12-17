@@ -2,6 +2,7 @@
 #include "native_gamepad_reports.hpp"
 #include "native_button_map.hpp"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -48,6 +49,8 @@ public:
     void device_changed(WPARAM change,HANDLE device);
     // Game thread: the union of all controllers (XInput polled here).
     PadState read();
+    PadState peek(){return read();}
+    void acknowledge(std::uint32_t){}
     // Last device that was used (pressed a button or moved a stick).
     InputStyle style()const{return style_.load(std::memory_order_relaxed);}
     void note_keyboard(){style_.store(InputStyle::Keyboard,std::memory_order_relaxed);}
@@ -57,7 +60,7 @@ public:
 private:
     struct Device {
         DeviceInfo info;KnownPad known=KnownPad::None;std::vector<std::uint8_t> preparsed;
-        struct Axis {int min=0,max=255;bool present=false;};Axis x,y;int hat_min=0,hat_max=7;bool hat=false;
+        struct Axis {int min=0,max=255,physical_min=0,physical_max=255;bool present=false;};Axis x,y;int hat_min=0,hat_max=7;bool hat=false;
         PadState state;
     };
     GamepadHub()=default;
@@ -90,10 +93,12 @@ inline GamepadHub::Device* GamepadHub::device(HANDLE handle){
         if(HidP_GetCaps(pp,&caps)==HIDP_STATUS_SUCCESS && caps.NumberInputValueCaps){
             std::vector<HIDP_VALUE_CAPS> values(caps.NumberInputValueCaps);USHORT count=caps.NumberInputValueCaps;
             if(HidP_GetValueCaps(HidP_Input,values.data(),&count,pp)==HIDP_STATUS_SUCCESS)for(USHORT n=0;n<count;++n){
-                const auto& v=values[n];if(v.UsagePage!=1)continue;const auto usage=v.IsRange?v.Range.UsageMin:v.NotRange.Usage;
-                if(usage==0x30){d.x={int(v.LogicalMin),int(v.LogicalMax),true};}
-                else if(usage==0x31){d.y={int(v.LogicalMin),int(v.LogicalMax),true};}
-                else if(usage==0x39){d.hat=true;d.hat_min=int(v.LogicalMin);d.hat_max=int(v.LogicalMax);}
+                const auto& v=values[n];if(v.UsagePage!=1)continue;
+                const auto lo=v.IsRange?v.Range.UsageMin:v.NotRange.Usage;
+                const auto hi=v.IsRange?v.Range.UsageMax:v.NotRange.Usage;
+                if(lo<=0x30 && 0x30<=hi){d.x={int(v.LogicalMin),int(v.LogicalMax),int(v.PhysicalMin),int(v.PhysicalMax),true};}
+                if(lo<=0x31 && 0x31<=hi){d.y={int(v.LogicalMin),int(v.LogicalMax),int(v.PhysicalMin),int(v.PhysicalMax),true};}
+                if(lo<=0x39 && 0x39<=hi){d.hat=true;d.hat_min=int(v.LogicalMin);d.hat_max=int(v.LogicalMax);}
             }
         }
     }else d.preparsed.clear();
@@ -109,12 +114,16 @@ inline void GamepadHub::note_activity(InputStyle style,const PadState& before,co
     if(gamepad_detail::active(after) && (after.buttons!=before.buttons || !gamepad_detail::active(before)))style_.store(style,std::memory_order_relaxed);
 }
 inline void GamepadHub::handle_input(HRAWINPUT input){
-    UINT size=0;GetRawInputData(input,RID_INPUT,nullptr,&size,sizeof(RAWINPUTHEADER));if(!size)return;
-    std::vector<std::uint8_t> buffer(size);
-    if(GetRawInputData(input,RID_INPUT,buffer.data(),&size,sizeof(RAWINPUTHEADER))==UINT(-1))return;
+    constexpr std::size_t hid_offset=offsetof(RAWINPUT,data.hid.bRawData);
+    UINT size=0;
+    if(GetRawInputData(input,RID_INPUT,nullptr,&size,sizeof(RAWINPUTHEADER))==UINT(-1) || size<hid_offset)return;
+    std::vector<std::uint64_t> buffer((size+7u)/8u);
+    if(GetRawInputData(input,RID_INPUT,buffer.data(),&size,sizeof(RAWINPUTHEADER))==UINT(-1) || size<hid_offset)return;
     const auto* raw=reinterpret_cast<const RAWINPUT*>(buffer.data());if(raw->header.dwType!=RIM_TYPEHID)return;
     std::lock_guard lock(mutex_);auto* d=device(raw->header.hDevice);if(!d)return;
     const auto reports=raw->data.hid.dwCount,length=raw->data.hid.dwSizeHid;
+    const std::size_t payload_bytes=size-hid_offset;
+    if(!length || static_cast<std::uint64_t>(reports)*length>payload_bytes)return;
     for(DWORD n=0;n<reports;++n){
         const std::span<const std::uint8_t> report(raw->data.hid.bRawData+std::size_t(n)*length,length);
         PadState s;
@@ -126,11 +135,18 @@ inline void GamepadHub::handle_input(HRAWINPUT input){
             auto* data=const_cast<PCHAR>(reinterpret_cast<const char*>(report.data()));
             USAGE usages[64];ULONG count=64;std::vector<unsigned> pressed;
             if(HidP_GetUsages(HidP_Input,HID_USAGE_PAGE_BUTTON,0,usages,&count,pp,data,length)==HIDP_STATUS_SUCCESS)for(ULONG k=0;k<count;++k)pressed.push_back(usages[k]);
-            ULONG x=0,y=0,hat=8;
-            const bool has_x=d->x.present && HidP_GetUsageValue(HidP_Input,1,0,0x30,&x,pp,data,length)==HIDP_STATUS_SUCCESS;
-            const bool has_y=d->y.present && HidP_GetUsageValue(HidP_Input,1,0,0x31,&y,pp,data,length)==HIDP_STATUS_SUCCESS;
-            if(d->hat && HidP_GetUsageValue(HidP_Input,1,0,0x39,&hat,pp,data,length)==HIDP_STATUS_SUCCESS)hat=hat>=ULONG(d->hat_min) && hat<=ULONG(d->hat_max)?hat-d->hat_min:8;
-            s=generic_pad(pressed,hat,has_x?int(x):1,has_y?int(y):1,has_x?d->x.min:0,has_x?d->x.max:2,has_y?d->y.min:0,has_y?d->y.max:2,ButtonMap::instance().generic());
+            auto read_axis=[&](USAGE usage,int logical_min,int& out)->bool{
+                if(logical_min<0){LONG v=0;if(HidP_GetScaledUsageValue(HidP_Input,1,0,usage,&v,pp,data,length)!=HIDP_STATUS_SUCCESS)return false;out=int(v);return true;}
+                ULONG v=0;if(HidP_GetUsageValue(HidP_Input,1,0,usage,&v,pp,data,length)!=HIDP_STATUS_SUCCESS)return false;out=int(v);return true;
+            };
+            int x=1,y=1,hat_raw=0;unsigned hat=8;
+            const bool has_x=d->x.present && read_axis(0x30,d->x.min,x);
+            const bool has_y=d->y.present && read_axis(0x31,d->y.min,y);
+            if(d->hat && read_axis(0x39,d->hat_min,hat_raw))hat=(hat_raw>=d->hat_min && hat_raw<=d->hat_max)?unsigned(hat_raw-d->hat_min):8u;
+            int xmin=0,xmax=2,ymin=0,ymax=2;
+            hid_axis_scale_range(d->x.min,d->x.max,d->x.physical_min,d->x.physical_max,xmin,xmax);
+            hid_axis_scale_range(d->y.min,d->y.max,d->y.physical_min,d->y.physical_max,ymin,ymax);
+            s=generic_pad(pressed,hat,has_x?x:1,has_y?y:1,has_x?xmin:0,has_x?xmax:2,has_y?ymin:0,has_y?ymax:2,ButtonMap::instance().generic());
         }
         if(!s.valid)continue;
         s.buttons=ButtonMap::instance().route(d->info.style,s.buttons); // config/controls.ini
@@ -181,8 +197,34 @@ public:
         d.pending_presses|=state.buttons&~d.state.buttons;
         note_activity(info.style,d.state,state);d.state=state;
     }
-    void remove(std::uint64_t device){std::lock_guard lock(mutex_);devices_.erase(device);}
-    void clear(){std::lock_guard lock(mutex_);devices_.clear();}
+    void remove(std::uint64_t device){
+        std::lock_guard lock(mutex_);
+        const auto it=devices_.find(device);
+        if(it==devices_.end())return;
+        const auto previous=it->second.info.style;
+        devices_.erase(it);
+        if(previous==style()){
+            // A disconnected controller must not leave Xbox prompts on top
+            // of the restored touch buttons. Keep any other active device.
+            auto next=default_input_style;
+            for(const auto& [id,d]:devices_)if(d.state.valid && gamepad_detail::active(d.state))next=d.info.style;
+            style_.store(next,std::memory_order_relaxed);
+        }
+    }
+    void clear(){std::lock_guard lock(mutex_);devices_.clear();style_.store(default_input_style,std::memory_order_relaxed);}
+    PadState peek(){
+        PadState combined;std::lock_guard lock(mutex_);
+        for(auto& [id,d]:devices_){
+            if(d.state.valid){combined.buttons|=d.state.buttons;if(d.state.x<64 || d.state.x>192)combined.x=d.state.x;if(d.state.y<64 || d.state.y>192)combined.y=d.state.y;}
+            combined.buttons|=d.pending_presses;
+        }
+        combined.valid=true;return combined;
+    }
+    void acknowledge(std::uint32_t delivered){
+        if(!delivered)return;
+        std::lock_guard lock(mutex_);
+        for(auto& [id,d]:devices_)d.pending_presses&=~delivered;
+    }
     PadState read(){
         PadState combined;std::lock_guard lock(mutex_);
         for(auto& [id,d]:devices_){
@@ -201,7 +243,7 @@ private:
     void note_activity(InputStyle style,const PadState& before,const PadState& after){
         if(gamepad_detail::active(after) && (after.buttons!=before.buttons || !gamepad_detail::active(before)))style_.store(style,std::memory_order_relaxed);
     }
-    std::mutex mutex_;std::map<std::uint64_t,Device> devices_;std::atomic<InputStyle> style_{InputStyle::Keyboard};
+    std::mutex mutex_;std::map<std::uint64_t,Device> devices_;std::atomic<InputStyle> style_{default_input_style};
 };
 #endif
 }

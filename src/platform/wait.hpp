@@ -48,7 +48,7 @@ public:
         const timespec due{static_cast<time_t>(due_ns/1000000000u),static_cast<long>(due_ns%1000000000u)};
         int result;  // absolute deadline: an interrupted wait resumes without drifting
         while((result=clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&due,nullptr))==EINTR){}
-        if(result)fail("Wait for native scheduler timer");
+        if(result)fail("Wait for native scheduler timer",result);
 #endif
     }
 private:
@@ -57,7 +57,7 @@ private:
     [[noreturn]]static void fail(const char* operation){throw std::runtime_error(std::string(operation)+" Windows error="+std::to_string(GetLastError()));}
 #else
     bool high_resolution_=true;
-    [[noreturn]]static void fail(const char* operation){throw std::runtime_error(std::string(operation)+" errno="+std::to_string(errno));}
+    [[noreturn]]static void fail(const char* operation,int code=errno){throw std::runtime_error(std::string(operation)+" errno="+std::to_string(code));}
 #endif
 };
 }

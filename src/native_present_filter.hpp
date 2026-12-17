@@ -3,13 +3,34 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 
 namespace kon {
+// A tightly packed BGRA target by default. Android can also compose straight
+// into a padded RGBA window buffer without an intermediate full-frame copy.
+struct ScanoutTarget {
+    std::uint32_t* pixels;
+    unsigned stride;
+    bool rgba;
+    ScanoutTarget(std::uint32_t* data,unsigned pitch=0,bool swap=false):pixels(data),stride(pitch),rgba(swap){}
+    static constexpr std::uint32_t swap_rb(std::uint32_t p){
+        return (p&0xff00ff00u)|((p&0xffu)<<16u)|((p>>16u)&0xffu);
+    }
+    void copy_row(std::uint32_t* out,const std::uint32_t* in,unsigned count)const{
+        if(!rgba)std::memcpy(out,in,std::size_t(count)*sizeof(*out));
+        else for(unsigned x=0;x<count;++x)out[x]=swap_rb(in[x]);
+    }
+};
+using ScanoutCompose=std::function<void(ScanoutTarget)>;
+
 // Lightweight fallback for an original-resolution scanout (CPU or 1x).
 // Reconstruct only diagonal corners with two agreeing neighbours. A thin
 // horizontal/vertical glyph, a lone dot and a flat fill are left untouched.
-inline void enlarge_scanout_2x(const std::uint32_t* src,unsigned w,unsigned h,std::uint32_t* dst){
+inline void enlarge_scanout_2x(const std::uint32_t* src,unsigned w,unsigned h,std::uint32_t* dst,unsigned pitch=0){
     if(!src || !dst || !w || !h)return;
+    if(!pitch)pitch=w*2u;
+    if(pitch<w*2u)return;
     const auto mean=[](std::uint32_t a,std::uint32_t b){
         return (a&b)+(((a^b)&0xfefefefeu)>>1);
     };
@@ -20,8 +41,8 @@ inline void enlarge_scanout_2x(const std::uint32_t* src,unsigned w,unsigned h,st
         const auto* row=src+std::size_t(y)*w;
         const auto* above=y?row-w:row;
         const auto* below=y+1<h?row+w:row;
-        auto* top=dst+std::size_t(y)*4*w;
-        auto* bottom=top+2*w;
+        auto* top=dst+std::size_t(y)*2*pitch;
+        auto* bottom=top+pitch;
         for(unsigned x=0;x<w;++x){
             const auto m=row[x],n=above[x],s=below[x],l=row[x?x-1:x],r=row[x+1<w?x+1:x];
             const unsigned k=x*2;

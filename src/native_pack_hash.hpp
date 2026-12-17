@@ -48,14 +48,16 @@ inline u64 hash64(Bytes bytes,u64 seed=0xBACD7814u){
 }
 inline u32 data_hash(Bytes src,unsigned width,unsigned height,unsigned stride,unsigned bits,bool reduced){
     const auto divisor=reduced?16u:8u;
-    if(!width || !height || !bits)return 0;
+    if(!width || !height || !stride || (bits!=4 && bits!=8 && bits!=16 && bits!=32))return 0;
     if(stride<=width){
-        const auto n=((height-1)*stride+width)*bits/divisor;
+        const auto pixels=u64(height-1)*stride+width;
+        if(pixels>UINT64_MAX/bits)return 0;
+        const auto n=pixels*bits/divisor;
         if(!n || n>src.size())return 0;
         return u32(hash64(src.first(n)));
     }
-    const auto row=width*bits/divisor,pitch=stride*bits/8;
-    if(!row || (height-1)*pitch+row>src.size())return 0;
+    const auto row=u64(width)*bits/divisor,pitch=u64(stride)*bits/8;
+    if(!row || !pitch || row>src.size() || height-1>(src.size()-row)/pitch)return 0;
     u32 result=0;
     for(unsigned y=0;y<height;++y)result=(11*result)^u32(hash64(src.subspan(y*pitch,row)));
     return result;

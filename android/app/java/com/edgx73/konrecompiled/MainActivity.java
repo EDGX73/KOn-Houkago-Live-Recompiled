@@ -25,12 +25,8 @@ import android.widget.TextView;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -108,6 +104,16 @@ public final class MainActivity extends Activity {
         }
         readInstalledVersion();
         gameRoot = new File(getFilesDir(), "root");
+        try {
+            SaveArchive.recover(gameRoot);
+            GamePack.installBundled(gameRoot, getAssets()::open, GamePack.supportedAbi(Build.SUPPORTED_ABIS));
+            TexturePack.recover(gameRoot);
+        } catch (IOException error) {
+            android.widget.Toast.makeText(this, getString(R.string.status_error, describe(error)),
+                    android.widget.Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
         prepareGameRoot();
         setContentView(buildUi());
         handleIntentAction(getIntent());
@@ -123,6 +129,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing()) return;
         refreshBuildState();
         if (buildRunning) {
             startBuildPolling();
@@ -598,7 +605,8 @@ public final class MainActivity extends Activity {
         setStatus(R.string.status_exporting);
         new Thread(() -> {
             try {
-                final int files = SaveArchive.exportTo(this, uri);
+                final int files = SaveArchive.exportDocument(gameRoot, getCacheDir(),
+                        () -> getContentResolver().openOutputStream(uri, "wt"));
                 ui(() -> {
                     setBusy(false);
                     setStatus(getString(R.string.status_export_done, files));
@@ -617,8 +625,9 @@ public final class MainActivity extends Activity {
         setBusy(true);
         setStatus(R.string.status_importing);
         new Thread(() -> {
-            try {
-                final SaveArchive.ImportResult result = SaveArchive.importFrom(this, uri);
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("No se pudo abrir la copia de seguridad.");
+                final SaveArchive.ImportResult result = SaveArchive.importFrom(gameRoot, getCacheDir(), input);
                 ui(() -> {
                     setBusy(false);
                     setStatus(getString(R.string.status_import_done, result.files,
@@ -668,36 +677,8 @@ public final class MainActivity extends Activity {
     private void prepareGameRoot() {
         new File(gameRoot, "config").mkdirs();
         new File(gameRoot, "userdata/ms0").mkdirs();
-        final File executables = new File(gameRoot, "analysis/executables");
-        executables.mkdirs();
-        final File elf = new File(executables, "pkon.elf");
-        if (!elf.isFile()) {
-            try (InputStream in = getAssets().open("pkon.elf");
-                 OutputStream out = new FileOutputStream(elf)) {
-                final byte[] buffer = new byte[1 << 20];
-                int read;
-                while ((read = in.read(buffer)) > 0) {
-                    out.write(buffer, 0, read);
-                }
-            } catch (IOException ignored) {
-                // Public APK: the module and the executable arrive in game.kon.
-            }
-        }
-        final File modules = new File(gameRoot, "modules");
-        modules.mkdirs();
-        final File module = new File(modules, "libkon_game.so");
-        if (!module.isFile()) {
-            try (InputStream in = getAssets().open("libkon_game.so");
-                 OutputStream out = new FileOutputStream(module)) {
-                final byte[] buffer = new byte[1 << 20];
-                int read;
-                while ((read = in.read(buffer)) > 0) {
-                    out.write(buffer, 0, read);
-                }
-            } catch (IOException ignored) {
-                // Public APK: the module arrives in game.kon.
-            }
-        }
+        new File(gameRoot, "analysis/executables").mkdirs();
+        new File(gameRoot, "modules").mkdirs();
     }
 
     private boolean elfInstalled() {
@@ -852,18 +833,8 @@ public final class MainActivity extends Activity {
         if (elfHash != null && stamp == elfHashStamp) {
             return elfHash;
         }
-        try (InputStream in = new FileInputStream(elf)) {
-            final MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            final byte[] buffer = new byte[1 << 20];
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                digest.update(buffer, 0, read);
-            }
-            final StringBuilder text = new StringBuilder();
-            for (byte value : digest.digest()) {
-                text.append(String.format(Locale.ROOT, "%02x", value & 0xFF));
-            }
-            elfHash = text.toString();
+        try {
+            elfHash = TuCache.sha256(elf);
             elfHashStamp = stamp;
             return elfHash;
         } catch (Exception error) {
@@ -1069,8 +1040,10 @@ public final class MainActivity extends Activity {
         setBusy(true);
         setStatus(R.string.game_pack_importing);
         new Thread(() -> {
-            try {
-                final int files = GamePack.importFrom(this, uri, gameRoot);
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("No se pudo abrir el paquete de juego.");
+                final String abi = GamePack.supportedAbi(Build.SUPPORTED_ABIS);
+                final int files = GamePack.importFrom(input, gameRoot, abi);
                 ui(() -> {
                     setBusy(false);
                     setStatus(getString(R.string.game_pack_done, files));

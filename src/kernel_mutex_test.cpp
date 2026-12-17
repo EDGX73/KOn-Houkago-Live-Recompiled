@@ -18,6 +18,7 @@ int main(){try{
     check(m.release(6,2,4)==0 && m.objects.at(6).owner==-1,"Recursive final release");
     check(m.create(7,"overflow",0x200,std::numeric_limits<std::int32_t>::max(),2)==0,"Max count");
     check(m.acquire(7,2,1).error==0x800201C6u,"Overflow rejected");
+    check(m.acquire(7,3,1).blocked && m.acquire(7,3,1).error==0,"Foreign waiter at max count must block instead of overflowing");
     check(m.acquire(8,2,1).error==0x800201C3u,"Unknown mutex");
     check(m.create(8,"invalid",0,2,2)==0x800201BDu,"Nonrecursive initial count");
     std::cout<<"PASS: ownership, contention, recursion and count errors\n";return 0;

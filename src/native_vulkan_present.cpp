@@ -57,7 +57,7 @@ struct NativeVulkanPresenter::Impl {
             if(pass==0 && (preferred.empty() || preferred.find(properties.deviceName)==std::string::npos))continue;
             unsigned families=0;vkGetPhysicalDeviceQueueFamilyProperties(candidate,&families,nullptr);std::vector<VkQueueFamilyProperties> list(families);vkGetPhysicalDeviceQueueFamilyProperties(candidate,&families,list.data());
             for(unsigned n=0;n<families;++n){VkBool32 supported=VK_FALSE;vkGetPhysicalDeviceSurfaceSupportKHR(candidate,n,surface,&supported);
-                if(supported && (list[n].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT))){physical=candidate;family=n;name=properties.deviceName;best=int(n);break;}}
+                if(supported && (list[n].queueFlags&VK_QUEUE_GRAPHICS_BIT)){physical=candidate;family=n;name=properties.deviceName;best=int(n);break;}}
             if(physical)break;
         }
         if(!physical || best<0)throw std::runtime_error("No Vulkan adapter can present to the game window");
@@ -91,7 +91,7 @@ struct NativeVulkanPresenter::Impl {
             if(vkDeviceWaitIdle)vkDeviceWaitIdle(device);
             destroy_source();destroy_swapchain(swapchain);
             if(acquired)vkDestroySemaphore(device,acquired,nullptr);if(fence)vkDestroyFence(device,fence,nullptr);if(pool)vkDestroyCommandPool(device,pool,nullptr);
-            vkDestroyDevice(device,nullptr);
+            if(vkDestroyDevice)vkDestroyDevice(device,nullptr);
         }
         if(surface && vkDestroySurfaceKHR)vkDestroySurfaceKHR(instance,surface,nullptr);
         if(instance && vkDestroyInstance)vkDestroyInstance(instance,nullptr);

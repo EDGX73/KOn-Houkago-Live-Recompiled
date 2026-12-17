@@ -11,7 +11,6 @@
 #include "native_gpu_raster_shader.hpp"
 #include <algorithm>
 #include <atomic>
-#include <thread>
 #include <optional>
 #include <unordered_map>
 #include <cmath>
@@ -37,34 +36,41 @@ void checked(VkResult result,const char* operation){
 struct NativeVulkanClear::Impl {
     // Storage is persistent, but host data is copied before every submission:
     // compiled game code can write VRAM directly between native draw calls.
-    // Two batch slots of kSlotWords, then the persistent texture region.
-    // Two allocations (mapped upload and device-local raster) share this
-    // layout. Keep the 4x planes in Storage1 but halve the mobile texture pool.
-    static constexpr unsigned kSlotWords=8u*1024u*1024u,kTextureBase=2u*kSlotWords;
+    // The device-local buffer ends at the planes. The presentation kernel
+    // writes directly to a separate range of the coherent host buffer.
+    using Layout=vulkan_storage::Layout;
 #ifdef __ANDROID__
-    static constexpr unsigned kTextureWords=16u*1024u*1024u;
+    static constexpr Layout layout{true};
 #else
-    static constexpr unsigned kTextureWords=32u*1024u*1024u;
+    static constexpr Layout layout{false};
 #endif
-    // Internal resolution planes (color or depth of a displayed buffer at up
-    // to 4x, 512x272 original words) after the textures; mirrored on the host.
-    static constexpr unsigned kMaxScale=4,kPlaneWords=512u*kMaxScale*272u*kMaxScale,kPlanes=4,kPlaneBase=kTextureBase+kTextureWords;
-    // Each plane's samples as presentable BGRA follow (converted on the GPU),
-    // twice: a batch fills one image while the window may still copy the other.
-    // Three presentable images per plane: one shown, one possibly still being
-    // copied by the window, one free to fill (no wait for the window).
-    static constexpr unsigned kImages=3;
-    static constexpr unsigned kBgraBase=kPlaneBase+kPlanes*kPlaneWords,capacity=kBgraBase+kImages*kPlanes*kPlaneWords;
-    static unsigned bgra_base(unsigned plane,unsigned image){return kBgraBase+(plane*kImages+image)*kPlaneWords;}
-    struct Plane {std::uint32_t key=0;unsigned stride=0,width=0,rows=0,shown=0;std::vector<std::uint32_t> snapshot;std::uint64_t used=0;bool valid=false;};
-    std::array<Plane,kPlanes> planes{};std::array<std::atomic<int>,kImages*kPlanes> plane_readers{};std::uint64_t plane_clock=0;unsigned scale=1; // readers: presentations still copying a plane's samples
+    static constexpr unsigned kSlotWords=Layout::slot_words,kTextureBase=Layout::texture_base,kTextureWords=layout.texture_words;
+    static constexpr unsigned kMaxScale=Layout::max_scale,kPlaneWords=Layout::plane_words,kPlanes=Layout::planes,kPlaneBase=layout.plane_base;
+    static constexpr unsigned kImages=Layout::images,kBgraBase=layout.raster_words,capacity=layout.host_words;
+    static constexpr unsigned kBindings=3;
+    struct Plane {std::uint32_t key=0;unsigned stride=0,width=0,rows=0,shown=kImages;std::vector<std::uint32_t> snapshot;std::uint64_t used=0;bool valid=false;};
+    std::array<Plane,kPlanes> planes{};std::array<std::atomic<int>,kImages> plane_readers{};std::uint64_t plane_clock=0;unsigned scale=1;
+    unsigned free_image()const{
+        // Never time out and overwrite a deferred presentation. If all slots
+        // are held, this batch can still publish its original framebuffer.
+        std::array<bool,kImages> reserved{};
+        for(const auto& plane:planes)if(plane.valid && plane.shown<kImages)reserved[plane.shown]=true;
+        if(batch_inflight && flight.color_plane>=0 && flight.image<kImages)reserved[flight.image]=true;
+        for(unsigned i=0;i<kImages;++i)if(!reserved[i] && !plane_readers[i].load(std::memory_order_acquire))return i;
+        return kImages;
+    }
     std::array<std::atomic<std::uint32_t>,2> display_addresses{};std::atomic<unsigned> display_next{0};
     static unsigned plane_base(unsigned plane){return kPlaneBase+plane*kPlaneWords;}
     bool displayed(std::uint32_t address)const{const auto a=address&0x1FFFFFF0u;for(const auto& d:display_addresses)if((d.load(std::memory_order_relaxed)&0x1FFFFFF0u)==a && a)return true;return false;}
     unsigned acquire_plane(std::uint32_t key,unsigned stride){
         for(unsigned n=0;n<kPlanes;++n)if(planes[n].key==key && planes[n].stride==stride){planes[n].used=++plane_clock;return n;}
-        unsigned oldest=0;for(unsigned n=1;n<kPlanes;++n)if(planes[n].used<planes[oldest].used)oldest=n;
-        auto& p=planes[oldest];p.key=key;p.stride=stride;p.width=p.rows=0;p.snapshot.clear();p.valid=false;p.used=++plane_clock;return oldest;
+        int oldest=-1;
+        for(unsigned n=0;n<kPlanes;++n){
+            if(batch_inflight && (int(n)==flight.color_plane || int(n)==flight.depth_plane))continue;
+            if(oldest<0 || planes[n].used<planes[unsigned(oldest)].used)oldest=int(n);
+        }
+        const unsigned chosen=oldest>=0?unsigned(oldest):0u;
+        auto& p=planes[chosen];p.key=key;p.stride=stride;p.width=p.rows=0;p.shown=kImages;p.snapshot.clear();p.valid=false;p.used=++plane_clock;return chosen;
     }
     platform::DynamicLibrary loader;
     VkInstance instance=nullptr;VkDevice device=nullptr;VkQueue queue=nullptr;
@@ -322,7 +328,7 @@ struct NativeVulkanClear::Impl {
         const bool allocation_ok=max_allocation==0u || max_allocation>=std::uint64_t(capacity)*4u;
         const bool fits=host_aligned && allocation_ok
             && limits.maxStorageBufferRange>=kon::vulkan_storage::kChunkBytes
-            && limits.maxPerStageDescriptorStorageBuffers>=4u
+            && limits.maxPerStageDescriptorStorageBuffers>=kBindings
             && limits.maxComputeWorkGroupInvocations>=64u
             && limits.maxComputeWorkGroupSize[0]>=64u
             && limits.maxComputeWorkGroupCount[0]>=(1024u*1024u+63u)/64u
@@ -330,12 +336,12 @@ struct NativeVulkanClear::Impl {
         std::cout<<"native_vulkan_limits fit="<<(fits?1:0)<<" instance_api="<<VK_VERSION_MAJOR(instance_api)<<"."<<VK_VERSION_MINOR(instance_api)<<" device_api="<<VK_VERSION_MAJOR(selected_properties.apiVersion)<<"."<<VK_VERSION_MINOR(selected_properties.apiVersion)
                  <<" storage_bytes="<<std::uint64_t(capacity)*4u<<" chunk_bytes="<<kon::vulkan_storage::kChunkBytes
                  <<" maxStorageBufferRange="<<limits.maxStorageBufferRange
-                 <<" storage_buffers=4 maxPerStageDescriptorStorageBuffers="<<limits.maxPerStageDescriptorStorageBuffers
+                 <<" storage_buffers="<<kBindings<<" maxPerStageDescriptorStorageBuffers="<<limits.maxPerStageDescriptorStorageBuffers
                  <<" host_offset="<<host_offset<<" minStorageBufferOffsetAlignment="<<limits.minStorageBufferOffsetAlignment<<" host_aligned="<<(host_aligned?1:0)
                  <<" maxMemoryAllocationSize="<<max_allocation<<" allocation_source="<<allocation_source<<" allocation_ok="<<(allocation_ok?1:0)
                  <<" maxComputeWorkGroupInvocations="<<limits.maxComputeWorkGroupInvocations<<" maxComputeWorkGroupSize0="<<limits.maxComputeWorkGroupSize[0]
                  <<" maxComputeWorkGroupCount0="<<limits.maxComputeWorkGroupCount[0]<<" maxPushConstantsSize="<<limits.maxPushConstantsSize<<'\n'<<std::flush;
-        if(!fits)throw std::runtime_error("Vulkan adapter cannot support bounded clear kernel: chunk "+std::to_string(kon::vulkan_storage::kChunkBytes)+" B maxStorageBufferRange "+std::to_string(limits.maxStorageBufferRange)+", storage buffers 4 max "+std::to_string(limits.maxPerStageDescriptorStorageBuffers)+", host offset "+std::to_string(host_offset)+" alignment "+std::to_string(limits.minStorageBufferOffsetAlignment)+", maxMemoryAllocationSize "+std::to_string(max_allocation)+" ("+allocation_source+"), storage "+std::to_string(std::uint64_t(capacity)*4u)+" B");
+        if(!fits)throw std::runtime_error("Vulkan adapter cannot support bounded clear kernel: chunk "+std::to_string(kon::vulkan_storage::kChunkBytes)+" B maxStorageBufferRange "+std::to_string(limits.maxStorageBufferRange)+", storage buffers "+std::to_string(kBindings)+" max "+std::to_string(limits.maxPerStageDescriptorStorageBuffers)+", host offset "+std::to_string(host_offset)+" alignment "+std::to_string(limits.minStorageBufferOffsetAlignment)+", maxMemoryAllocationSize "+std::to_string(max_allocation)+" ("+allocation_source+"), storage "+std::to_string(std::uint64_t(capacity)*4u)+" B");
         name=selected_properties.deviceName;timestamp_period=selected_properties.limits.timestampPeriod;
         const float priority=1;VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};queue_info.queueFamilyIndex=queue_family;queue_info.queueCount=1;queue_info.pQueuePriorities=&priority;
         VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};device_info.queueCreateInfoCount=1;device_info.pQueueCreateInfos=&queue_info;
@@ -410,6 +416,7 @@ struct NativeVulkanClear::Impl {
             raster_buffer=buffer;
             chosen_gpu_type=memory_type;
         }else{
+            buffer_info.size=VkDeviceSize(layout.raster_words)*4u;
             checked(vkCreateBuffer(device,&buffer_info,nullptr,&raster_buffer),"Create device-local raster storage");
             VkMemoryRequirements gpu_requirements{};vkGetBufferMemoryRequirements(device,raster_buffer,&gpu_requirements);
             // Prefer pure DEVICE_LOCAL (without HOST_VISIBLE) so the GPU uses full device caching.
@@ -438,9 +445,10 @@ struct NativeVulkanClear::Impl {
             uma_shared?1:0,memory_type,allocation_flags,chosen_gpu_type,
             chosen_gpu_type<memory_properties.memoryTypeCount?memory_properties.memoryTypes[chosen_gpu_type].propertyFlags:0u);
 #endif
-        // Three working-storage chunks plus the host-visible scanout buffer.
-        std::array<VkDescriptorSetLayoutBinding,4> bindings{};for(unsigned n=0;n<4;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
-        VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor_info.bindingCount=4;descriptor_info.pBindings=bindings.data();
+        std::cout<<"native_vulkan_storage host_bytes="<<VkDeviceSize(capacity)*4u
+                 <<" device_bytes="<<(uma_shared?0:VkDeviceSize(layout.raster_words)*4u)<<" images="<<kImages<<'\n';
+        std::array<VkDescriptorSetLayoutBinding,kBindings> bindings{};for(unsigned n=0;n<kBindings;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
+        VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor_info.bindingCount=kBindings;descriptor_info.pBindings=bindings.data();
         checked(vkCreateDescriptorSetLayout(device,&descriptor_info,nullptr,&descriptor_layout),"Create clear binding layout");
         VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,48};VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout_info.setLayoutCount=1;layout_info.pSetLayouts=&descriptor_layout;layout_info.pushConstantRangeCount=1;layout_info.pPushConstantRanges=&push;
         checked(vkCreatePipelineLayout(device,&layout_info,nullptr,&pipeline_layout),"Create clear parameter layout");
@@ -461,16 +469,13 @@ struct NativeVulkanClear::Impl {
         VkDescriptorSetAllocateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};set_info.descriptorPool=descriptor_pool;set_info.descriptorSetCount=1;set_info.pSetLayouts=&descriptor_layout;
         checked(vkAllocateDescriptorSets(device,&set_info,&descriptor_set),"Allocate persistent clear descriptor");
         const auto bind=[&](VkDescriptorSet set,VkBuffer working){
-            // Three ranges of the same working buffer (each <= maxStorageBufferRange, the
-            // shader indexes the chunk) plus the host-visible copy from its BGRA base.
-            const std::array<VkDescriptorBufferInfo,4> buffers{{
-                {working,VkDeviceSize(kon::vulkan_storage::kChunkBytes)*0u,VkDeviceSize(kon::vulkan_storage::chunk_words(capacity,0))*4u},
-                {working,VkDeviceSize(kon::vulkan_storage::kChunkBytes)*1u,VkDeviceSize(kon::vulkan_storage::chunk_words(capacity,1))*4u},
-                {working,VkDeviceSize(kon::vulkan_storage::kChunkBytes)*2u,VkDeviceSize(kon::vulkan_storage::chunk_words(capacity,2))*4u},
-                {buffer,VkDeviceSize(kBgraBase)*4u,VkDeviceSize(3u*kPlanes*kPlaneWords)*4u}}};
-            std::array<VkWriteDescriptorSet,4> writes{};
-            for(unsigned n=0;n<4;++n){writes[n]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[n].dstSet=set;writes[n].dstBinding=n;writes[n].descriptorCount=1;writes[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[n].pBufferInfo=&buffers[n];}
-            vkUpdateDescriptorSets(device,4,writes.data(),0,nullptr);
+            const std::array<VkDescriptorBufferInfo,kBindings> buffers{{
+                {working,0,vulkan_storage::kChunkBytes},
+                {working,vulkan_storage::kChunkBytes,VkDeviceSize(vulkan_storage::chunk_words(layout.raster_words,1))*4u},
+                {buffer,VkDeviceSize(kBgraBase)*4u,VkDeviceSize(Layout::scanout_words)*4u}}};
+            std::array<VkWriteDescriptorSet,kBindings> writes{};
+            for(unsigned n=0;n<kBindings;++n){writes[n]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[n].dstSet=set;writes[n].dstBinding=n;writes[n].descriptorCount=1;writes[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[n].pBufferInfo=&buffers[n];}
+            vkUpdateDescriptorSets(device,kBindings,writes.data(),0,nullptr);
         };
         bind(descriptor_set,buffer);
         checked(vkAllocateDescriptorSets(device,&set_info,&raster_set),"Allocate raster descriptor");
@@ -496,7 +501,7 @@ struct NativeVulkanClear::Impl {
         }
     }
     void clear(std::span<std::uint32_t> pixels,unsigned stride,std::span<const NativeGpuClearRectangle> rectangles){
-        if(pixels.empty() || pixels.size()>capacity || !stride || stride>2044u)throw std::runtime_error("Invalid GPU clear storage range");
+        if(pixels.empty() || pixels.size()>vulkan_storage::kChunkWords || !stride || stride>2044u)throw std::runtime_error("Invalid GPU clear storage range");
         for(const auto& r:rectangles){
             if(r.left>r.right || r.top>r.bottom || r.right>stride || r.bottom>1024u || (r.left<r.right && r.top<r.bottom && (static_cast<std::uint64_t>(r.bottom-1u)*stride+r.right)>pixels.size()))throw std::runtime_error("GPU clear rectangle exceeds validated storage");
         }
@@ -528,7 +533,7 @@ struct NativeVulkanClear::Impl {
         checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait persistent GPU clear completion");account(times.wait_ns);
         std::memcpy(pixels.data(),mapped,bytes);account(times.download_ns);++completed;
         if(query_pool){
-            std::array<std::uint64_t,2> values{};checked(vkGetQueryPoolResults(device,query_pool,0,2,sizeof(values),values.data(),sizeof(std::uint64_t),VK_QUERY_RESULT_64_BIT),"Read completed GPU timestamp queries");
+            std::array<std::uint64_t,2> values{};checked(vkGetQueryPoolResults(device,query_pool,0,2,sizeof(values),values.data(),sizeof(std::uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT),"Read completed GPU timestamp queries");
             const auto wrap=timestamp_bits==64?~std::uint64_t{}:((std::uint64_t{1}<<timestamp_bits)-1u);
             times.gpu_elapsed_ns+=static_cast<std::uint64_t>(static_cast<double>((values[1]-values[0])&wrap)*timestamp_period);++times.timestamp_samples;
         }
@@ -600,10 +605,9 @@ struct NativeVulkanClear::Impl {
     }
     // Internal resolution: planes this batch shades at `scale` and the
     // original rectangles whose words changed since the plane's last batch
-    // (written by the guest or the CPU renderer): they are copied, enlarged,
-    // into the plane (on the GPU, and into its host mirror here) first.
-    struct HiresPlan {int color=-1,depth=-1;unsigned rows=0,image=0;std::vector<std::array<unsigned,4>> color_rects,depth_rects;};
-    void sync_plane(unsigned index,const std::uint32_t* original,unsigned count,std::vector<std::array<unsigned,4>>& rects,bool mirror){
+    // (written by the guest or the CPU renderer). The GPU expands them first.
+    struct HiresPlan {int color=-1,depth=-1;unsigned rows=0,image=kImages;std::vector<std::array<unsigned,4>> color_rects,depth_rects;};
+    void sync_plane(unsigned index,const std::uint32_t* original,unsigned count,std::vector<std::array<unsigned,4>>& rects){
         auto& plane=planes[index];const unsigned stride=plane.stride;if(!count || !stride)return;
         const unsigned rows=std::min(272u,(count+stride-1)/stride),width=std::min(stride,count-(rows-1)*stride);
         if(!plane.valid || plane.width!=width || plane.rows!=rows || plane.snapshot.size()<std::size_t(rows-1)*stride+width)rects.push_back({0,0,width,rows});
@@ -611,22 +615,15 @@ struct NativeVulkanClear::Impl {
             // Unchanged 16-row bands (most of them) cost one bulk comparison.
             static const bool no_band=std::getenv("KON_NO_BAND_CMP")!=nullptr;
             if(!no_band){const std::size_t first=std::size_t(ty)*stride,last=std::size_t(std::min(rows,ty+16)-1)*stride+width;
-             if(std::memcmp(original+first,plane.snapshot.data()+first,(last-first)*4u)==0)continue;}
+             if(bytes_equal(original+first,plane.snapshot.data()+first,(last-first)*4u))continue;}
             for(unsigned tx=0;tx<width+16;tx+=16){
                 bool dirty=false;
-                if(tx<width){const unsigned w=std::min(16u,width-tx)*4u;for(unsigned y=ty;y<std::min(rows,ty+16) && !dirty;++y)dirty=std::memcmp(original+std::size_t(y)*stride+tx,plane.snapshot.data()+std::size_t(y)*stride+tx,w)!=0;}
+                if(tx<width){const unsigned w=std::min(16u,width-tx)*4u;for(unsigned y=ty;y<std::min(rows,ty+16) && !dirty;++y)dirty=!bytes_equal(original+std::size_t(y)*stride+tx,plane.snapshot.data()+std::size_t(y)*stride+tx,w);}
                 if(dirty && run==~0u)run=tx;
                 if(!dirty && run!=~0u){rects.push_back({run,ty,std::min(tx,width),std::min(rows,ty+16)});run=~0u;}
             }
         }
         plane.width=width;plane.rows=rows;
-        if(!mirror)return;
-        auto* out=static_cast<std::uint32_t*>(mapped)+plane_base(index);const unsigned n=scale,wide=stride*n;
-        for(const auto& r:rects)for(unsigned y=r[1];y<r[3];++y){
-            auto* row=out+std::size_t(y)*n*wide;
-            for(unsigned x=r[0];x<r[2];++x){const auto v=original[std::size_t(y)*stride+x];for(unsigned i=0;i<n;++i)row[x*n+i]=v;}
-            for(unsigned i=1;i<n;++i)std::memcpy(row+std::size_t(i)*wide+r[0]*n,row+r[0]*n,std::size_t(r[2]-r[0])*n*4u);
-        }
     }
     // The plan in two parts: color (planes, image, color changes) and depth
     // changes; the color part can run before the batch in flight is collected.
@@ -634,7 +631,7 @@ struct NativeVulkanClear::Impl {
     void plan_depth(HiresPlan& plan){
         if(plan.color<0 || !batch_depths)return;
         const auto t2=std::chrono::steady_clock::now();
-        sync_plane(unsigned(plan.depth),static_cast<std::uint32_t*>(mapped)+batch_depth,batch_depths,plan.depth_rects,false);
+        sync_plane(unsigned(plan.depth),static_cast<std::uint32_t*>(mapped)+batch_depth,batch_depths,plan.depth_rects);
         plan_split_ns[2]+=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t2).count());plan_split_ns[3]+=plan.depth_rects.size();
     }
     void plan_color(HiresPlan& plan){
@@ -642,14 +639,10 @@ struct NativeVulkanClear::Impl {
         if(scale<2 || !displayed(bp[28]) || !stride || stride>512 || zstride>512)return;
         auto* words=static_cast<std::uint32_t*>(mapped);
         plan.color=int(acquire_plane(bp[28]&0x1FFFFFF0u,stride));plan.depth=int(acquire_plane(0x80000000u|(bp[29]&0x1FFFFFF0u),zstride));
-        // This batch will overwrite the plane's presentable samples: wait for a
-        // presentation still copying them (bounded: a hidden window may never paint).
         const auto t0=std::chrono::steady_clock::now();
-        {const unsigned shown=planes[unsigned(plan.color)].shown,base=unsigned(plan.color)*kImages,next=(shown+1u)%kImages,other=(shown+2u)%kImages;
-         plan.image=plane_readers[base+next].load()>0 && plane_readers[base+other].load()==0?other:next;
-         for(unsigned spins=0;plane_readers[base+plan.image].load()>0 && spins<2000;++spins)std::this_thread::sleep_for(std::chrono::microseconds(50));}
+        plan.image=free_image();
         const auto t1=std::chrono::steady_clock::now();
-        sync_plane(unsigned(plan.color),words+batch_color,batch_colors,plan.color_rects,false);
+        sync_plane(unsigned(plan.color),words+batch_color,batch_colors,plan.color_rects);
         plan_split_ns[0]+=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t1-t0).count());plan_split_ns[1]+=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t1).count());plan_split_ns[3]+=plan.color_rects.size();
         plan.rows=planes[unsigned(plan.color)].rows;
     }
@@ -666,8 +659,9 @@ struct NativeVulkanClear::Impl {
         const auto& bp=batch_parameters;
         if(flight.color_plane<0 && flight.depth_plane<0)return true;
         const std::uint32_t color_key=bp[28]&0x1FFFFFF0u,depth_key=0x80000000u|(bp[29]&0x1FFFFFF0u);
+        const unsigned zstride=bp[8]?bp[8]:bp[7];
         if(flight.color_plane>=0 && (planes[unsigned(flight.color_plane)].key==color_key || planes[unsigned(flight.color_plane)].key==depth_key))return false;
-        if(flight.depth_plane>=0 && planes[unsigned(flight.depth_plane)].key==color_key)return false; // depth changes are planned after the collect
+        if(flight.depth_plane>=0 && (planes[unsigned(flight.depth_plane)].key==color_key || (planes[unsigned(flight.depth_plane)].key==depth_key && planes[unsigned(flight.depth_plane)].stride!=zstride)))return false; // depth changes are planned after the collect
         return true;
     }
     void prepare_batch_now(){
@@ -734,7 +728,7 @@ struct NativeVulkanClear::Impl {
          words[dirty]=batch_color;words[dirty+1]=batch_parameters[7];words[dirty+2]=batch_depth;words[dirty+3]=zstride;}
         std::array<std::vector<std::array<unsigned,4>>,2> enlarge;
         if(hires.color>=0)for(unsigned kind=0;kind<2;++kind)for(const auto& r:(kind?hires.depth_rects:hires.color_rects)){
-            if(n>1 && r[0]>=batch_left && r[1]>=batch_top && r[2]<=batch_right && r[3]<=hires_bottom && r[0]%16==0 && r[1]%16==0 && (r[2]%16==0 || r[2]==batch_right) && (r[3]%16==0 || r[3]==hires_bottom)){
+            if(n>1 && r[0]>=batch_left && r[1]>=batch_top && r[2]<=batch_right && r[3]<=hires_bottom && r[0]%16==0 && r[1]%16==0 && r[2]%16==0 && (r[3]%16==0 || r[3]==hires_bottom)){
                 for(unsigned ty=r[1]/16;ty<(r[3]+15)/16;++ty)for(unsigned tx=r[0]/16;tx<(r[2]+15)/16;++tx){const unsigned tile=ty*kBatchColumns+tx;words[dirty+4+kind*kDirtyBits+tile/32]|=1u<<(tile%32);}
             }else enlarge[kind].push_back(r);
         }
@@ -805,7 +799,7 @@ struct NativeVulkanClear::Impl {
         // Original rectangle whose enlarged samples changed (shaded or copied
         // from the original buffer): converted to BGRA for presentation.
         std::optional<std::array<unsigned,4>> present;
-        if(hires.color>=0){
+        if(hires.color>=0 && hires.image<kImages){
             const auto grow=[&](unsigned l,unsigned t,unsigned r,unsigned b){if(l>=r || t>=b)return;if(!present)present=std::array<unsigned,4>{l,t,r,b};else{auto& p=*present;p={std::min(p[0],l),std::min(p[1],t),std::max(p[2],r),std::max(p[3],b)};}};
             // The whole plane: the image being filled lacks the previous batch's changes.
             const auto& plane=planes[unsigned(hires.color)];grow(0,0,plane.width,plane.rows);
@@ -816,7 +810,7 @@ struct NativeVulkanClear::Impl {
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const auto& r=*present;
             static const unsigned edge_aa=std::getenv("KON_NO_EDGE_AA")?0u:1u;
-            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),bgra_base(unsigned(hires.color),hires.image)-kBgraBase,batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,0u,0u};
+            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),hires.image*kPlaneWords,batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,0u,0u};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(convert),convert.data());
             vkCmdDispatch(command,((r[2]-r[0])*n+7)/8,((r[3]-r[1])*n+7)/8,1);++raster_dispatches;
         }
@@ -845,7 +839,7 @@ struct NativeVulkanClear::Impl {
     NativeGpuRasterBatch collect_batch(){
         NativeGpuRasterBatch result;if(!batch_inflight)return result;
         batch_inflight=false;checked(vkWaitForFences(device,1,&batch_fences[flight.slot],VK_TRUE,5000000000ull),"Wait raster batch");
-        if(raster_queries){std::array<std::uint64_t,6> v{};checked(vkGetQueryPoolResults(device,raster_queries,flight.slot*6u,6,sizeof(v),v.data(),sizeof(std::uint64_t),VK_QUERY_RESULT_64_BIT),"Read raster batch timestamps");
+        if(raster_queries){std::array<std::uint64_t,6> v{};checked(vkGetQueryPoolResults(device,raster_queries,flight.slot*6u,6,sizeof(v),v.data(),sizeof(std::uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT),"Read raster batch timestamps");
             const auto wrap=timestamp_bits==64?~std::uint64_t{}:((std::uint64_t{1}<<timestamp_bits)-1u);const auto ns=[&](unsigned a,unsigned b){return static_cast<std::uint64_t>(double((v[b]-v[a])&wrap)*timestamp_period);};
             raster_upload_ns+=ns(0,1);raster_shade_ns+=ns(1,2);raster_readback_ns+=ns(2,3);
             // Diagnostic (KON_GPU_SPLIT): original, enlarged and conversion passes.
@@ -909,7 +903,7 @@ struct NativeVulkanClear::Impl {
         const auto reserve=[&](std::size_t words){const auto offset=cursor;cursor+=words;return static_cast<unsigned>(offset);};
         p[0]=reserve(colors.size());p[1]=reserve(depths.size());p[2]=reserve(texture.size());if(cursor&1)++cursor;
         p[3]=reserve(jobs.size()*kFixedJobWords);p[4]=reserve(stats_count);p[5]=reserve(bounds.size());p[6]=reserve(indices.size());p[25]=tx;p[26]=static_cast<unsigned>(jobs.size());p[31]=0;
-        if(cursor>capacity)throw std::runtime_error("Vulkan raster packet exceeds bounded storage");
+        if(cursor>layout.raster_words)throw std::runtime_error("Vulkan raster packet exceeds bounded storage");
 
         account(times.bin_ns);
         if(batch_inflight)throw std::runtime_error("GPU staging is owned by a submitted batch");
@@ -972,7 +966,7 @@ struct NativeVulkanClear::Impl {
         std::span<const NativeGpuFlatTriangle> jobs,unsigned left,unsigned top,unsigned right,unsigned bottom,std::uint32_t mask){
         if(pixels.empty() || !stride || stride>2044u || left>right || top>bottom || right>stride || bottom>1024u ||
            (left<right && top<bottom && (std::uint64_t(bottom-1)*stride+right)>pixels.size()) ||
-           pixels.size()*3ull+jobs.size()*16ull>capacity)throw std::runtime_error("Invalid GPU triangle storage range");
+           pixels.size()*3ull+jobs.size()*16ull>vulkan_storage::kChunkWords)throw std::runtime_error("Invalid GPU triangle storage range");
         // Restrict coordinates so every signed 32-bit edge product/sum is
         // bounded below INT32_MAX, including the entire 1024-pixel viewport.
         // Validation covers the complete batch before touching mapped storage.
@@ -1039,8 +1033,8 @@ void NativeVulkanClear::note_display_address(std::uint32_t address){
 NativeHiresView NativeVulkanClear::hires_view(std::uint32_t address){
     address&=0x1FFFFFF0u;if(impl_->scale<2)return {};
     for(unsigned n=0;n<Impl::kPlanes;++n){const auto& plane=impl_->planes[n];
-        if(plane.key==address && plane.valid && plane.rows)
-            return {static_cast<const std::uint32_t*>(impl_->mapped)+Impl::bgra_base(n,plane.shown),plane.snapshot,impl_->scale,plane.stride,plane.width,plane.rows,&impl_->plane_readers[n*Impl::kImages+plane.shown]};}
+        if(plane.key==address && plane.valid && plane.rows && plane.shown<Impl::kImages)
+            return {static_cast<const std::uint32_t*>(impl_->mapped)+Impl::kBgraBase+plane.shown*Impl::kPlaneWords,plane.snapshot,impl_->scale,plane.stride,plane.width,plane.rows,&impl_->plane_readers[plane.shown]};}
     return {};
 }
 NativeGpuRasterStats NativeVulkanClear::raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,const std::array<std::uint32_t,32>& parameters){return impl_->raster(colors,depths,texture,jobs,parameters);}

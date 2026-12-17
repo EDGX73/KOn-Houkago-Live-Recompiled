@@ -12,6 +12,8 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <system_error>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -73,7 +75,9 @@ inline std::string https_get(const std::wstring& url,DWORD timeout_ms,const std:
 // The few fields needed from GitHub's JSON (no JSON library in the port).
 inline std::string json_field(const std::string& json,const std::string& key,std::size_t from=0){
     const auto k=json.find("\""+key+"\"",from);if(k==std::string::npos)return {};
-    auto q=json.find('"',json.find(':',k)+1);if(q==std::string::npos)return {};
+    const auto colon=json.find(':',k);if(colon==std::string::npos)return {};
+    auto q=colon+1;while(q<json.size() && (json[q]==' ' || json[q]=='\t' || json[q]=='\r' || json[q]=='\n'))++q;
+    if(q>=json.size() || json[q]!='"')return {};
     std::string out;for(auto i=q+1;i<json.size() && json[i]!='"';++i){if(json[i]=='\\' && i+1<json.size())++i;out+=json[i];}
     return out;
 }
@@ -146,12 +150,132 @@ inline std::optional<ReleaseInfo> latest_release(DWORD timeout_ms=3000,std::wstr
     catch(...){if(error)*error=L"No se pudo comprobar la actualización.";return std::nullopt;}
 }
 
+// Both the package and the rollback directory live on the installation volume.
+inline void check_update_path(const std::filesystem::path& path) {
+    const auto flags = GetFileAttributesW(path.c_str());
+    if (flags == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
+        throw std::system_error(error, std::system_category(), "Cannot inspect update path");
+    }
+    if (flags & FILE_ATTRIBUTE_REPARSE_POINT)
+        throw std::runtime_error("La actualización no admite enlaces ni uniones de directorios.");
+}
+
+inline void apply_update_files(const std::filesystem::path& root, const std::filesystem::path& package,
+                               const std::filesystem::path& backup, const InstallProgress& progress = {}) {
+    namespace fs = std::filesystem;
+    struct Change {
+        fs::path from, to, previous;
+        bool saved = false;
+        bool installed = false;
+    };
+    check_update_path(package);
+    std::vector<Change> files;
+    for (const auto& entry : fs::recursive_directory_iterator(package)) {
+        check_update_path(entry.path());
+        if (entry.is_directory()) continue;
+        if (!entry.is_regular_file()) throw std::runtime_error("Archivo de actualización no válido.");
+        auto rel = entry.path().lexically_relative(package);
+        const auto first = *rel.begin();
+        if (first.empty() || first == ".." || rel.is_absolute())
+            throw std::runtime_error("Ruta de actualización no válida.");
+        const auto matches = [&](const wchar_t* name) { return !_wcsicmp(first.c_str(), name); };
+        if (matches(L"config") || matches(L"userdata") || matches(L"analysis") ||
+            matches(L"recomp_cache") || matches(L"mods")) continue;
+        if (matches(L"assets") && rel.has_parent_path() && !_wcsicmp(std::next(rel.begin())->c_str(), L"locales")) continue;
+        fs::path to = root;
+        for (const auto& component : rel) {
+            to /= component;
+            check_update_path(to);
+        }
+        if (fs::exists(to) && !fs::is_regular_file(to))
+            throw std::runtime_error("El destino de la actualización no es un archivo.");
+        files.push_back({entry.path(), to, backup / rel});
+    }
+    const auto in_progress = backup.parent_path() / "in_progress.marker";
+    if (files.empty() || fs::exists(in_progress) || !fs::create_directory(backup))
+        throw std::runtime_error("Paquete vacío o copia de recuperación pendiente.");
+    try {
+        {
+            std::ofstream marker(in_progress, std::ios::binary | std::ios::trunc);
+            marker << "updating\n";
+            marker.flush();
+            if (!marker) throw std::runtime_error("No se pudo marcar el inicio de la actualización.");
+        }
+        std::uint64_t copied = 0;
+        if (progress) progress(InstallPhase::Installing, 0, files.size());
+        for (auto& file : files) {
+            fs::create_directories(file.to.parent_path());
+            if (fs::exists(file.to)) {
+                fs::create_directories(file.previous.parent_path());
+                // Windows permits a running launcher to be renamed.
+                fs::rename(file.to, file.previous);
+                file.saved = true;
+            }
+            fs::rename(file.from, file.to);
+            file.installed = true;
+            if (progress) progress(InstallPhase::Installing, ++copied, files.size());
+        }
+        // Leave `backup` in place (Windows forbids renaming a directory that
+        // holds a mapped running executable) and clear the in-progress marker.
+        std::error_code marker_ec;
+        fs::remove(in_progress, marker_ec);
+        if (marker_ec) throw std::system_error(marker_ec, "No se pudo cerrar el marcador de actualización.");
+    } catch (...) {
+        bool restored = true;
+        for (auto it = files.rbegin(); it != files.rend(); ++it) {
+            std::error_code error;
+            if (it->installed) fs::rename(it->to, it->from, error);
+            if (!error && it->saved) fs::rename(it->previous, it->to, error);
+            if (error) restored = false;
+        }
+        if (!restored)
+            throw std::runtime_error("Reversión incompleta. Conserva recomp_cache/actualizacion/previous.");
+        std::error_code cleanup;
+        fs::remove_all(backup, cleanup);
+        fs::remove(in_progress, cleanup);
+        throw;
+    }
+}
+
+// Serializes updates across launcher instances in this user session.
+class UpdateInstallLock {
+    HANDLE handle_=nullptr;
+public:
+    UpdateInstallLock(){
+        handle_=CreateMutexW(nullptr,FALSE,L"Local\\KOnRecompiledUpdateInstall");
+        if(!handle_)throw std::runtime_error("No se pudo preparar la actualización.");
+        const DWORD result=WaitForSingleObject(handle_,0);
+        if(result!=WAIT_OBJECT_0 && result!=WAIT_ABANDONED){
+            CloseHandle(handle_);handle_=nullptr;
+            throw std::runtime_error(result==WAIT_TIMEOUT
+                ?"Ya hay otra actualización en curso. Espera a que termine."
+                :"No se pudo preparar la actualización.");
+        }
+    }
+    ~UpdateInstallLock(){if(handle_){ReleaseMutex(handle_);CloseHandle(handle_);}}
+    UpdateInstallLock(const UpdateInstallLock&)=delete;
+    UpdateInstallLock& operator=(const UpdateInstallLock&)=delete;
+};
+
 // Downloads and installs the release over this installation; returns true when
 // the new launcher has to be started. `progress` is optional: the console
 // installation prints as before and the launcher's dialog uses it to update
 // its worker-thread progress without blocking the window.
 inline bool install_update(const std::filesystem::path& root,const ReleaseInfo& info,const InstallProgress& progress={}){
-    const auto work=root/"recomp_cache"/"actualizacion";std::filesystem::remove_all(work);std::filesystem::create_directories(work);
+    UpdateInstallLock install_lock;
+    const auto work = root / "recomp_cache" / "actualizacion";
+    const auto backup = work / "previous";
+    const auto in_progress = work / "in_progress.marker";
+    const auto extracted = work / "extracted";
+    check_update_path(work.parent_path());
+    check_update_path(work);
+    check_update_path(backup);
+    if (std::filesystem::exists(in_progress))
+        throw std::runtime_error("Hay una actualización interrumpida. Conserva recomp_cache/actualizacion/previous.");
+    std::filesystem::remove_all(work);
+    std::filesystem::create_directories(extracted);
     // The small package when the compiler and Python are the same.
     std::string url=info.full_url;
     if(!info.update_url.empty() && !info.manifest_url.empty())try{
@@ -170,43 +294,23 @@ inline bool install_update(const std::filesystem::path& root,const ReleaseInfo& 
         const auto mb=done>>20;if(mb==last_reported)return;last_reported=mb;
         std::cout<<"\r  "<<mb<<" MB"<<(total?" de "+std::to_string(total>>20)+" MB":"")<<"   "<<std::flush;});
     if(console)std::cout<<"\n";
-    const auto archive=work/"paquete.zip";{std::ofstream out(archive,std::ios::binary);out.write(zip.data(),std::streamsize(zip.size()));if(!out)throw std::runtime_error("No hay espacio para la actualización. Libera espacio en el disco y vuelve a intentarlo");}
+    const auto archive=work/"paquete.zip";{std::ofstream out(archive,std::ios::binary);out.write(zip.data(),std::streamsize(zip.size()));out.flush();out.close();if(!out)throw std::runtime_error("No hay espacio para la actualización. Libera espacio en el disco y vuelve a intentarlo");}
     // Windows 10 and 11 include tar, which extracts zip files.
     if(progress)progress(InstallPhase::Extracting,0,0);
     wchar_t system[MAX_PATH]{};GetSystemDirectoryW(system,MAX_PATH);
-    std::wstring command=L"\""+std::wstring(system)+L"\\tar.exe\" -xf \""+archive.wstring()+L"\" -C \""+work.wstring()+L"\"";
+    std::wstring command=L"\""+std::wstring(system)+L"\\tar.exe\" -xf \""+archive.wstring()+L"\" -C \""+extracted.wstring()+L"\"";
     STARTUPINFOW si{};si.cb=sizeof si;PROCESS_INFORMATION pi{};
     if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))throw std::runtime_error("No se pudo descomprimir la actualización. Vuelve a intentarlo");
     WaitForSingleObject(pi.hProcess,INFINITE);DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
     if(code)throw std::runtime_error("No se pudo descomprimir la actualización. Vuelve a intentarlo");
     std::filesystem::path package;
-    for(const auto& e:std::filesystem::directory_iterator(work))if(e.is_directory() && std::filesystem::is_regular_file(e.path()/"manifest.json"))package=e.path();
+    for(const auto& e:std::filesystem::directory_iterator(extracted))if(e.is_directory() && std::filesystem::is_regular_file(e.path()/"manifest.json"))package=e.path();
     if(package.empty())throw std::runtime_error("El paquete descargado no es válido. Vuelve a intentarlo");
     if(console)std::cout<<"Instalando...\n"<<std::flush;
-    // The running launcher cannot be overwritten but can be renamed.
-    wchar_t module[MAX_PATH]{};GetModuleFileNameW(nullptr,module,MAX_PATH);const std::filesystem::path self=module;
-    // The player's data (config, userdata, analysis, recomp_cache) is never
-    // copied: saves and settings survive every update.
-    std::vector<std::pair<std::filesystem::path,std::filesystem::path>> files;
-    for(const auto& e:std::filesystem::recursive_directory_iterator(package)){
-        if(!e.is_regular_file())continue;
-        const auto rel=std::filesystem::relative(e.path(),package);
-        const auto first=rel.begin()->string();
-        if(first=="config" || first=="userdata" || first=="analysis" || first=="recomp_cache")continue;
-        files.emplace_back(e.path(),rel);
-    }
-    std::uint64_t copied=0;
-    if(progress)progress(InstallPhase::Installing,0,std::uint64_t(files.size()));
-    for(const auto& [from,rel]:files){
-        const auto to=root/rel;
-        std::filesystem::create_directories(to.parent_path());
-        if(std::filesystem::equivalent(to.parent_path(),self.parent_path()) && to.filename()==self.filename()){
-            auto old=self;old+=L".old";std::error_code ignore;std::filesystem::remove(old,ignore);std::filesystem::rename(self,old);
-        }
-        std::filesystem::copy_file(from,to,std::filesystem::copy_options::overwrite_existing);
-        if(progress)progress(InstallPhase::Installing,++copied,std::uint64_t(files.size()));
-    }
-    std::filesystem::remove_all(work);
+    apply_update_files(root, package, backup, progress);
+    // The old launcher may stay locked until this process exits.
+    std::error_code cleanup;
+    std::filesystem::remove_all(work, cleanup);
     if(progress)progress(InstallPhase::Done,0,0);
     if(console)std::cout<<"Actualizado a "<<info.tag<<".\n"<<std::flush;
     return true;

@@ -27,17 +27,33 @@ public final class TexturePackTest {
         TexturePack.toggle(root);
         File original=new File(TexturePack.folder(root,false),"textures/"+PNG);
         for (byte[] bad : new byte[][]{archive("quick",null),archive("xxh64","../outside.txt"),
-                archive("xxh64","other/textures.ini"),new byte[0]}) {
+                archive("xxh64\nhash=quick", null), archive("xxh64","other/textures.ini"),new byte[0]}) {
             try {
                 TexturePack.install(root,new ByteArrayInputStream(bad));
                 throw new AssertionError("Accepted invalid ZIP");
             } catch (IOException expected) {
                 check(original.length()==8 && !TexturePack.folder(root,true).exists());
-                check(!new File(root,"hd-pending").exists() && !new File(root,"outside.txt").exists());
+                check(!new File(root,".hd-import").exists() && !new File(root,"outside.txt").exists());
             }
         }
         TexturePack.toggle(root);
         check(new File(TexturePack.folder(root,true),"textures/"+PNG).length()==8);
+        // Leftovers from interrupted 0.6.0 imports are cleaned; a backup with
+        // no active package is restored, and an empty workspace without a
+        // marker (crash during its creation) does not block the app.
+        File legacy=Files.createTempDirectory("kon-textures-legacy").toFile();
+        check(new File(legacy,"hd-pending/textures").mkdirs());
+        Files.writeString(new File(legacy,"hd-pending/textures/junk.bin").toPath(),"junk");
+        check(new File(legacy,"hd-backup/textures").mkdirs());
+        check(new File(legacy,"mods/-hd/textures").mkdirs());
+        check(new File(legacy,".hd-import").mkdir());
+        TexturePack.recover(legacy);
+        check(!new File(legacy,"hd-pending").exists() && !new File(legacy,"hd-backup").exists());
+        check(!new File(legacy,".hd-import").exists() && new File(legacy,"mods/-hd/textures").isDirectory());
+        File backupOnly=Files.createTempDirectory("kon-textures-backup").toFile();
+        check(new File(backupOnly,"hd-backup/textures").mkdirs());
+        TexturePack.recover(backupOnly);
+        check(new File(backupOnly,"mods/-hd/textures").isDirectory() && !new File(backupOnly,"hd-backup").exists());
         if (args.length>0) try (InputStream real=new FileInputStream(args[0])) {
             int count=TexturePack.install(root,real);
             check(count>0);

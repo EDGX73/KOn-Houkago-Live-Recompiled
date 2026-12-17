@@ -27,6 +27,8 @@ Package contents:
   config/
 """
 import argparse, hashlib, json, re, shutil, subprocess, sys, zipfile
+import stat
+import tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build/native_full'
@@ -158,6 +160,40 @@ def audit_release(paths):
         if result.returncode != 0:
             raise SystemExit(f'Publication audit FAILED for {path}; the package is not releasable.')
 
+def check_output(path: Path) -> None:
+    """Only replace a recognizable, unused package. Never follow a junction."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+
+    def reject_link(item, meta):
+        if stat.S_ISLNK(meta.st_mode) or getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f'Linked output is not allowed: {item}')
+
+    reject_link(path, info)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f'Not a package directory: {path}')
+    allowed = {f'{NAME}.exe', 'LEEME.txt', 'manifest.json', 'config', 'recomp', 'tools', 'third_party'}
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        for item in folder.iterdir():
+            meta = item.lstat()
+            reject_link(item, meta)
+            if (folder == path and item.name not in allowed) or folder == path / 'config':
+                raise ValueError(f'Preserving existing data: {item}')
+            if stat.S_ISDIR(meta.st_mode):
+                pending.append(item)
+    if not any(path.iterdir()):
+        return
+    if not (path / f'{NAME}.exe').is_file() or not (path / 'manifest.json').is_file():
+        raise ValueError(f'Unrecognized package: {path}')
+    manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict) or not manifest.get('version') or not manifest.get('toolchain'):
+        raise ValueError(f'Unrecognized manifest: {path}')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, default=ROOT / 'dist/release')
@@ -165,10 +201,45 @@ def main():
     p.add_argument('--ffmpeg-dir', type=Path,
                    help='verified FFmpeg component tree (bin/, LICENSE.txt, README.txt); preserves its notices')
     a = p.parse_args()
+    destination = a.out.absolute()
+    destination.mkdir(parents=True, exist_ok=True)
+    check_output(destination / NAME)
+    with tempfile.TemporaryDirectory(dir=destination, prefix='.package-') as tmp:
+        staging = Path(tmp)
+        build_package(a, staging)
+        check_output(destination / NAME)
+        replace_outputs(staging, destination)
+    print(f'Package in {destination / NAME}')
+
+
+def replace_outputs(staging: Path, destination: Path) -> None:
+    """Keep the previous outputs until every audited replacement is in place."""
+    entries = list(staging.iterdir())
+    # Keep the originals on disk if recovery itself fails.
+    backup = Path(tempfile.mkdtemp(dir=destination, prefix='.previous-'))
+    installed = []
+    try:
+        for item in entries:
+            target = destination / item.name
+            if target.is_symlink() or (target.exists() and item.is_file() and not target.is_file()):
+                raise ValueError(f'Unexpected output: {target}')
+            if target.exists():
+                target.rename(backup / item.name)
+            item.rename(target)
+            installed.append(target)
+    except BaseException:
+        for target in reversed(installed):
+            target.rename(staging / target.name)
+        for original in backup.iterdir():
+            original.rename(destination / original.name)
+        backup.rmdir()
+        raise
+    shutil.rmtree(backup)
+
+
+def build_package(a, staging: Path):
     ver = version()
-    out = (a.out / NAME).resolve()
-    if out.exists():
-        shutil.rmtree(out)  # only ever a previous output of this script (dist/release)
+    out = staging / NAME
     out.mkdir(parents=True)
     shutil.copy2(BUILD / 'kon_launcher.exe', out / f'{NAME}.exe')
     kit = out / 'recomp'
@@ -211,17 +282,16 @@ def main():
                                                  ffmpeg_source=FFMPEG_SOURCE).replace('\n', '\r\n'), encoding='utf-8')
     manifest = {'version': ver, 'toolchain': f'zig {ZIG_VERSION}; python {PYTHON_VERSION}'}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-    print(f'Package in {out} (version {ver})')
     audited = [out]
     if not a.no_zip:
         stem = f'K-On.Houkago.Live.Recompiled-v{ver}'
-        full_zip = a.out / f'{stem}-windows.zip'
-        update_zip = a.out / f'{stem}-actualizacion.zip'
+        full_zip = staging / f'{stem}-windows.zip'
+        update_zip = staging / f'{stem}-actualizacion.zip'
         write_zip(full_zip, out)
         write_zip(update_zip, out, skip=('recomp/zig/', 'recomp/python/'))
         audited += [full_zip, update_zip]
         # Uploaded with the zips: the launcher compares its toolchain with the installed one.
-        shutil.copy2(out / 'manifest.json', a.out / 'manifest.json')
+        shutil.copy2(out / 'manifest.json', staging / 'manifest.json')
     # SEC-5: the package is not releasable if the publication audit finds anything.
     audit_release(audited)
 

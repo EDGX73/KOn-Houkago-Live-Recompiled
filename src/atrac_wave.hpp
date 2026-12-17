@@ -20,14 +20,21 @@ struct AtracWave {
                 result.data_offset=static_cast<std::uint32_t>(payload);result.data_bytes=size;result.file_bytes=result.data_offset+size;
                 if(size%result.block_bytes)throw std::runtime_error("ATRAC compressed data ends in a partial packet");
                 if(extended){if(offset<184)throw std::runtime_error("ATRAC extended sample offset invalid");offset-=184;}
-                result.first_sample=offset+368;
-                if(!fact)result.samples=size/result.block_bytes*2048-result.first_sample;
-                if(!result.samples || std::uint64_t(result.samples)+result.first_sample>std::uint64_t(size/result.block_bytes)*2048)throw std::runtime_error("ATRAC sample length invalid");
+                if(offset>0xFFFFFFFFu-368u)throw std::runtime_error("ATRAC sample offset overflow");
+                result.first_sample=offset+368u;
+                const std::uint64_t total_samples=std::uint64_t(size/result.block_bytes)*2048u;
+                if(!fact){
+                    if(total_samples<=result.first_sample || total_samples-result.first_sample>0xFFFFFFFFu)throw std::runtime_error("ATRAC sample length invalid");
+                    result.samples=static_cast<std::uint32_t>(total_samples-result.first_sample);
+                }
+                if(!result.samples || std::uint64_t(result.samples)+result.first_sample>total_samples)throw std::runtime_error("ATRAC sample length invalid");
                 if(loop_raw_start!=0xFFFFFFFFu){
                     const auto adjust=extended?184u:0u;
-                    const auto absolute_start=std::uint64_t(loop_raw_start)+368-adjust,absolute_end=std::uint64_t(loop_raw_end)+368-adjust;
+                    const auto absolute_start=std::uint64_t(loop_raw_start)+368u-adjust,absolute_end=std::uint64_t(loop_raw_end)+368u-adjust;
                     if(absolute_start<result.first_sample || absolute_end<absolute_start || absolute_end-result.first_sample>=result.samples)throw std::runtime_error("ATRAC loop bounds invalid");
-                    result.loop_start=static_cast<std::int32_t>(absolute_start-result.first_sample);result.loop_end=static_cast<std::int32_t>(absolute_end-result.first_sample);
+                    const auto rel_start=absolute_start-result.first_sample,rel_end=absolute_end-result.first_sample;
+                    if(rel_start>0x7FFFFFFFu || rel_end>0x7FFFFFFFu)throw std::runtime_error("ATRAC loop bounds exceed signed range");
+                    result.loop_start=static_cast<std::int32_t>(rel_start);result.loop_end=static_cast<std::int32_t>(rel_end);
                 }
                 return result;
             }

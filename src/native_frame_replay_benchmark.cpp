@@ -10,6 +10,7 @@ int main(int argc,char** argv){
   if(argc<2){std::cerr<<"Usage: native_frame_replay_benchmark frame.konframe... [--repeat N]\n";return 2;}
   unsigned repeat=10;std::vector<std::filesystem::path> paths;
   for(int i=1;i<argc;++i){const std::string arg=argv[i];if(arg=="--repeat" && i+1<argc)repeat=std::stoul(argv[++i]);else paths.emplace_back(arg);}
+  if(!repeat)throw std::runtime_error("--repeat must be at least 1");
   kon::NativeVulkanClear gpu(false,true,std::getenv("KON_VULKAN_ADAPTER")?std::getenv("KON_VULKAN_ADAPTER"):"");
   std::cout<<"adapter="<<gpu.adapter()<<"\n";bool exact=true;
   for(const auto& path:paths){
@@ -20,7 +21,7 @@ int main(int argc,char** argv){
    for(unsigned n=0;n<repeat;++n){
     const auto start=std::chrono::steady_clock::now();const auto output=kon::replay_native_frame(frame,gpu);
     const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();best=std::min(best,ms);total+=ms;
-    const bool same=offset+size<=output.size() && std::equal(output.begin()+offset,output.begin()+offset+size,expected.begin()+offset);
+    const bool same=offset+size<=output.size() && offset+size<=expected.size() && std::equal(output.begin()+offset,output.begin()+offset+size,expected.begin()+offset);
     if(!same){exact=false;std::cout<<"MISMATCH "<<path.string()<<" repeat="<<n<<"\n";break;}
    }
    const auto after=gpu.profile();

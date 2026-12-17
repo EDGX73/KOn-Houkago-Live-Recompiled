@@ -60,24 +60,9 @@ public final class ControlsActivity extends Activity {
     }
 
     private ViewGroup buildUi() {
-        final int pad = dp(20);
         final ScrollView scroll = new ScrollView(this);
         controlsScroll = scroll;
-        scroll.setFillViewport(true);
-        scroll.setClipToPadding(false);
-        final LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        Glass.backdrop(scroll);
-        scroll.addView(root);
-        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
-            final int left = insets.getSystemWindowInsetLeft();
-            final int right = insets.getSystemWindowInsetRight();
-            final int width = getResources().getDisplayMetrics().widthPixels - left - right;
-            final int side = Math.max(pad, (width - dp(680)) / 2);
-            view.setPadding(left + side, pad + insets.getSystemWindowInsetTop(),
-                    right + side, pad + insets.getSystemWindowInsetBottom());
-            return insets;
-        });
+        final LinearLayout root = Glass.settingsPage(scroll);
 
         final TextView title = new TextView(this);
         title.setText(R.string.controls_remap_title);

@@ -10,6 +10,11 @@
 // bottom pair so A confirms like the game's Circle and B goes back.
 namespace kon {
 enum class InputStyle : std::uint8_t {Keyboard,Xbox,PlayStation,Nintendo,Generic};
+#ifdef __ANDROID__
+inline constexpr auto default_input_style=InputStyle::PlayStation; // symbols on the touch overlay
+#else
+inline constexpr auto default_input_style=InputStyle::Keyboard;
+#endif
 inline const char* input_style_name(InputStyle s){
     switch(s){case InputStyle::Keyboard:return "keyboard";case InputStyle::Xbox:return "xbox";case InputStyle::PlayStation:return "playstation";case InputStyle::Nintendo:return "nintendo";default:return "generic";}
 }
@@ -95,6 +100,13 @@ inline PadState parse_switch_pro(std::span<const std::uint8_t> d){
 // default follows the common DirectInput numbering (1 left, 2 bottom,
 // 3 right, 4 top, 5 L1, 6 R1, 9 select, 10 start); per-device files can remap.
 struct GenericMapping {std::array<std::uint32_t,16> buttons{psp_button::square,psp_button::cross,psp_button::circle,psp_button::triangle,psp_button::l,psp_button::r,psp_button::l,psp_button::r,psp_button::select,psp_button::start,0,0,0,0,0,0};};
+// Signed HID usages read with HidP_GetScaledUsageValue come in the physical
+// range when the descriptor defines one; unsigned usages (and descriptors
+// without a physical range) use the logical range.
+inline void hid_axis_scale_range(int logical_min,int logical_max,int physical_min,int physical_max,int& lo,int& hi){
+    if(logical_min<0 && physical_max>physical_min){lo=physical_min;hi=physical_max;}
+    else {lo=logical_min;hi=logical_max;}
+}
 inline PadState generic_pad(std::span<const unsigned> pressed_usages,unsigned hat,int x,int y,int x_min,int x_max,int y_min,int y_max,const GenericMapping& m={}){
     PadState s;s.valid=true;
     for(const auto usage:pressed_usages)if(usage>=1 && usage<=m.buttons.size())s.buttons|=m.buttons[usage-1];

@@ -55,6 +55,12 @@ inline constexpr Socket invalid_socket=-1;
 // A peer that closed must be an error result, not a SIGPIPE that ends the game.
 inline constexpr int send_flags=MSG_NOSIGNAL;
 #endif
+// A writable non-blocking socket can also signal a failed connection on POSIX.
+inline bool connection_succeeded(Socket socket){
+    int error=0;
+    SockLen size=sizeof error;
+    return getsockopt(socket,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&size)==0 && error==0;
+}
 // Winsock 2.2 on Windows; nothing to start elsewhere.
 inline bool network_start(){
 #ifdef _WIN32
@@ -121,12 +127,14 @@ struct InterfaceAddress {std::string label;int family=0;std::string text;bool st
 inline std::vector<InterfaceAddress> interface_addresses(){
     std::vector<InterfaceAddress> out;
 #ifdef _WIN32
-    ULONG size=16384;std::vector<std::uint8_t> buffer(size);
+    ULONG size=16384;std::vector<std::uint64_t> buffer((size+7u)/8u);
     auto* first=reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    if(GetAdaptersAddresses(AF_UNSPEC,GAA_FLAG_SKIP_ANYCAST|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_DNS_SERVER,nullptr,first,&size)==ERROR_BUFFER_OVERFLOW){
-        buffer.resize(size);first=reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-        if(GetAdaptersAddresses(AF_UNSPEC,GAA_FLAG_SKIP_ANYCAST|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_DNS_SERVER,nullptr,first,&size)!=NO_ERROR)return out;
+    ULONG result=GetAdaptersAddresses(AF_UNSPEC,GAA_FLAG_SKIP_ANYCAST|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_DNS_SERVER,nullptr,first,&size);
+    if(result==ERROR_BUFFER_OVERFLOW){
+        buffer.resize((size+7u)/8u);first=reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+        result=GetAdaptersAddresses(AF_UNSPEC,GAA_FLAG_SKIP_ANYCAST|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_DNS_SERVER,nullptr,first,&size);
     }
+    if(result!=NO_ERROR)return out;
     for(auto* a=first;a;a=a->Next){
         if(a->OperStatus!=IfOperStatusUp || a->IfType==IF_TYPE_SOFTWARE_LOOPBACK)continue;
         std::wstring wide=std::wstring(a->FriendlyName?a->FriendlyName:L"")+L" "+(a->Description?a->Description:L"");
@@ -135,7 +143,7 @@ inline std::vector<InterfaceAddress> interface_addresses(){
         if(const int n=WideCharToMultiByte(CP_UTF8,0,wide.c_str(),int(wide.size()),nullptr,0,nullptr,nullptr);n>0){
             label.resize(std::size_t(n));WideCharToMultiByte(CP_UTF8,0,wide.c_str(),int(wide.size()),label.data(),n,nullptr,nullptr);}
         for(auto* u=a->FirstUnicastAddress;u;u=u->Next){
-            const auto* sa=u->Address.lpSockaddr;char text[INET6_ADDRSTRLEN]{};
+            const auto* sa=u->Address.lpSockaddr;if(!sa)continue;char text[INET6_ADDRSTRLEN]{};
             if(sa->sa_family==AF_INET){inet_ntop(AF_INET,&reinterpret_cast<const sockaddr_in*>(sa)->sin_addr,text,sizeof text);out.push_back({label,AF_INET,text,false});}
             else if(sa->sa_family==AF_INET6){
                 const auto& b=reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr.s6_addr;inet_ntop(AF_INET6,b,text,sizeof text);

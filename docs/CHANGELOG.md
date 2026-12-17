@@ -3,6 +3,73 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.6.1](RELEASE_0.6.1.md) — 17 de diciembre
+
+- **Memoria y presentación Vulkan (Windows y Android):** eliminada la reserva
+  duplicada de las imágenes de presentación y reducido el límite de búferes de
+  almacenamiento de 4 a 3 (328 → 294 MiB en la Radeon 780M, con 226 MiB de
+  memoria de dispositivo para imágenes). Al ampliar o redimensionar la ventana
+  se reserva una imagen libre y nunca se sobrescribe una que aún se esté
+  leyendo; si se agotan, se conservan intactas las que siguen en uso.
+- **Cola de dibujos sin crecimiento de memoria:** el almacenamiento de dibujos
+  se reutiliza por clases de tamaño con un límite por clase (2 MiB × 8 = 16 MiB
+  como máximo del pool) en lugar de conservar el modelo más grande procesado
+  en cada posición. La prueba de 4.096 dibujos y 562.508 triángulos pasa de
+  453.017.600 a 3.619.000 bytes retenidos; en el Galaxy S24 Ultra la cola queda
+  acotada a unos 20 MiB durante la canción.
+- **Caché de texturas reescaladas:** la antigüedad de cada imagen se actualiza
+  al pedirla el dibujo y no cuando termina el hilo de trabajo, de modo que las
+  peticiones antiguas no desalojan las nuevas; los trabajos cancelados pueden
+  volver a pedirse y el presupuesto de memoria se respeta. Corregido además
+  que al recargar solo una parte de la paleta de un paquete HD se conservara
+  la sustitución anterior de otra imagen.
+- **Renderizado:** corregida la espera entre lotes Vulkan en vuelo cuando el
+  color o la profundidad comparten búfer, y filtrados los quads de juicio
+  obsoletos que hacían parpadear el atlas de aciertos un fotograma. Shaders de
+  raster acotados y optimizados; pruebas nuevas de cobertura de píxeles.
+- **Velocidad y FPS:** el modo de 30 FPS avanza el tiempo de juego según el
+  tiempo real transcurrido (también en fotogramas tardíos, con un máximo de
+  250 ms por actualización) y al cambiar de FPS en vivo se realinea el reloj
+  sin saltos; la resolución adaptativa ignora ventanas de otro objetivo de FPS,
+  no recupera escala a mitad de canción y aplica un retroceso progresivo tras
+  un fallo.
+- **Android:** presentación 1× sin copia intermedia y conversión de color a un
+  cuarto de los píxeles; menos reservas Vulkan; el mando físico (XInput/HID)
+  admite rangos de uso y ejes con signo, conserva las pulsaciones pendientes
+  entre lecturas y devuelve los símbolos táctiles al desconectarse. En Android
+  se filtran los reportes repetidos del mando en `PadInputState` para no
+  duplicar pulsaciones y una pulsación corta se libera en cuanto alguna muestra
+  leída la contiene. Se limpian los restos de importaciones HD interrumpidas
+  (`hd-pending`/`hd-backup`) y un directorio de transacción vacío sin marcador
+  ya no impide abrir la aplicación.
+- **Windows y entrada:** los ejes HID con signo se escalan con su rango físico
+  cuando existe, el búfer `RAWINPUT` se alinea y valida antes de leerlo, y los
+  glifos vuelven a los táctiles al desconectar un mando (PlayStation por
+  defecto en Android). Paquetes de texturas HD: al validar `hash` e
+  `ignoreAddress` prevalece la última opción del INI y se ignoran rutas ajenas
+  a `textures/`.
+- **Actualizaciones y audio:** el instalador de actualizaciones evita dos
+  instancias simultáneas y distingue los errores de reversión incompleta; la
+  barra de progreso sigue indeterminada si el servidor no indica el tamaño y
+  el reloj de `waveOut` no retrocede por el jitter del controlador.
+- **Salas online:** al cerrar o reconectar el relay se descartan los flujos PTP
+  retransmitidos y sus pares; los datos pendientes por flujo y la cola de
+  aperturas tienen límite (2 MiB y 64) y un frame del tamaño máximo ya no
+  cierra el enlace.
+
+Comprobado el 17 de diciembre con el binario final `39add4a7…`:
+
+- **PC, Radeon 780M:** *Watashi no Koi wa Hotchkiss* (Yui, Normal) completa
+  hasta la pantalla de resultado con **Rango A** y **39.330 puntos** (idéntico
+  a la referencia de 0.6.0). 45/45 pruebas CTest, 40 de Python, 12 Java de host
+  y compatibilidad GPU AMD.
+- **Galaxy S24 Ultra (APK de prueba con id propio, sin red):** *Humming Bird*
+  completa con **Rango S** y **58.310 puntos** (`Perfect Cleared`). En los
+  160 s centrales, 9.553 fotogramas nuevos a 59,71 FPS únicos, sin fundidos a
+  negro durante la canción (`dark_in_interval` vacío) y con un hueco máximo de
+  40,1 ms; la cola de dibujos queda estable en unos 30 MiB. **Sigue abierta**
+  la incidencia de Humming Bird tras varias canciones seguidas.
+
 ## [0.6.0](RELEASE_0.6.0.md) — 15 de diciembre
 
 - Vulkan en Android reserva 128 MiB menos en dispositivos que usan cachés

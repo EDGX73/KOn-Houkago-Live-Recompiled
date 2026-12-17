@@ -1,124 +1,139 @@
 package com.edgx73.konrecompiled;
 
-import android.content.Context;
-import android.net.Uri;
-
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-/**
- * Imports the private game pack (libkon_game.so + pkon.elf) generated on the
- * user's PC from their own ISO. The APK never contains this module.
- */
+/** Private game.kon packs produced on the player's PC. */
 final class GamePack {
-    private static final long MAX_MODULE = 128L * 1024L * 1024L;
-    private static final long MAX_ELF = 16L * 1024L * 1024L;
+    static final String ELF_SHA256 =
+            "eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1";
+    private static final String MODULE = "modules/libkon_game.so";
+    private static final String ELF = "analysis/executables/pkon.elf";
+    private static final String METADATA = "modules/libkon_game.json";
 
-    private GamePack() {
+    private GamePack() {}
+
+    private static InstallTransaction transaction(File root) throws IOException {
+        return new InstallTransaction(root, ".game-import", MODULE, ELF, METADATA);
     }
 
-    static int importFrom(Context context, Uri uri, File root) throws IOException {
-        final File modules = new File(root, "modules");
-        final File executables = new File(root, "analysis/executables");
-        if (!modules.isDirectory() && !modules.mkdirs()) {
-            throw new IOException("no se pudo crear la carpeta de módulos");
-        }
-        if (!executables.isDirectory() && !executables.mkdirs()) {
-            throw new IOException("no se pudo crear la carpeta del ejecutable");
-        }
-        final File modulePart = new File(modules, "libkon_game.so.part");
-        final File elfPart = new File(executables, "pkon.elf.part");
-        boolean moduleSeen = false;
-        boolean elfSeen = false;
-        int files = 0;
-        try (InputStream raw = context.getContentResolver().openInputStream(uri);
-             ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
-            if (raw == null) {
-                throw new IOException("no se pudo abrir el paquete");
-            }
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) {
+    interface Assets {
+        InputStream open(String name) throws IOException;
+    }
+
+    /** Private APKs can carry one or both files. Never overwrite an installed file. */
+    static synchronized void installBundled(File root, Assets assets, String abi) throws IOException {
+        try (InstallTransaction tx = transaction(root)) {
+            boolean changed = false;
+            for (String name : new String[]{ELF, MODULE}) {
+                if (new File(root, name).exists()) continue;
+                InputStream asset;
+                try {
+                    asset = assets.open(new File(name).getName());
+                } catch (java.io.FileNotFoundException missing) {
                     continue;
                 }
-                final String name = new File(entry.getName()).getName();
-                if ("libkon_game.so".equals(name)) {
-                    copy(zip, modulePart, MAX_MODULE);
-                    moduleSeen = true;
-                    files++;
-                } else if ("pkon.elf".equals(name)) {
-                    copy(zip, elfPart, MAX_ELF);
-                    elfSeen = true;
-                    files++;
+                try (InputStream input = asset) {
+                    Path next = tx.staging().resolve(name);
+                    copy(input, next, name.equals(ELF) ? 16L << 20 : 128L << 20);
+                    File file = next.toFile();
+                    boolean valid = name.equals(ELF) ? ELF_SHA256.equals(TuCache.sha256(file))
+                            : matchesAbi(file, abi);
+                    if (!valid || !file.setReadOnly()) throw new IOException("Recurso no válido: " + name);
+                    changed = true;
                 }
             }
-        } catch (IOException error) {
-            modulePart.delete();
-            elfPart.delete();
-            throw error;
+            if (changed) tx.commit();
         }
-        if (!moduleSeen || !elfSeen) {
-            modulePart.delete();
-            elfPart.delete();
-            throw new IOException("el paquete debe contener libkon_game.so y pkon.elf");
-        }
-        if (!isElf(modulePart)) {
-            modulePart.delete();
-            elfPart.delete();
-            throw new IOException("libkon_game.so no es un ELF válido");
-        }
-        if (!isElf(elfPart)) {
-            modulePart.delete();
-            elfPart.delete();
-            throw new IOException("pkon.elf no es un ELF válido");
-        }
-        final File module = new File(modules, "libkon_game.so");
-        final File elf = new File(executables, "pkon.elf");
-        replace(modulePart, module);
-        replace(elfPart, elf);
-        // Remove stale on-device build metadata so MainActivity accepts the imported pack.
-        new File(modules, "libkon_game.json").delete();
-        module.setReadOnly();
-        elf.setReadOnly();
-        return files;
     }
 
-    private static void copy(ZipInputStream in, File out, long limit) throws IOException {
-        long total = 0L;
-        try (BufferedOutputStream stream = new BufferedOutputStream(new FileOutputStream(out))) {
-            final byte[] buffer = new byte[1 << 20];
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                total += read;
-                if (total > limit) {
-                    throw new IOException("entrada del paquete demasiado grande");
+    static String supportedAbi(String[] candidates) {
+        for (String candidate : candidates) {
+            if ("arm64-v8a".equals(candidate) || "x86_64".equals(candidate)) return candidate;
+        }
+        throw new IllegalStateException("ABI no soportada: " + String.join(",", candidates));
+    }
+
+    static synchronized void installBuilt(File root, File source, String abi, String metadata)
+            throws IOException {
+        if (!matchesAbi(source, abi)) throw new IOException("Falta el módulo enlazado para " + abi);
+        try (InstallTransaction tx = transaction(root)) {
+            Path incoming = tx.staging();
+            Path module = incoming.resolve(MODULE);
+            Files.createDirectories(module.getParent());
+            Files.copy(source.toPath(), module);
+            Files.write(incoming.resolve(METADATA), metadata.getBytes(StandardCharsets.UTF_8));
+            if (!module.toFile().setReadOnly()) throw new IOException("No se pudo proteger el módulo.");
+            tx.commit();
+        }
+        // A leftover build intermediate may be reused or removed by the next build.
+        source.delete();
+    }
+
+    static synchronized int importFrom(InputStream input, File root, String abi) throws IOException {
+        try (InstallTransaction tx = transaction(root)) {
+            Path staging = tx.staging();
+            File module = staging.resolve(MODULE).toFile();
+            File elf = staging.resolve(ELF).toFile();
+            try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(input))) {
+                int count = 0;
+                for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                    if (++count > 32) throw new IOException("Demasiadas entradas en el paquete.");
+                    if (entry.isDirectory()) continue;
+                    String name = new File(entry.getName()).getName();
+                    if ("libkon_game.so".equals(name)) copy(zip, module.toPath(), 128L << 20);
+                    else if ("pkon.elf".equals(name)) copy(zip, elf.toPath(), 16L << 20);
+                    else throw new IOException("Archivo inesperado en el paquete de juego.");
                 }
-                stream.write(buffer, 0, read);
             }
+            if (!module.isFile() || !elf.isFile()) {
+                throw new IOException("El paquete debe contener libkon_game.so y pkon.elf.");
+            }
+            if (module.length() < (1L << 20) || !matchesAbi(module, abi)) {
+                throw new IOException("El módulo de juego no corresponde a " + abi + ".");
+            }
+            if (!ELF_SHA256.equals(TuCache.sha256(elf))) {
+                throw new IOException("El ejecutable no corresponde a ULJM05709.");
+            }
+            if (!module.setReadOnly() || !elf.setReadOnly()) {
+                throw new IOException("No se pudo proteger el módulo y el ejecutable.");
+            }
+            tx.commit(METADATA);
+            return 2;
         }
     }
 
-    private static boolean isElf(File file) throws IOException {
-        if (!file.isFile() || file.length() < 1024L * 1024L) {
-            return false;
-        }
-        try (InputStream in = new java.io.FileInputStream(file)) {
-            return in.read() == 0x7f && in.read() == 'E' && in.read() == 'L' && in.read() == 'F';
+    static boolean matchesAbi(File file, String abi) throws IOException {
+        if (!file.isFile() || file.length() < 1024) return false;
+        try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
+            if (input.readInt() != 0x7f454c46 || input.read() != 2 || input.read() != 1) return false;
+            input.seek(18);
+            int machine = input.read() | (input.read() << 8);
+            return ("arm64-v8a".equals(abi) && machine == 0xb7)
+                    || ("x86_64".equals(abi) && machine == 0x3e);
         }
     }
 
-    private static void replace(File source, File target) throws IOException {
-        if (target.exists() && !target.delete()) {
-            throw new IOException("no se pudo reemplazar " + target.getName());
-        }
-        if (!source.renameTo(target)) {
-            throw new IOException("no se pudo instalar " + target.getName());
+    private static void copy(InputStream input, Path file, long limit) throws IOException {
+        Files.createDirectories(file.getParent());
+        if (Files.exists(file)) throw new IOException("Archivo repetido en el paquete de juego.");
+        try (OutputStream out = Files.newOutputStream(file, StandardOpenOption.CREATE_NEW)) {
+            byte[] buffer = new byte[65536];
+            for (int n; (n = input.read(buffer)) != -1;) {
+                limit -= n;
+                if (limit < 0) throw new IOException("Entrada del paquete demasiado grande.");
+                out.write(buffer, 0, n);
+            }
         }
     }
 }

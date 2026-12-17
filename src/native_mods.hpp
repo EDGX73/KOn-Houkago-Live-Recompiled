@@ -60,9 +60,9 @@ public:
                 for(char& c:line)c=char(std::tolower(static_cast<unsigned char>(c)));
                 if(line.starts_with("["))options=line=="[options]";
                 if(!options)continue;
-                if(line=="hash=xxh64")xxh=true;
-                if(line=="ignoreaddress=true")no_address=true;
-                if(line=="reducehash=true")reduced=true;
+                if(line.starts_with("hash="))xxh=line=="hash=xxh64";
+                if(line.starts_with("ignoreaddress="))no_address=line=="ignoreaddress=true";
+                if(line.starts_with("reducehash="))reduced=line=="reducehash=true";
             }
             for(const auto& entry:std::filesystem::directory_iterator(folder,error)){
                 const auto stem=entry.path().stem().string();auto ext=entry.path().extension().string();
@@ -80,9 +80,10 @@ public:
         active_.store(!files_.empty() || !packs_.empty());return files_.size()+packs_.size();
     }
     struct PackKey {std::uint64_t id=0;bool reduced=false;auto operator<=>(const PackKey&)const=default;};
+    bool packed()const{return packed_.load(std::memory_order_relaxed);}
     PackKey identify(pack::Bytes src,unsigned width,unsigned height,unsigned stride,unsigned bits,
                      unsigned dim,pack::Bytes clut,unsigned format){
-        if(!packed_.load(std::memory_order_relaxed))return {};
+        if(!packed())return {};
         const auto top=dim^(clut.empty()?0u:pack::hash32(clut)^format);
         std::lock_guard lock(mutex_);
         for(bool reduced:{true,false}){

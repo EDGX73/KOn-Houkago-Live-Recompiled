@@ -102,8 +102,12 @@ public:
         poll();if(channel>=channels_.size())return invalid_channel;auto& c=channels_[channel];if(!c.reserved)return not_reserved;
         MMTIME time{};time.wType=TIME_SAMPLES;checked(waveOutGetPosition(c.device,&time,sizeof(time)),"Read real audio position");
         if(time.wType!=TIME_SAMPLES)throw std::runtime_error("Windows audio driver did not provide sample position");
-        const auto current=time.u.sample;if(current<c.previous_position)c.position_high+=0x100000000ull;c.previous_position=current;
-        const auto played=c.position_high+current;return static_cast<std::uint32_t>(c.sent>played?c.sent-played:0u);
+        const auto current=time.u.sample;
+        if(current<c.previous_position){
+            if(c.previous_position-current>0x80000000u){c.position_high+=0x100000000ull;c.previous_position=current;}
+        }else c.previous_position=current;
+        const auto position=std::max<std::uint32_t>(current,c.previous_position);
+        const auto played=c.position_high+position;return static_cast<std::uint32_t>(c.sent>played?c.sent-played:0u);
     }
 private:
     struct Buffer {WAVEHDR header{};std::vector<std::int16_t> samples;std::atomic<bool> done{false};std::atomic<std::uint64_t> done_us{0};std::uint32_t token=0;};
@@ -118,7 +122,8 @@ private:
     static void checked(MMRESULT error,const char* operation){if(error!=MMSYSERR_NOERROR)throw std::runtime_error(std::string(operation)+" Windows audio error="+std::to_string(error));}
     static void close(Channel& c,bool reset){
         if(!c.device)return;if(reset)waveOutReset(c.device);
-        for(auto& b:c.queue)waveOutUnprepareHeader(c.device,&b->header,sizeof(WAVEHDR));c.queue.clear();waveOutClose(c.device);c.device=nullptr;
+        for(auto& b:c.queue)waveOutUnprepareHeader(c.device,&b->header,sizeof(WAVEHDR));
+        waveOutClose(c.device);c.device=nullptr;c.queue.clear();
     }
 };
 }

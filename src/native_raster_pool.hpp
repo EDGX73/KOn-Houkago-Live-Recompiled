@@ -22,7 +22,12 @@ public:
     unsigned lanes()const{return lanes_;}
     void run(const std::function<void(unsigned)>& task){
         if(lanes_==1){task(0);return;}
-        if(workers_.empty())for(unsigned id=1;id<lanes_;++id)workers_.emplace_back([this,id]{work(id);});
+        // A failed thread creation may leave a partial pool. Resume at the
+        // first missing lane on retry, before setting up the completion barrier.
+        while(workers_.size()<lanes_-1){
+            const auto id=static_cast<unsigned>(workers_.size())+1;
+            workers_.emplace_back([this,id]{work(id);});
+        }
         {std::lock_guard lock(mutex_);task_=&task;completed_=0;error_=nullptr;++generation_;}
         changed_.notify_all();
         try{task(0);}catch(...){std::lock_guard lock(mutex_);error_=std::current_exception();}

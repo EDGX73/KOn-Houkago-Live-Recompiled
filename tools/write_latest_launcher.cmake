@@ -1,27 +1,40 @@
-# Post-build step of kon_boot_probe: keeps one launcher of the newest build in
-# the project root, named after the build time, e.g.
-# "Ultima version 2026-10-06 14.30.cmd".  The frame rate is chosen in the
-# game's Settings screen (FPS row) and kept in config/settings.ini.
+# POST_BUILD for kon_boot_probe. Keep the same shortcut across builds.
 # Usage: cmake -DROOT=<project> -DEXE=<path to kon_boot_probe.exe> -P this_file
-string(TIMESTAMP stamp "%Y-%m-%d %H.%M")
-file(GLOB old "${ROOT}/Ultima version *.cmd")
-if(old)
-    file(REMOVE ${old})
+if(NOT EXISTS "${EXE}")
+    message(FATAL_ERROR "Missing executable: ${EXE}")
 endif()
 file(RELATIVE_PATH exe "${ROOT}" "${EXE}")
 string(REPLACE "/" "\\" exe "${exe}")
-set(nl "\r\n")
-function(write_launcher name extra description)
-    file(WRITE "${ROOT}/${name}"
-    "@echo off${nl}"
-    "rem Ultima version compilada el ${stamp} (${description}). Se regenera en cada compilacion.${nl}"
-    "rem Idioma: el elegido en Ajustes (ingles la primera vez); para forzarlo: \"%~nx0\" ja o \"%~nx0\" en${nl}"
-    "setlocal${nl}"
-    "set LANG_OPT=${nl}"
-    "if /I \"%~1\"==\"ja\" set LANG_OPT=--language ja${nl}"
-    "if /I \"%~1\"==\"en\" set LANG_OPT=--language en${nl}"
-    "pushd \"%~dp0\"${nl}"
-    "\"%~dp0${exe}\" --root \"%~dp0.\" %LANG_OPT% --window --hold-on-stop 300000${extra}${nl}"
-    "popd${nl}")
-endfunction()
-write_launcher("Ultima version ${stamp}.cmd" "" "FPS elegibles en Ajustes")
+file(CONFIGURE OUTPUT "${ROOT}/Jugar.cmd" CONTENT [=[
+@echo off
+setlocal DisableDelayedExpansion
+set "language="
+set "renderer="
+set "hold=--hold-on-stop 300000"
+:args
+if "%~1"=="" goto run
+if /I "%~1"=="en" (
+    set "language=--language en"
+) else if /I "%~1"=="ja" (
+    set "language=--language ja"
+) else if /I "%~1"=="vulkan" (
+    set "renderer=--vulkan --vulkan-resident-batch"
+) else if /I "%~1"=="texturas" (
+    set "renderer=--vulkan --vulkan-resident-batch"
+    set "hold="
+) else (
+    echo Uso: %~nx0 [en^|ja] [vulkan^|texturas]
+    echo Sin opciones se usan los ajustes del juego.
+    if "%~1"=="/?" exit /b 0
+    exit /b 2
+)
+shift /1
+goto args
+:run
+pushd "%~dp0" || exit /b 1
+"%~dp0@exe@" --root "%~dp0." %language% --window %renderer% %hold%
+set "result=%errorlevel%"
+popd
+if not defined hold pause
+exit /b %result%
+]=] @ONLY NEWLINE_STYLE CRLF)

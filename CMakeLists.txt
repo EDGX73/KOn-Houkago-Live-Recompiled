@@ -69,7 +69,7 @@ target_include_directories(kon_launcher PRIVATE src)
 # comctl32: progress bar of the visible update dialog (src/update_dialog.hpp).
 target_link_libraries(kon_launcher PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32 shell32)
 target_link_options(kon_launcher PRIVATE -municode -mwindows)
-# Always leave one "Ultima version <fecha hora>.cmd" launcher for the newest build.
+# Keep Jugar.cmd pointing at the latest development build.
 add_custom_command(TARGET kon_boot_probe POST_BUILD COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}" "-DEXE=$<TARGET_FILE:kon_boot_probe>" -P "${CMAKE_SOURCE_DIR}/tools/write_latest_launcher.cmake" VERBATIM)
 # Icon and version information: the resource script compiled by zig rc and copied
 # into the executable after linking (zig c++ does not link .res files).

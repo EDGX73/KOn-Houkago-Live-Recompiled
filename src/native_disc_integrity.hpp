@@ -237,17 +237,26 @@ inline bool normalize_verified_executable(const std::filesystem::path& source,
     std::vector<char> buf(static_cast<std::size_t>(exact));
     if (!in.read(buf.data(), static_cast<std::streamsize>(exact))) return false;
     in.close();
-    const auto tmp = std::filesystem::path(destination.string() + ".norm");
+    auto tmp = destination;
+    tmp += ".norm";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out.write(buf.data(), static_cast<std::streamsize>(exact));
         out.flush();
-        if (!out) return false;
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
     }
-    std::filesystem::remove(destination, ec);
     std::filesystem::rename(tmp, destination, ec);
-    return !ec;
+    if (ec) {
+        std::error_code cleanup;
+        std::filesystem::remove(tmp, cleanup);
+        return false;
+    }
+    return true;
 }
 
 // Detect common mistakes (zip/7z/rar archives, xdelta patches, PS3 EBOOT.PBP)
@@ -292,16 +301,18 @@ inline std::string read_sfo_string(std::string_view sfo, std::string_view key_na
     if (count > 256 || 20u + count * 16u > sfo.size() || key_table >= sfo.size() || data_table >= sfo.size()) return {};
     for (std::size_t i = 0; i < count; ++i) {
         const std::size_t entry = 20u + i * 16u;
-        const std::size_t k_off = key_table + u16(entry);
+        const std::uint32_t k_rel = u16(entry);
         const std::uint16_t fmt = u16(entry + 2);
         const std::size_t len = u32(entry + 4);
-        const std::size_t d_off = data_table + u32(entry + 12);
-        if (k_off >= sfo.size()) continue;
+        const std::uint32_t d_rel = u32(entry + 12);
+        if (k_rel >= sfo.size() - key_table) continue;
+        const std::size_t k_off = key_table + k_rel;
         std::size_t k_end = k_off;
         while (k_end < sfo.size() && sfo[k_end] != '\0') ++k_end;
         if (sfo.substr(k_off, k_end - k_off) != key_name) continue;
         if (fmt != 0x0204u && fmt != 0x0004u) return {};
-        if (d_off >= sfo.size()) return {};
+        if (d_rel >= sfo.size() - data_table) return {};
+        const std::size_t d_off = data_table + d_rel;
         const std::size_t avail = std::min(len, sfo.size() - d_off);
         std::size_t d_end = d_off;
         while (d_end < d_off + avail && sfo[d_end] != '\0') ++d_end;
@@ -412,12 +423,12 @@ inline bool valid_disc(const std::filesystem::path& root, DiscKind kind) {
 inline void publish(const std::filesystem::path& staging,const std::filesystem::path& target){
     namespace fs=std::filesystem;
     if(!fs::exists(staging))throw std::runtime_error("Falta la extracción preparada");
-    const auto backup=fs::path(target.string()+".previous-"+
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto backup=target;
+    backup+=".previous-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const bool previous=fs::exists(target);
     if(previous)fs::rename(target,backup);
     try{fs::rename(staging,target);}
-    catch(...){if(previous)fs::rename(backup,target);throw;}
+    catch(...){if(previous){std::error_code rb;fs::rename(backup,target,rb);}throw;}
     if(previous){std::error_code cleanup;fs::remove_all(backup,cleanup);}
 }
 }

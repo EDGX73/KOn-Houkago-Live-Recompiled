@@ -1,32 +1,22 @@
 package com.edgx73.konrecompiled;
 
-import android.content.Context;
-import android.net.Uri;
-
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
-import java.util.zip.Deflater;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
-/**
- * Export/import of the player's data through the Storage Access Framework.
- *
- * <p>The ZIP contains only {@code filesDir/userdata} and {@code filesDir/config}.
- * Importing replaces those two trees (that is what the confirmation dialog
- * warns about) after writing a safety copy to cacheDir. filesDir itself and any
- * other files in it are never deleted.
- */
+/** Only the game's userdata and config directories participate in backups. */
 final class SaveArchive {
     private static final String[] ROOTS = {"userdata", "config"};
     private static final long MAX_IMPORT_BYTES = 512L * 1024 * 1024;
@@ -42,188 +32,165 @@ final class SaveArchive {
         }
     }
 
-    private SaveArchive() {
+    private SaveArchive() {}
+
+    interface Destination {
+        OutputStream open() throws IOException;
     }
 
-    /** Writes the ZIP to the document the user chose; returns the file count. */
-    static int exportTo(Context context, Uri uri) throws IOException {
-        try (OutputStream raw = context.getContentResolver().openOutputStream(uri, "w")) {
-            if (raw == null) {
-                throw new IOException("no se pudo abrir el archivo de destino");
+    /** Open the user's document only after a complete local backup exists. */
+    static int exportDocument(File gameRoot, File cache, Destination destination) throws IOException {
+        Path temp = Files.createTempFile(cache.toPath(), "kon-export-", ".zip");
+        try {
+            int files;
+            try (OutputStream local = Files.newOutputStream(temp)) {
+                files = exportTo(gameRoot, local);
             }
-            return zipRoots(context, raw);
+            try (OutputStream output = destination.open()) {
+                if (output == null) throw new IOException("No se pudo abrir el archivo de destino.");
+                Files.copy(temp, output);
+            }
+            return files;
+        } finally {
+            Files.deleteIfExists(temp);
         }
     }
 
-    /**
-     * Replaces userdata/config with the ZIP contents. The document is read twice:
-     * first to validate every entry, then to extract after the old data is gone.
-     */
-    static ImportResult importFrom(Context context, Uri uri) throws IOException {
-        int entries = 0;
-        try (InputStream raw = context.getContentResolver().openInputStream(uri)) {
-            if (raw == null) {
-                throw new IOException("no se pudo abrir el archivo elegido");
+    private static InstallTransaction transaction(File gameRoot) throws IOException {
+        return new InstallTransaction(gameRoot, ".save-import", ROOTS);
+    }
+
+    static synchronized void recover(File gameRoot) throws IOException {
+        transaction(gameRoot).close();
+    }
+
+    static synchronized int exportTo(File gameRoot, OutputStream output) throws IOException {
+        recover(gameRoot);
+        int files = zipRoots(gameRoot, output);
+        if (files == 0) throw new IOException("No hay partidas ni ajustes para exportar.");
+        return files;
+    }
+
+    static synchronized ImportResult importFrom(File gameRoot, File cache, InputStream input)
+            throws IOException {
+        try (InstallTransaction tx = transaction(gameRoot)) {
+            Path staging = tx.staging();
+            // The document provider may not permit a second read. Require a
+            // complete ZIP directory before making any change to live data.
+            Path archive = staging.resolve("input.zip");
+            try (OutputStream out = Files.newOutputStream(archive)) {
+                copy(input, out, MAX_IMPORT_BYTES + (16L << 20), null);
             }
-            try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
-                ZipEntry entry;
-                while ((entry = zip.getNextEntry()) != null) {
-                    if (++entries > MAX_ENTRIES) {
-                        throw new IOException("el ZIP tiene demasiadas entradas");
-                    }
-                    validateEntry(entry.getName());
-                    zip.closeEntry();
-                }
+            int files = extract(archive, staging);
+            File backup = File.createTempFile("kon-backup-", ".zip", cache);
+            try {
+                zipRoots(gameRoot, Files.newOutputStream(backup.toPath()));
+            } catch (IOException error) {
+                Files.deleteIfExists(backup.toPath());
+                throw error;
             }
+            tx.commit();
+            return new ImportResult(files, backup);
         }
-        if (entries == 0) {
-            throw new IOException("el archivo no es un ZIP válido o está vacío");
-        }
+    }
 
-        final String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-        final File backup = new File(context.getCacheDir(), "kon-backup-" + stamp + ".zip");
-        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(backup))) {
-            zipRoots(context, out);
-        }
-
-        for (String root : ROOTS) {
-            deleteContents(new File(context.getFilesDir(), root));
-        }
-
+    private static int extract(Path archive, Path staging) throws IOException {
+        Set<String> names = new HashSet<>();
+        long remaining = MAX_IMPORT_BYTES;
         int files = 0;
-        long total = 0L;
-        try (InputStream raw = context.getContentResolver().openInputStream(uri)) {
-            if (raw == null) {
-                throw new IOException("no se pudo volver a abrir el archivo elegido");
-            }
-            try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(raw))) {
-                ZipEntry entry;
-                while ((entry = zip.getNextEntry()) != null) {
-                    final File target = new File(context.getFilesDir(), entry.getName());
-                    final String basePath = context.getFilesDir().getCanonicalPath() + File.separator;
-                    if (!target.getCanonicalPath().startsWith(basePath)) {
-                        throw new IOException("el ZIP intenta escribir fuera del almacenamiento de la app");
+        try (ZipFile zip = new ZipFile(archive.toFile())) {
+            if (zip.size() > MAX_ENTRIES) throw new IOException("Demasiadas entradas en el ZIP.");
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = checkedName(entry.getName());
+                if (entry.isDirectory()) continue;
+                if (!names.add(name)) throw new IOException("Archivo repetido en el ZIP.");
+                if (entry.getSize() > remaining) throw new IOException("El ZIP supera el límite de tamaño.");
+                Path target = staging.resolve(name);
+                Files.createDirectories(target.getParent());
+                CRC32 crc = new CRC32();
+                try (InputStream in = zip.getInputStream(entry);
+                     OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+                    long size = copy(in, out, remaining, crc);
+                    if (size != entry.getSize() || crc.getValue() != entry.getCrc()) {
+                        throw new IOException("Hay un archivo dañado en el ZIP.");
                     }
-                    if (entry.isDirectory()) {
-                        if (!target.isDirectory() && !target.mkdirs()) {
-                            throw new IOException("no se pudo crear " + entry.getName());
-                        }
-                    } else {
-                        final File parent = target.getParentFile();
-                        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-                            throw new IOException("no se pudo crear la carpeta de " + entry.getName());
-                        }
-                        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
-                            final byte[] buffer = new byte[1 << 16];
-                            int read;
-                            while ((read = zip.read(buffer)) > 0) {
-                                total += read;
-                                if (total > MAX_IMPORT_BYTES) {
-                                    throw new IOException("el ZIP supera el tamaño máximo permitido");
-                                }
-                                out.write(buffer, 0, read);
-                            }
-                        }
-                        files++;
-                    }
-                    zip.closeEntry();
+                    remaining -= size;
                 }
+                files++;
             }
-        } catch (IOException error) {
-            throw new IOException("la importación falló; copia de seguridad en "
-                    + backup.getAbsolutePath() + ": " + error.getMessage(), error);
         }
-        return new ImportResult(files, backup);
-    }
-
-    private static int zipRoots(Context context, OutputStream raw) throws IOException {
-        int files = 0;
-        try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(raw))) {
-            zip.setLevel(Deflater.DEFAULT_COMPRESSION);
-            for (String root : ROOTS) {
-                files += addTree(zip, new File(context.getFilesDir(), root), root);
-            }
-            zip.finish();
+        if (files == 0 || remaining == MAX_IMPORT_BYTES) {
+            throw new IOException("El archivo no contiene partidas ni ajustes.");
         }
         return files;
     }
 
-    private static int addTree(ZipOutputStream zip, File file, String entryName) throws IOException {
-        if (!file.exists()) {
-            return 0;
+    private static String checkedName(String name) throws IOException {
+        String normalized = name.replace('\\', '/');
+        if (!(normalized.startsWith("userdata/") || normalized.startsWith("config/"))
+                || normalized.contains("//") || normalized.indexOf(':') >= 0
+                || normalized.indexOf('\0') >= 0) {
+            throw new IOException("El ZIP contiene una ruta no permitida.");
         }
-        if (file.isDirectory()) {
-            final File[] children = file.listFiles();
-            int files = 0;
-            if (children != null) {
-                for (File child : children) {
-                    files += addTree(zip, child, entryName + "/" + child.getName());
+        String[] parts = normalized.split("/");
+        if (parts.length > 64) throw new IOException("Demasiados niveles de carpetas en el ZIP.");
+        for (String part : parts) {
+            if (part.equals("..") || part.equals(".")) throw new IOException("Ruta no permitida.");
+        }
+        return normalized;
+    }
+
+    private static long copy(InputStream in, OutputStream out, long limit, CRC32 crc) throws IOException {
+        byte[] buffer = new byte[65536];
+        long total = 0;
+        for (int n; (n = in.read(buffer)) != -1;) {
+            total += n;
+            if (total > limit) throw new IOException("El ZIP supera el límite de tamaño.");
+            if (crc != null) crc.update(buffer, 0, n);
+            out.write(buffer, 0, n);
+        }
+        return total;
+    }
+
+    private static int zipRoots(File root, OutputStream output) throws IOException {
+        ExportBudget budget = new ExportBudget();
+        try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(output))) {
+            for (String name : ROOTS) {
+                File dir = new File(root, name);
+                if (!Files.notExists(dir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    addTree(zip, dir, name, budget);
                 }
             }
-            return files;
-        }
-        if (!file.isFile()) {
-            return 0;
-        }
-        zip.putNextEntry(new ZipEntry(entryName));
-        try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
-            final byte[] buffer = new byte[1 << 16];
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                zip.write(buffer, 0, read);
+            if (budget.files > 0 && budget.remaining == MAX_IMPORT_BYTES) {
+                throw new IOException("Todos los archivos están vacíos.");
             }
+        }
+        return budget.files;
+    }
+
+    private static final class ExportBudget {
+        int files;
+        long remaining = MAX_IMPORT_BYTES;
+    }
+
+    private static void addTree(ZipOutputStream zip, File file, String name, ExportBudget budget)
+            throws IOException {
+        if (Files.isSymbolicLink(file.toPath())) throw new IOException("Enlace no admitido en la copia.");
+        if (file.isDirectory()) {
+            checkedName(name + "/");
+            File[] children = file.listFiles();
+            if (children == null) throw new IOException("No se pudo leer " + name);
+            for (File child : children) addTree(zip, child, name + "/" + child.getName(), budget);
+            return;
+        }
+        if (!file.isFile()) throw new IOException("No se pudo leer " + name);
+        if (++budget.files > MAX_ENTRIES) throw new IOException("Demasiadas entradas en el ZIP.");
+        zip.putNextEntry(new ZipEntry(checkedName(name)));
+        try (InputStream input = Files.newInputStream(file.toPath())) {
+            budget.remaining -= copy(input, zip, budget.remaining, null);
         }
         zip.closeEntry();
-        return 1;
-    }
-
-    private static void validateEntry(String name) throws IOException {
-        if (name == null || name.isEmpty()) {
-            throw new IOException("el ZIP contiene una entrada sin nombre");
-        }
-        final String normalized = name.replace('\\', '/');
-        if (normalized.startsWith("/")) {
-            throw new IOException("el ZIP contiene una ruta absoluta");
-        }
-        final String[] parts = normalized.split("/");
-        if (parts.length == 0 || !("userdata".equals(parts[0]) || "config".equals(parts[0]))) {
-            throw new IOException("el ZIP contiene archivos fuera de userdata/ o config/");
-        }
-        for (String part : parts) {
-            if ("..".equals(part) || ".".equals(part)) {
-                throw new IOException("el ZIP contiene una ruta no permitida");
-            }
-        }
-        if (normalized.indexOf('\0') >= 0) {
-            throw new IOException("el ZIP contiene un nombre no válido");
-        }
-    }
-
-    /** Deletes the children of userdata or config, never the root or filesDir. */
-    private static void deleteContents(File directory) throws IOException {
-        if (!directory.exists()) {
-            return;
-        }
-        final File[] children = directory.listFiles();
-        if (children == null) {
-            return;
-        }
-        for (File child : children) {
-            deleteRecursively(child);
-        }
-    }
-
-    private static void deleteRecursively(File file) throws IOException {
-        if (file.isDirectory()) {
-            final File[] children = file.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    deleteRecursively(child);
-                }
-            }
-        }
-        if (!file.delete() && file.exists()) {
-            throw new IOException("no se pudo borrar " + file.getName());
-        }
     }
 }

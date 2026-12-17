@@ -106,17 +106,18 @@ final class TuCache {
     }
 
     static void atomicWrite(File target, byte[] data) throws IOException {
-        final File parent = target.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("cannot create " + parent);
+        final Path parent = target.toPath().toAbsolutePath().getParent();
+        Files.createDirectories(parent);
+        final Path temporary = Files.createTempFile(parent, target.getName() + ".tmp-", null);
+        try {
+            try (FileOutputStream output = new FileOutputStream(temporary.toFile())) {
+                output.write(data);
+                output.getFD().sync();
+            }
+            atomicMove(temporary.toFile(), target);
+        } finally {
+            Files.deleteIfExists(temporary);
         }
-        final File temporary = new File(parent, target.getName() + ".tmp-"
-                + Thread.currentThread().getId());
-        try (FileOutputStream output = new FileOutputStream(temporary)) {
-            output.write(data);
-            output.getFD().sync();
-        }
-        atomicMove(temporary, target);
     }
 
     /** Remove leftover .tmp-* files from a killed run. */

@@ -1,4 +1,5 @@
 #include "native_files.hpp"
+#include "test_directory.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -7,7 +8,9 @@ int main(int argc,char** argv){try {
     if(argc!=2)throw std::runtime_error("Project root required");
     const std::filesystem::path root=argv[1];
     for(const auto language:{"ja","en"}) {
-        kon::ContentMount mount(root,language);kon::NativeFiles files(mount,root/"work/io_fixture");
+        const kon::test::TestDirectory fixture(root / "work/tests");
+        kon::ContentMount mount(root, language);
+        kon::NativeFiles files(mount, fixture.path());
         const auto fd=files.open("disc0:/PSP_GAME/USRDIR/std.cpk",0x4001u);
         require(fd==3,"First descriptor should be 3");std::array<std::uint8_t,16> bytes{};
         require(files.read(fd,bytes)==16 && bytes[0]=='C' && bytes[1]=='P' && bytes[2]=='K',"Real language archive header not read");

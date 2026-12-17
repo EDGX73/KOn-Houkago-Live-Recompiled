@@ -32,8 +32,8 @@ public:
   if(!frame || !frame->complete || frame->initial_vram.size()!=psprecomp::GuestMemory::kVramSize)throw std::invalid_argument("Render worker requires a complete immutable frame");
   std::lock_guard lock(mutex_);check();
   if(current_ && frame->timestamp_us<=current_->timestamp_us)throw std::invalid_argument("Render input timestamps must increase");
-  if(current_ && current_->timestamp_us>consumed_timestamp_)++stats_.replaced_inputs;
-  previous_=std::move(current_);current_=std::move(frame);++revision_;condition_.notify_all();
+  if(current_ && !current_consumed_)++stats_.replaced_inputs;
+  previous_=std::move(current_);current_=std::move(frame);current_consumed_=false;++revision_;condition_.notify_all();
  }
  void set_rate(unsigned fps){NativeRenderTimeline validate(fps);std::lock_guard lock(mutex_);check();fps_=fps;++rate_revision_;condition_.notify_all();}
  std::shared_ptr<const Output> latest()const{std::lock_guard lock(mutex_);check();return output_;}
@@ -44,17 +44,17 @@ public:
  }
 private:
  Factory factory_;Clock clock_;unsigned fps_;mutable std::mutex mutex_;std::condition_variable condition_;std::thread thread_;
- bool stopping_=false,ready_=false;std::string error_;
- std::uint64_t revision_=0,rate_revision_=0,consumed_timestamp_=0;
+ bool stopping_=false,ready_=false,current_consumed_=true;std::string error_;
+ std::uint64_t revision_=0,rate_revision_=0;
  std::shared_ptr<const NativeRenderFrame> previous_,current_;
  std::shared_ptr<const Output> output_;Stats stats_;
  void check()const{if(!error_.empty())throw std::runtime_error(error_);if(stopping_)throw std::runtime_error("Render worker is stopped");}
  void run()noexcept{try{
   auto gpu=factory_();if(!gpu)throw std::runtime_error("Render factory returned no GPU");
   std::unique_lock lock(mutex_);NativeRenderTimeline timeline(fps_);ready_=true;condition_.notify_all();
-  std::uint64_t applied_rate=rate_revision_,skipped_total=0,last_source=~0ull;double last_fraction=-1;
+  std::uint64_t applied_rate=rate_revision_,last_source=~0ull;double last_fraction=-1;
   while(!stopping_){
-   if(applied_rate!=rate_revision_){skipped_total+=timeline.skipped_deadlines();timeline.set_rate(fps_);applied_rate=rate_revision_;}
+   if(applied_rate!=rate_revision_){timeline.set_rate(fps_);applied_rate=rate_revision_;}
    if(!current_){condition_.wait(lock,[this]{return stopping_ || bool(current_);});continue;}
    const auto now=clock_();
    if(!timeline.due(now)){
@@ -62,14 +62,14 @@ private:
     condition_.wait_for(lock,std::chrono::microseconds(timeline.until_due(now)),[&]{return stopping_ || revision_!=revision || rate_revision_!=rate;});continue;
    }
    const auto previous=previous_,current=current_;
-   const auto rate=applied_rate;consumed_timestamp_=current->timestamp_us;
+   const auto rate=applied_rate;current_consumed_=true;
    // Interpolation uses one source period of buffering. A transition that
    // cannot match resources/topology preserves current geometry explicitly.
    double alpha=1;
    if(previous && previous->timestamp_us<current->timestamp_us)
     alpha=NativeRenderTimeline::fraction(now,previous->timestamp_us,current->timestamp_us,current->timestamp_us-previous->timestamp_us);
    if(current->timestamp_us==last_source && alpha==last_fraction){
-    stats_.skipped_deadlines=skipped_total+timeline.skipped_deadlines();continue;
+    stats_.skipped_deadlines=timeline.skipped_deadlines();continue;
    }
    lock.unlock();
    auto frame=previous && alpha<1?interpolate_native_frame(*previous,*current,alpha):*current;
@@ -84,10 +84,13 @@ private:
    std::shared_ptr<Output> result;
    if(current->timestamp_us!=last_source || fraction!=last_fraction){
     result=std::make_shared<Output>();result->source=current;result->presentation_us=now;result->fraction=fraction;result->vram=replay_native_frame(frame,*gpu);
-    last_source=current->timestamp_us;last_fraction=fraction;
    }
-   lock.lock();stats_.skipped_deadlines=skipped_total+timeline.skipped_deadlines();
-   if(result && !stopping_ && rate==rate_revision_){result->sequence=++stats_.completed;output_=std::move(result);}
+   lock.lock();stats_.skipped_deadlines=timeline.skipped_deadlines();
+   if(result && !stopping_ && rate==rate_revision_){
+    // A rate change can invalidate work in flight. Only deduplicate published frames.
+    last_source=current->timestamp_us;last_fraction=fraction;
+    result->sequence=++stats_.completed;output_=std::move(result);
+   }
   }
   lock.unlock(); // Destroy the GPU on its owning thread after its last replay.
  }catch(const std::exception& e){std::lock_guard lock(mutex_);error_=e.what();ready_=true;condition_.notify_all();}

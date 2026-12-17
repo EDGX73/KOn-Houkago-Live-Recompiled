@@ -6,6 +6,7 @@
 #include "host_clock.hpp"
 #include "launcher_ui.hpp"
 #include "native_port_settings.hpp"
+#include "test_directory.hpp"
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -14,11 +15,82 @@
 #include <thread>
 
 int main() {
-    const auto base = std::filesystem::temp_directory_path() /
-        ("kon_launcher_test_040_" + std::to_string(GetCurrentProcessId()));
+    const kon::test::TestDirectory fixture;
+    const auto& base = fixture.path();
     std::error_code ec;
-    if (!std::filesystem::create_directory(base, ec)) return 1;
     std::filesystem::create_directories(base / "config");
+    {
+        std::atomic<bool> failed=false;
+        bool caught=false;
+        try {
+            kon::run_build_workers(3,failed,[&]{kon::write_text(base / "missing" / "key","key");});
+        } catch(const std::runtime_error&) { caught=true; }
+        assert(caught && failed);
+        assert(kon::sha256_bytes("abc",3)=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    // Fail after the last replacement, then retry with the same package.
+    {
+        namespace fs = std::filesystem;
+        const auto root = base / "update";
+        const auto package = base / "package";
+        const auto previous = base / "previous";
+        fs::create_directories(root);
+        fs::create_directories(package / "bin");
+        std::ofstream(root / "launcher.exe") << "old";
+        std::ofstream(package / "launcher.exe") << "new";
+        std::ofstream(package / "bin/helper.dll") << "helper";
+        for (auto name : {"Config", "USERDATA", "analysis", "recomp_cache", "mods", "Assets/Locales"}) {
+            fs::create_directories(package / name);
+            std::ofstream(package / name / "private") << "ignored";
+        }
+        auto read = [](const fs::path& path) {
+            std::ifstream input(path);
+            std::string value;
+            input >> value;
+            return value;
+        };
+        bool failed = false;
+        try {
+            kon::apply_update_files(root, package, previous, [](auto, auto done, auto total) {
+                assert(total == 2);
+                if (done == total) throw std::runtime_error("simulated failure");
+            });
+        } catch (const std::runtime_error& error) {
+            failed = std::string(error.what()) == "simulated failure";
+        }
+        assert(failed && read(root / "launcher.exe") == "old");
+        assert(!fs::exists(root / "bin/helper.dll") && !fs::exists(previous));
+        kon::apply_update_files(root, package, previous);
+        assert(read(root / "launcher.exe") == "new");
+        assert(read(root / "bin/helper.dll") == "helper");
+        assert(!fs::exists(root / "config") && !fs::exists(root / "userdata"));
+        assert(read(previous / "launcher.exe") == "old");
+        assert(!fs::exists(base / "in_progress.marker"));
+        // Simulate replacing a running launcher: keep an open handle with FILE_SHARE_DELETE
+        // on the replaced file so renaming `previous` itself would fail on Windows NTFS.
+        {
+            const auto locked_root = base / "locked_update";
+            const auto locked_pkg = base / "locked_package";
+            const auto locked_prev = base / "locked_previous";
+            fs::create_directories(locked_root);
+            fs::create_directories(locked_pkg);
+            std::ofstream(locked_root / "launcher.exe") << "running";
+            std::ofstream(locked_pkg / "launcher.exe") << "updated";
+            HANDLE hold = CreateFileW((locked_root / "launcher.exe").c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            assert(hold != INVALID_HANDLE_VALUE);
+            kon::apply_update_files(locked_root, locked_pkg, locked_prev);
+            CloseHandle(hold);
+            assert(read(locked_root / "launcher.exe") == "updated");
+            assert(read(locked_prev / "launcher.exe") == "running");
+            assert(!fs::exists(base / "in_progress.marker"));
+        }
+        // Verify json_field handles missing colon and null values without wraparound.
+        assert(kon::json_field(R"({"tag_name":"v1.0","body":null})", "body").empty());
+        assert(kon::json_field(R"({"other":"x","tag_name")", "tag_name").empty());
+        assert(kon::json_field(R"({"tag_name": "v1.0"})", "tag_name") == "v1.0");
+    }
 
     // 1. ControlsState save -> ButtonMap load round-trip across all 5 device sections.
     {
@@ -93,11 +165,12 @@ int main() {
         assert(kon::read_port_setting(ini,"logic_fps") == "60");
         assert(kon::read_port_setting(ini,"audio_block_ms") == "17.5");
         assert(kon::read_port_setting(ini,"custom") == "42");
-        std::filesystem::create_directory(ini.string() + ".tmp");
-        assert(!kon::write_port_settings(ini, {{"logic_fps","30"},{"audio_block_ms","12"}}));
+        // A failed settings write must return false and leave no orphan temporary file.
+        const auto blocked_parent = base / "blocked_parent";
+        { std::ofstream(blocked_parent) << "file"; }
+        assert(!kon::write_port_settings(blocked_parent / "settings.ini", {{"logic_fps","30"}}));
         assert(kon::read_port_setting(ini,"logic_fps") == "60");
         assert(kon::read_port_setting(ini,"audio_block_ms") == "17.5");
-        std::filesystem::remove(ini.string() + ".tmp", ec);
 
         // FPS counter customization parsing & persistence.
         assert(kon::parse_fps_position("top_left") == kon::FpsPosition::TopLeft);
@@ -135,7 +208,6 @@ int main() {
         assert(t3 > t2);
     }
 
-    std::filesystem::remove_all(base, ec);
     std::cout << "PASS native_launcher_test: controls round-trip, locale packs, settings.ini, HostClock pause/resume\n";
     return 0;
 }

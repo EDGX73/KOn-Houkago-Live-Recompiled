@@ -60,6 +60,7 @@ public:
         status_=4u;deadline_=now+2000u;return 0;
     }
     std::uint32_t mode()const{return mode_;}
+    std::uint32_t data_size()const{return word(124);}
     std::uint32_t result()const{return result_;}
     bool startup_complete()const{return started_ && status_==0u && mode_==0u && (result_==no_data || result_==0u);}
     const std::filesystem::path& path()const{return path_;}
@@ -93,7 +94,11 @@ private:
         validate(word(116),word(120),save.sections[0]);
         for(unsigned n=0;n<4;++n){const auto descriptor=1412u+n*16u;if(word(descriptor))validate(word(descriptor),word(descriptor+4),save.sections[n+1]);}
         const auto restore=[&](unsigned pointer,const auto& bytes){for(unsigned n=0;n<bytes.size();++n)memory_.store8(pointer+n,bytes[n]);};
-        restore(word(116),save.sections[0]);memory_.store32(pointer_+124,static_cast<unsigned>(save.sections[0].size()));restore(pointer_+128,save.metadata);
+        restore(word(116),save.sections[0]);
+        const auto main_size=static_cast<std::uint32_t>(save.sections[0].size());
+        memory_.store32(pointer_+124,main_size);
+        for(unsigned n=0;n<4;++n)request_[124u+n]=std::uint8_t(main_size>>(8u*n));
+        restore(pointer_+128,save.metadata);
         for(unsigned n=0;n<4;++n){const auto descriptor=1412u+n*16u;if(word(descriptor)){restore(word(descriptor),save.sections[n+1]);memory_.store32(pointer_+descriptor+8,static_cast<unsigned>(save.sections[n+1].size()));}}
     }
     void advance(std::uint64_t now){if(now>=deadline_){if(status_==1u)status_=2u;else if(status_==4u)status_=0;}}

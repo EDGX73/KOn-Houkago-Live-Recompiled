@@ -240,13 +240,19 @@ public:
         UpdateWindow(hwnd_);
 
         MSG msg{};
-        while (!done_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (!IsDialogMessageW(hwnd_, &msg)) {
+        BOOL gm = 0;
+        while (!done_) {
+            gm = GetMessageW(&msg, nullptr, 0, 0);
+            if (gm <= 0) break;
+            if (!hwnd_ || !IsDialogMessageW(hwnd_, &msg)) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-        if (owner_) {
+        const bool got_quit = !done_ && gm == 0;
+        if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
+        if (got_quit) PostQuitMessage(int(msg.wParam));
+        if (owner_ && IsWindow(owner_)) {
             EnableWindow(owner_, TRUE);
             SetForegroundWindow(owner_);
         }
@@ -423,6 +429,10 @@ private:
         case WM_DESTROY:
             if (self) self->done_ = true;
             return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (self) self->hwnd_ = nullptr;
+            break;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }

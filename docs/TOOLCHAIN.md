@@ -95,8 +95,17 @@ es el comportamiento de uso definido por upstream. El registro está en
 `build/content_mount_test.exe`. Se ejecutó con la raíz del proyecto y terminó
 con código 0. El registro es `analysis/content_mount_test.log`.
 
-La prueba comprobó los archivos reales JP/EN, sonido compartido, persistencia
-del idioma en `work/tests/language.ini`, rechazo de rutas inválidas y rechazo
-del idioma español mientras falta su pack. Esto valida el componente de montaje;
-no prueba la ejecución del motor, gráficos, canciones, controles o guardado del
-juego. Estas herramientas y pruebas de componentes no constituyen un port jugable.
+La prueba actual lee los archivos reales JP/EN y comprueba el sonido compartido.
+Usa una carpeta temporal propia para verificar la persistencia, las rutas
+inválidas y el comportamiento antes y después de añadir un paquete español
+sintético. La carpeta se retira al terminar. El alcance es el montaje de
+contenido. Las canciones, el audio y el guardado requieren pruebas independientes.
+
+## Pruebas Java en el PC
+
+Desde la raíz, ejecuta `python -B tools/run_java_tests.py` con un JDK 21.
+Puedes indicar su ruta mediante `--java-home`. El comando compila las clases
+de prueba y sus dependencias en un directorio temporal, prepara entradas
+sintéticas para la caché y verifica la importación de texturas. Para comprobar
+un ZIP propio usa `--texture-zip <ruta>`. La prueba de gestos
+`TouchControlsTest` necesita un dispositivo o emulador Android.

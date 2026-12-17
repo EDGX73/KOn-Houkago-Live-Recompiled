@@ -1,6 +1,5 @@
 #include "control_replay.hpp"
 #include "native_controls.hpp"
-#include "control_replay.hpp"
 #include <iostream>
 #include <stdexcept>
 void check(bool condition,const char* text){if(!condition)throw std::runtime_error(text);}
@@ -37,6 +36,12 @@ int main(){try{
     check(replay.at(99).buttons==0 && replay.at(100).buttons==8 && replay.at(199).y==255 && replay.at(200).buttons==0,"Replay boundaries lost controller presses/releases");
     kon::ControlReplay short_replay;short_replay.events={{15000,{8,128,128}},{35000,{0,128,128}}};
     kon::NativeControls timed([&](std::uint64_t tick){return short_replay.at(tick);});timed.set_cycle(10000,0);
+    timed.update(10000);
+    check(timed.peek_pad(14999).buttons==0 && timed.peek_pad(15000).buttons==8,
+          "Peek used the future sample deadline instead of the current time");
+    timed.update(30000);
+    check(timed.peek_pad(34999).buttons==8 && timed.peek_pad(35000).buttons==0,
+          "Peek anticipated the release of a held button");
     timed.update(50000);check(timed.read(tap_memory,tap_out,8)==5,"Timed source lost delayed sampling deadlines");
     const std::array<unsigned,5> expected_presses{0,8,8,0,0};
     for(unsigned n=0;n<5;++n)check(tap_memory.load32(tap_out+n*16)==(n+1)*10000 && tap_memory.load32(tap_out+n*16+4)==expected_presses[n],"Render stall erased a replay pulse or backdated its release");

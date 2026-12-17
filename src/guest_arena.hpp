@@ -25,7 +25,8 @@ public:
             if(!parameter || (parameter&(parameter-1u))) return IllegalAlignment;
             alignment=std::max<std::uint64_t>(alignment,parameter);
         }
-        const auto rounded=(static_cast<std::uint64_t>(size)+255u)&~std::uint64_t{255};
+        const std::uint64_t extra=(type==2)?(parameter&255u):0u;
+        const auto rounded=(static_cast<std::uint64_t>(size)+extra+255u)&~std::uint64_t{255};
         if(!size || rounded>static_cast<std::uint64_t>(end_)-begin_) return AllocationFailed;
         const auto try_interval=[&](auto it)->std::optional<std::uint32_t> {
             const std::uint64_t lo=it->first,hi=lo+it->second;

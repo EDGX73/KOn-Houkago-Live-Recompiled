@@ -4,13 +4,11 @@
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0,std430) buffer Storage0 {uint w0[];};
 layout(set=0,binding=1,std430) buffer Storage1 {uint w1[];};
-layout(set=0,binding=2,std430) buffer Storage2 {uint w2[];};
-const uint kChunk=33554432u; // 128 MiB words: the guaranteed maxStorageBufferRange
-uint wLoad(uint i){if(i<kChunk)return w0[i];i-=kChunk;if(i<kChunk)return w1[i];i-=kChunk;return w2[i];}
-void wStore(uint i,uint v){if(i<kChunk){w0[i]=v;return;}i-=kChunk;if(i<kChunk){w1[i]=v;return;}i-=kChunk;w2[i]=v;}
-
-uint wAtomicAdd(uint i,uint v){if(i<kChunk)return atomicAdd(w0[i],v);i-=kChunk;if(i<kChunk)return atomicAdd(w1[i],v);i-=kChunk;return atomicAdd(w2[i],v);}// Host-visible copy of the storage: presentable images only, relative to binding 3.
-layout(set=0,binding=3,std430) writeonly buffer Host {uint host[];};
+layout(set=0,binding=2,std430) writeonly buffer Host {uint host[];};
+const uint kChunk=33554432u; // 128 MiB in 32-bit words
+uint wLoad(uint i){return i<kChunk?w0[i]:w1[i-kChunk];}
+void wStore(uint i,uint v){if(i<kChunk)w0[i]=v;else w1[i-kChunk]=v;}
+uint wAtomicAdd(uint i,uint v){if(i<kChunk)return atomicAdd(w0[i],v);return atomicAdd(w1[i-kChunk],v);}
 
 // Pipeline variant (specialization constant 0): 1 compiles only the 4x block
 // pass, 2 only the per-sample enlarged pass (2x, 3x): much smaller programs
@@ -258,10 +256,14 @@ uvec4 shadeBatchHires(uvec2 gid,uvec2 lid){
 // first covered sample, so layered scenes cost a quarter of the shading.
 void shadeJobBlock(uint j,uint bx,uint by,inout uint color[4],inout uint zold[4],inout uvec4 counts,inout bool zdirty,inout bool loaded,inout bool zloaded,uint pixel,uint zpixel){
  uint flags=wLoad(j+10);
- if((bx+1u)/N<wLoad(j+6)||(by+1u)/N<wLoad(j+7)||bx/N>=wLoad(j+8)||by/N>=wLoad(j+9))return;
+ uint jx0=wLoad(j+6),jy0=wLoad(j+7),jx1=wLoad(j+8),jy1=wLoad(j+9);
+ if((bx+1u)/N<jx0||(by+1u)/N<jy0||bx/N>=jx1||by/N>=jy1)return;
  ivec2 a=ivec2(wLoad(j),wLoad(j+1))*int(N),b=ivec2(wLoad(j+2),wLoad(j+3))*int(N),c=ivec2(wLoad(j+4),wLoad(j+5))*int(N);
  float eb[4],ec[4];uint mask=0u;
- for(uint s=0u;s<4u;++s){ivec2 p=ivec2((bx+(s&1u))*16u+8u,(by+(s>>1u))*16u+8u);float fea=fedge(a,b,p),feb=fedge(b,c,p),fec=fedge(c,a,p);eb[s]=feb;ec[s]=fec;
+ for(uint s=0u;s<4u;++s){
+  uint ox=(bx+(s&1u))/N,oy=(by+(s>>1u))/N;
+  if(ox<jx0||ox>=jx1||oy<jy0||oy>=jy1)continue;
+  ivec2 p=ivec2((bx+(s&1u))*16u+8u,(by+(s>>1u))*16u+8u);float fea=fedge(a,b,p),feb=fedge(b,c,p),fec=fedge(c,a,p);eb[s]=feb;ec[s]=fec;
   if(!(fea<0.0||feb<0.0||fec<0.0||(fea==0.0&&(flags&8)==0)||(feb==0.0&&(flags&16)==0)||(fec==0.0&&(flags&32)==0)))mask|=1u<<s;}
  mask&=insideMask;
  if(mask==0u)return;

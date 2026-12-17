@@ -17,7 +17,7 @@ Outputs:
 Usage (PowerShell):
   python tools\\make_android_apk.py
 
-The versionName is read from src/kon_version.h; versionCode defaults to 600.
+The versionName is read from src/kon_version.h; versionCode defaults to 601.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "android" / "app"
 PACKAGE = "com.edgx73.konrecompiled"
 EXPECTED_REPO = "EDGX73/KOn-Houkago-Live-Recompiled"
-DEFAULT_VERSION_CODE = 600
+DEFAULT_VERSION_CODE = 601
 MIN_SDK = 26
 TARGET_SDK = 36
 DEFAULT_ABIS = ("arm64-v8a", "x86_64")
@@ -788,31 +788,50 @@ def write_manifest(
     return path
 
 
-def build(args: argparse.Namespace) -> int:
-    version_name, _, _, _ = read_version_header()
-    version_code = args.version_code if args.version_code is not None else DEFAULT_VERSION_CODE
-    if version_code <= 0:
-        raise BuildError("--version-code must be positive")
-    abis = tuple(part.strip() for part in args.abis.split(",") if part.strip())
+def parse_abis(value: str) -> tuple[str, ...]:
+    abis = tuple(part.strip() for part in value.split(",") if part.strip())
+    if not abis or len(set(abis)) != len(abis):
+        raise BuildError("select at least one ABI and list each ABI only once")
     for abi in abis:
         if abi not in ABI_TRIPLES:
             raise BuildError(f"unsupported ABI {abi!r}; known: {', '.join(ABI_TRIPLES)}")
+    return abis
 
-    java_home = find_java_home(args.java_home)
-    sdk = find_sdk(args.sdk)
-    build_tools = find_build_tools(sdk, args.build_tools)
-    ndk = find_ndk(args.ndk, sdk)
-    android_jar = sdk / "platforms" / f"android-{TARGET_SDK}" / "android.jar"
-    java_exe = java_home / "bin" / "java.exe"
-    javac_exe = java_home / "bin" / "javac.exe"
-    keytool = java_home / "bin" / "keytool.exe"
-    aapt2 = build_tools / "aapt2.exe"
-    zipalign = build_tools / "zipalign.exe"
-    apksigner_jar = build_tools / "lib" / "apksigner.jar"
-    d8_jar = build_tools / "lib" / "d8.jar"
-    for tool in (java_exe, javac_exe, keytool, aapt2, zipalign, apksigner_jar, d8_jar, android_jar):
-        if not tool.is_file():
-            raise BuildError(f"missing build tool: {tool}")
+
+def checked_version_code(value: int | None) -> int:
+    code = DEFAULT_VERSION_CODE if value is None else value
+    if code <= 0:
+        raise BuildError("--version-code must be positive")
+    return code
+
+
+class AndroidTools:
+    """Resolve and check the same tools before any APK builder changes its output."""
+
+    def __init__(self, args: argparse.Namespace):
+        java_bin = find_java_home(args.java_home) / "bin"
+        sdk = find_sdk(args.sdk)
+        build_tools = find_build_tools(sdk, args.build_tools)
+        self.ndk = find_ndk(args.ndk, sdk)
+        self.android_jar = sdk / "platforms" / f"android-{TARGET_SDK}" / "android.jar"
+        self.java = java_bin / "java.exe"
+        self.javac = java_bin / "javac.exe"
+        self.keytool = java_bin / "keytool.exe"
+        self.aapt2 = build_tools / "aapt2.exe"
+        self.zipalign = build_tools / "zipalign.exe"
+        self.apksigner_jar = build_tools / "lib" / "apksigner.jar"
+        self.d8_jar = build_tools / "lib" / "d8.jar"
+        for tool in (self.java, self.javac, self.keytool, self.aapt2, self.zipalign,
+                     self.apksigner_jar, self.d8_jar, self.android_jar):
+            if not tool.is_file():
+                raise BuildError(f"missing build tool: {tool}")
+
+
+def build(args: argparse.Namespace) -> int:
+    version_name, _, _, _ = read_version_header()
+    version_code = checked_version_code(args.version_code)
+    abis = parse_abis(args.abis)
+    tools = AndroidTools(args)
 
     build_dir = ROOT / "build" / "android_apk"
     if build_dir.exists() and not args.skip_native:
@@ -826,19 +845,19 @@ def build(args: argparse.Namespace) -> int:
     manifest = stage_manifest(build_dir, version_name, version_code)
     license_assets = stage_licenses(build_dir)
 
-    libraries = build_native(build_dir, ndk, abis, args.skip_native)
+    libraries = build_native(build_dir, tools.ndk, abis, args.skip_native)
 
     compiled = build_dir / "resources.zip"
-    run([aapt2, "compile", "--dir", resources, "-o", compiled])
+    run([tools.aapt2, "compile", "--dir", resources, "-o", compiled])
     base_apk = build_dir / "base.apk"
     run(
         [
-            aapt2,
+            tools.aapt2,
             "link",
             "-o",
             base_apk,
             "-I",
-            android_jar,
+            tools.android_jar,
             "--manifest",
             manifest,
             "-R",
@@ -851,18 +870,18 @@ def build(args: argparse.Namespace) -> int:
         ]
     )
 
-    classes_jar, _ = compile_java(javac_exe, android_jar, build_dir)
-    dex = make_dex(java_exe, d8_jar, android_jar, build_dir, classes_jar)
+    classes_jar, _ = compile_java(tools.javac, tools.android_jar, build_dir)
+    dex = make_dex(tools.java, tools.d8_jar, tools.android_jar, build_dir, classes_jar)
     unsigned = package_apk(base_apk, dex, libraries, build_dir)
 
     aligned = build_dir / "aligned.apk"
-    run([zipalign, "-p", "-f", "4", unsigned, aligned])
+    run([tools.zipalign, "-p", "-f", "4", unsigned, aligned])
 
-    password_file = ensure_keystore(keytool, args.store_password)
+    password_file = ensure_keystore(tools.keytool, args.store_password)
     signed = build_dir / f"KOn-Houkago-Live-Recompiled-{version_name}-android.apk"
-    signature, schemes = sign_apk(java_exe, apksigner_jar, aligned, signed, password_file)
+    signature, schemes = sign_apk(tools.java, tools.apksigner_jar, aligned, signed, password_file)
 
-    verify_badging(aapt2, signed, version_name, version_code, abis)
+    verify_badging(tools.aapt2, signed, version_name, version_code, abis)
     entries = audit_apk(signed, abis)
 
     output_dir = Path(args.out).resolve() if args.out else ROOT / "dist" / "android"

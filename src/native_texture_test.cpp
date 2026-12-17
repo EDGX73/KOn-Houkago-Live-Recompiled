@@ -1,8 +1,59 @@
 #include "native_texture.hpp"
 #include "native_renderer.hpp"
+#include "test_directory.hpp"
+#include <cstdio>
 #include <iostream>
 #include <stdexcept>
 void check(bool ok,const char* text){if(!ok)throw std::runtime_error(text);}
+static void check_partial_palette(psprecomp::GuestMemory& memory){
+    // Loading only the first 32 bytes retains the remaining palette bytes.
+    // HD packs hash the loaded prefix, so the two draws can use different art.
+    const kon::test::TestDirectory fixture;
+    const auto& folder=fixture.path();
+    std::filesystem::create_directory(folder/"textures");
+    std::ofstream(folder/"textures.ini")<<"[options]\nhash=xxh64\nignoreAddress=true\n";
+    kon::GeState state;
+    auto& r=state.registers;
+    r[0xA0]=0x820000;r[0xA8]=0x080008;r[0xB8]=0x303;r[0xC3]=5;r[0xC5]=0xff03;
+    std::array<std::uint8_t,64> data{};
+    for(unsigned i=0;i<data.size();++i){
+        data[i]=i%8;memory.store8(0x08820000u+i,data[i]);state.clut[i]=i+1;
+    }
+    const auto digest=kon::pack::data_hash(data,8,8,8,8,false);
+    for(unsigned size:{32u,64u}){
+        const auto top=0x303u^kon::pack::hash32(kon::pack::Bytes(state.clut).first(size))^r[0xC5];
+        char name[40];std::snprintf(name,sizeof(name),"00000000%08x%08x.png",top,digest);
+        std::ofstream(folder/"textures"/name)<<"fixture";
+    }
+    auto& mods=kon::TextureMods::instance();
+    check(mods.load({{"hd",folder,true}},nullptr)==2,"Synthetic pack was not indexed");
+    kon::NativeTexture::Cache cache;
+    cache.set_epoch(5);
+    state.clut_loaded_bytes=64;
+    kon::NativeTexture whole(memory,state);
+    check(whole.prepare_cache(cache) && whole.pack_key().id,"Missing full palette replacement");
+    cache.pin(whole.decoded_token());
+    state.clut_loaded_bytes=32;
+    kon::NativeTexture partial(memory,state);
+    partial.prepare_cache(cache);
+    const auto expected=mods.identify(data,8,8,8,8,0x303,kon::pack::Bytes(state.clut).first(32),r[0xC5]);
+    check(expected.id && expected!=whole.pack_key() && partial.pack_key()==expected,
+          "Shorter CLUT load reused the previous HD texture");
+    check(whole.decoded_token()!=partial.decoded_token(),"Different HD replacements shared one GPU token");
+    check(whole.sample(0,0,false)==partial.sample(0,0,false),"A shorter palette write changed retained texels");
+    cache.unpin(whole.decoded_token());
+    kon::NativeTexture same(memory,state);
+    check(!same.prepare_cache(cache) && same.pack_key()==expected,"Repeated palette prefix missed the cache");
+    state.clut[0]^=1;
+    kon::NativeTexture changed(memory,state);
+    check(changed.prepare_cache(cache) && !changed.pack_key().id,"New palette contents kept an obsolete replacement");
+    r[0xC3]=3;
+    kon::NativeTexture direct(memory,state);direct.prepare_cache(cache);
+    state.clut_loaded_bytes=64;
+    kon::NativeTexture unchanged(memory,state);
+    check(!unchanged.prepare_cache(cache),"Direct color depends on an unrelated CLUT load");
+    mods.load({},nullptr);
+}
 int main(){try{
     psprecomp::GuestMemory memory;kon::GeState s;auto& r=s.registers;constexpr std::uint32_t image=0x08820000u;
     r[0xA0]=0x820000;r[0xA8]=0x080004;r[0xB8]=0x0102;r[0xC3]=3;
@@ -158,5 +209,6 @@ int main(){try{
     for(unsigned n=0;n<4;++n){const unsigned x=(n/2)*2,y=(n%2)*2;const auto p=vertices+n*12;memory.store16(p,x);memory.store16(p+2,y);memory.store16(p+4,0xFFFF);memory.store16(p+6,x);memory.store16(p+8,y);memory.store16(p+10,0);}
     kon::NativeRenderer renderer(memory);check(renderer.draw(s,4,4) && renderer.draw_pixels==4 && s.vertex_address==vertices+48,"Textured strip did not draw actual layout");
     for(unsigned n=0;n<4;++n)check(memory.load32(0x04000000u+((n/2)*512+n%2)*4)==(colors[n]&0xFFFFFFu),"Texture coordinates, channel packing or shared edge failed in framebuffer");
-    std::cout<<"PASS: original UV16/4444 layout, swizzled/nibble/palette textures, wrapping, bilinear centers and native textured pixels\n";return 0;
+    check_partial_palette(memory);
+    std::cout<<"PASS: original UV16/4444 layout, swizzled/nibble/palette textures, HD pack identity, wrapping, bilinear centers and native textured pixels\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

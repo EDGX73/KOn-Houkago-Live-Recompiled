@@ -70,6 +70,7 @@ public:
         while(total<bytes.size()){
             const auto n=::send(handle_,bytes.data()+total,bytes.size()-total,MSG_NOSIGNAL);
             if(n<0){if(errno==EINTR)continue;return false;}
+            if(n==0)return false;
             total+=static_cast<std::size_t>(n);
         }
         return true;
@@ -83,7 +84,7 @@ public:
         char probe;const auto r=::recv(handle_,&probe,1,MSG_PEEK|MSG_DONTWAIT);
         if(r==0)return false;  // the other side closed
         if(r<0){if(errno==EAGAIN || errno==EWOULDBLOCK){count=0;return true;}return false;}
-        int waiting=0;if(ioctl(handle_,FIONREAD,&waiting))return false;count=static_cast<std::size_t>(waiting);return true;
+        int waiting=0;if(ioctl(handle_,FIONREAD,&waiting) || waiting<0)return false;count=static_cast<std::size_t>(waiting);return true;
 #endif
     }
     // Reads and discards exactly `count` waiting bytes.
@@ -92,7 +93,14 @@ public:
 #ifdef _WIN32
         DWORD read=0;return ReadFile(handle_,buffer.data(),DWORD(count),&read,nullptr);
 #else
-        return ::recv(handle_,buffer.data(),count,0)>=0;
+        std::size_t total=0;
+        while(total<count){
+            const auto n=::recv(handle_,buffer.data()+total,count-total,0);
+            if(n<0){if(errno==EINTR)continue;return false;}
+            if(n==0)return false;
+            total+=static_cast<std::size_t>(n);
+        }
+        return true;
 #endif
     }
     void close(){

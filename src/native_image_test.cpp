@@ -4,6 +4,7 @@
 // Huffman). Checked against the expected texels and, on Windows, against WIC.
 #include "platform/png.hpp"
 #include "platform/image.hpp"
+#include "test_directory.hpp"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -92,7 +93,8 @@ std::vector<std::uint8_t> build(const Case& c,std::vector<std::uint32_t>& expect
 int main(int argc,char** argv){
     try{
         const std::filesystem::path root=argc>1?argv[1]:".";
-        const std::filesystem::path temp=std::filesystem::temp_directory_path()/"kon_native_image_test.png";
+        const kon::test::TestDirectory fixture(root / "work/tests");
+        const auto temp = fixture.path() / "image.png";
         unsigned cases=0,wic=0,wic16=0;
         for(const unsigned color:{0u,2u,3u,4u,6u})for(const unsigned depth:{1u,2u,4u,8u,16u}){
             const bool valid=color==0 || (color==3 && depth<=8) || ((color==2 || color==4 || color==6) && depth>=8);
@@ -131,7 +133,21 @@ int main(int argc,char** argv){
 #endif
         bool rejected=false;try{auto broken=bytes;broken.resize(bytes.size()/2);kon::platform::decode_png(broken,w,h);}catch(const std::runtime_error&){rejected=true;}
         check(rejected,"truncated PNG rejected");
-        std::filesystem::remove(temp);
+        auto corrupted=bytes;
+        corrupted[29]^=1; // IHDR checksum only
+        rejected=false;
+        try{kon::platform::decode_png(corrupted,w,h);}catch(const std::runtime_error&){rejected=true;}
+        check(rejected,"PNG with a damaged chunk checksum accepted");
+        auto invalid=zlib_stored({1,2,3});
+        invalid.back()^=1;
+        rejected=false;
+        try{kon::platform::png_detail::inflate(invalid,3);}catch(const std::runtime_error&){rejected=true;}
+        check(rejected,"Damaged zlib checksum accepted");
+        // Stored DEFLATE block > 255 bytes catches unsequenced len_lo/len_hi byte-swapping.
+        std::vector<std::uint8_t> stored_payload(300);
+        for(std::size_t i=0;i<stored_payload.size();++i)stored_payload[i]=static_cast<std::uint8_t>(i*7u+3u);
+        const auto stored_inflated=kon::platform::png_detail::inflate(zlib_stored(stored_payload),stored_payload.size());
+        check(stored_inflated==stored_payload,"Stored DEFLATE >255 bytes round-trip failed");
         std::cout<<"PASS: own PNG decoder, "<<cases<<" synthetic cases (all color types, depths, filters, palette/tRNS, Adam7) and the icon; "
                  <<wic<<" bit-exact comparisons with WIC, "<<wic16<<" 16-bit ones within one step\n";
         return 0;

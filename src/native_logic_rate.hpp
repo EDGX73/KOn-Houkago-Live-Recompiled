@@ -34,7 +34,8 @@ inline RateMirror& rate_mirror() noexcept { static RateMirror mirror; return mir
 } // namespace detail
 inline void bind_rate_mirror(std::uint32_t* ticks,std::uint32_t* step30,std::uint32_t* fps,float* exact,float* smooth) noexcept {
     auto& mirror=detail::rate_mirror();
-    mirror={ticks,step30,fps,exact,smooth};
+    if(ticks && step30 && fps && exact && smooth)mirror={ticks,step30,fps,exact,smooth};
+    else mirror={};
 }
 inline bool rate_mirror_bound() noexcept { return detail::rate_mirror().ticks!=nullptr; }
 } // namespace kon
@@ -45,13 +46,20 @@ public:
     static constexpr double kTickUs=1001000.0/60.0;
     static bool supported(unsigned fps){return fps>=30 && fps<=240;}
     // Takes effect at the next logic frame; safe at any moment.
-    void set_target(unsigned fps){if(supported(fps) && fps!=target_){target_=fps;have_last_=false;}}
+    void set_target(unsigned fps){
+        if(!supported(fps) || fps==target_)return;
+        // Discard any old catch-up deadline, not the time already spent in
+        // this frame. The first deadline at the new rate uses its real start.
+        target_=fps;due_=last_start_;
+        realign_=original() && have_last_;
+    }
     unsigned target()const{return target_;}
     bool original()const{return target_==kOriginal;}
-    bool needs_initial_vblank()const{return original() && !have_last_;}
+    bool needs_initial_vblank()const{return original() && (!have_last_ || realign_);}
     void align_original(std::uint64_t deadline){
-        original_frame();
-        due_=last_start_=double(deadline);have_last_=true;
+        if(realign_ && !fixed_step_)advance(double(deadline)-last_start_);
+        else original_frame();
+        due_=last_start_=double(deadline);have_last_=true;realign_=false;
     }
     // Diagnostics (RAM snapshots, traces): every frame is exactly one period of
     // game time regardless of how long it really took.
@@ -63,7 +71,7 @@ public:
     // Original mode: the game's own vblank wait, published constants.
     // Whole 60 Hz ticks and 30 FPS steps published so far (diagnostics).
     std::uint64_t published_ticks=0,published_steps30=0;
-    void original_frame(){published_ticks+=2;published_steps30+=1;publish(2u,2.0,1u,30u);acc60_=acc30_=0.0;have_last_=false;}
+    void original_frame(){published_ticks+=2;published_steps30+=1;publish(2u,2.0,1u,30u);acc60_=acc30_=0.0;have_last_=realign_=false;}
     // PC modes: called when a logic frame ends at `now` (us).  Returns when the
     // next frame starts.  Frames are due on a fixed timeline (one period
     // apart): after an occasional slow frame the next ones start at once until
@@ -80,7 +88,12 @@ public:
             due_+=period;if(double(now)-due_>2.0*period)due_=double(now);
             start=std::max(double(now),due_);elapsed=fixed_step_?period:start-last_start_;
         }else due_=start;
-        last_start_=start;have_last_=true;
+        last_start_=start;have_last_=true;realign_=false;
+        advance(elapsed);
+        return static_cast<std::uint64_t>(std::ceil(start));
+    }
+private:
+    void advance(double elapsed){
         // Keep elapsed time even below 15 FPS. Bound long discontinuities
         // separately. Do not divide by zero on identical clock readings.
         const double ticks=std::clamp(elapsed,1.0,250000.0)/kTickUs;
@@ -89,9 +102,7 @@ public:
         published_ticks+=std::uint64_t(whole);published_steps30+=std::uint64_t(step30);
         publish(static_cast<std::uint32_t>(whole),ticks,static_cast<std::uint32_t>(step30),
                 static_cast<std::uint32_t>(std::clamp(std::lround(60.0/ticks),1l,long(target_))));
-        return static_cast<std::uint64_t>(std::ceil(start));
     }
-private:
     static void publish(std::uint32_t ticks,double exact,std::uint32_t step30,std::uint32_t fps){
         kon_logic_frame_ticks=ticks;kon_logic_frame_ticks_f=static_cast<float>(exact);kon_logic_step30=step30;kon_logic_fps=fps;
         kon_logic_smooth_factor=static_cast<float>(1.0-std::pow(0.5,exact*0.5));
@@ -100,24 +111,26 @@ private:
             *mirror.fps=fps;*mirror.smooth=kon_logic_smooth_factor;
         }
     }
-    unsigned target_=kOriginal;double last_start_=0.0,due_=0.0;bool have_last_=false,fixed_step_=false,jitter_=false,flip_=false;double acc60_=0.0,acc30_=0.0;
+    unsigned target_=kOriginal;double last_start_=0.0,due_=0.0;bool have_last_=false,realign_=false,fixed_step_=false,jitter_=false,flip_=false;double acc60_=0.0,acc30_=0.0;
 };
 
 // Evaluate windows of delivered frames, not individual shader compilation
 // stalls. Never persist a temporary scale. A failed recovery backs off to
 // avoid repeatedly reallocating GPU planes during a song.
 class AdaptiveScale {
-    unsigned limit_=1, current_=1, frames_=0, slow_=0, fast_=0, recovery_=20;
+    unsigned limit_=1, current_=1, frames_=0, slow_=0, fast_=0, recovery_=20, target_=0;
     std::uint64_t start_=0;
 public:
     void reset(unsigned limit){
         limit_=current_=std::clamp(limit,1u,4u);
-        frames_=slow_=fast_=0;start_=0;recovery_=20;
+        target_=frames_=slow_=fast_=0;start_=0;recovery_=20;
     }
     unsigned sample(std::uint64_t now,unsigned target,bool allow_recover=true){
         if(limit_==1)return 0;
-        if(!start_ || now<start_ || now-start_>2000000){
-            frames_=slow_=fast_=0;start_=now;return 0;
+        // A partial window from a different target is neither a missed
+        // deadline nor evidence that a previous downshift can be undone.
+        if(!target || target!=target_ || now<start_ || now-start_>2000000){
+            target_=target;frames_=slow_=fast_=0;start_=now;return 0;
         }
         ++frames_;
         // In sustained 3D scenes react after two slow half-seconds. Require

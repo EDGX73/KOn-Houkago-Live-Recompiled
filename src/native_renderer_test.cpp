@@ -1,10 +1,96 @@
 #include "native_renderer.hpp"
 #include "native_renderer_state.hpp"
+#include "native_video_settings.hpp"
 #include "native_vulkan_storage.hpp"
 #include <iostream>
 #include <string>
 #include <stdexcept>
 void check(bool c,const char* message){if(!c)throw std::runtime_error(message);}
+namespace {
+struct DrawVerifier final:kon::NativeGpuRaster {
+    std::size_t draws=0,triangles=0,encoded_words=0;
+    void set_encoded_jobs(std::span<const std::uint32_t> words)override{encoded_words=words.size();}
+    kon::NativeGpuRasterStats raster(std::span<std::uint32_t>,std::span<std::uint32_t>,
+        std::span<const std::uint32_t>,std::span<const kon::NativeGpuRasterTriangle> jobs,
+        const std::array<std::uint32_t,32>&)override{
+        check(encoded_words==jobs.size()*kon::kFixedJobWords,"Draw lost its encoded geometry");
+        check(jobs.front().xy[0]==0 && jobs.front().xy[1]==0,"Draw read overwritten vertex bytes");
+        ++draws;triangles+=jobs.size();encoded_words=0;return {};
+    }
+};
+void check_reused_draws(psprecomp::GuestMemory& memory){
+    DrawVerifier backend;
+    kon::NativeRenderer renderer(memory,1);
+    renderer.set_gpu_raster(&backend);renderer.set_draw_queue(true);renderer.set_async(true);
+    constexpr unsigned at=0x08840000;
+    kon::GeState state;
+    auto& r=state.registers;
+    r[0x12]=0x800100;r[0x9d]=512;r[0xd2]=3;r[0x16]=r[0xd5]=(1u<<10u)|255u;
+    for(unsigned i=0;i<256;++i){
+        memory.store16(at+i*6,i/2);memory.store16(at+i*6+2,(i&1)*2);memory.store16(at+i*6+4,0);
+    }
+    // Run more than a full turn of the ring. At most 16 draws are live,
+    // even though each slot will eventually see a large mesh.
+    unsigned long long expected=0;
+    for(unsigned i=0;i<4096;++i){
+        const unsigned n=i<2048?256u:(i%3==0?4u:32u);
+        state.vertex_address=at;
+        check(renderer.draw(state,4,n) && state.vertex_address==at+n*6,"Failed to submit strip");
+        memory.store16(at,200); // the worker must see the submitted snapshot
+        if(i%16==15)renderer.drain();
+        memory.store16(at,0);
+        expected+=n-2;
+    }
+    const auto held=renderer.retained_draw_bytes();
+    std::cout<<"retained_draw_bytes="<<held<<" draws="<<backend.draws<<" triangles="<<backend.triangles<<'\n';
+    check(backend.draws==4096 && backend.triangles==expected,"Reusing buffers lost a draw or triangle");
+    check(held<=16u*1024u*1024u,"Idle draw slots retained the largest mesh seen by every slot");
+}
+void check_pool_budget(psprecomp::GuestMemory& memory){
+    DrawVerifier backend;
+    kon::NativeRenderer renderer(memory,1);
+    renderer.set_gpu_raster(&backend);renderer.set_draw_queue(true);renderer.set_async(true);
+    constexpr unsigned at=0x08840000,max_n=1100;
+    // Non-degenerate strip inside the viewport regardless of vertex count.
+    for(unsigned i=0;i<max_n;++i){
+        memory.store16(at+i*6,(i&1)*4);memory.store16(at+i*6+2,((i>>1)&1)*4);memory.store16(at+i*6+4,0);
+    }
+    kon::GeState state;
+    auto& r=state.registers;
+    r[0x12]=0x800100;r[0x9d]=512;r[0xd2]=3;r[0x16]=r[0xd5]=(1u<<10u)|255u;
+    // Every storage class (9..16 up to 1025+) with many queued draws before
+    // draining: the pool must stay within its shared per-class budgets and
+    // still deliver every triangle unchanged.
+    const unsigned counts[]{12,24,48,96,192,384,768,1100};
+    unsigned long long expected=0;
+    for(unsigned n:counts)for(unsigned j=0;j<96;++j){
+        state.vertex_address=at;
+        check(renderer.draw(state,4,n) && state.vertex_address==at+n*6,"Failed to submit pool budget strip");
+        expected+=n-2;
+    }
+    renderer.drain();
+    const auto held=renderer.retained_draw_bytes();
+    std::cout<<"pool_budget_retained_bytes="<<held<<" draws="<<backend.draws<<" triangles="<<backend.triangles<<" expected="<<expected<<'\n';
+    check(backend.draws==8*96 && backend.triangles==expected,"Pool budget test lost a draw or triangle");
+    check(held<=16u*1024u*1024u,"Draw pool exceeded its 16 MiB budget");
+}
+void check_video_requests(){
+    using kon::VideoRequest;
+    VideoRequest out;
+    check(!kon::take_video_request(out),"Empty video request queue reported a request");
+    kon::request_video({0,0,-1,-1});
+    check(!kon::take_video_request(out),"All-default video request was not ignored");
+    kon::request_video({60,0,-1,-1});kon::request_video({0,2,-1,-1});
+    check(kon::take_video_request(out) && out.fps==60 && out.scale==2 && out.fullscreen==-1 && out.show_fps==-1,"Partial video requests did not merge");
+    check(!kon::take_video_request(out),"Taken video request was not cleared");
+    kon::request_video({0,0,0,0});
+    check(kon::take_video_request(out) && out.fullscreen==0 && out.show_fps==0 && out.fps==0 && out.scale==0,"Explicit disable flags were lost");
+    kon::request_video({300,20,1,1});
+    check(kon::take_video_request(out) && out.fps==255 && out.scale==15 && out.fullscreen==1 && out.show_fps==1,"Video request values were not clamped");
+    kon::request_video({120,3,-1,-1});kon::request_video({0,0,1,-1});kon::request_video({0,0,-1,0});
+    check(kon::take_video_request(out) && out.fps==120 && out.scale==3 && out.fullscreen==1 && out.show_fps==0,"Multiple pending video requests did not merge");
+}
+}
 int main(){try{
     // Independent endpoint/channel expectations for the captured song blend.
     check(kon::NativeBlend::supported(0xA2) && kon::NativeBlend::supported(0x32),"Observed blend rejected");
@@ -30,6 +116,14 @@ int main(){try{
     // a view spanning the VRAM mirror boundary must retain wrapped accesses.
     for(unsigned base:{0x08880000u,0x041FFFF8u}){
         kon::NativeMemoryView view(mem,base,16,true),checked(mem,base,16,true,true);
+        for(auto* region : {&view,&checked}){
+            bool rejected=false;
+            try{region->store32(13,0xdeadbeef);}catch(const std::out_of_range&){rejected=true;}
+            check(rejected,"Drawing view wrote past its last byte");
+            rejected=false;
+            try{(void)region->load16(SIZE_MAX);}catch(const std::out_of_range&){rejected=true;}
+            check(rejected,"Drawing view accepted a wrapped byte offset");
+        }
         view.store32(1,0xA1B2C3D4u);view.store16(8,0x1234u);
         check(checked.load32(1)==0xA1B2C3D4u && checked.load16(8)==0x1234u,"Native view lost unaligned/mirrored bytes");
         checked.store32(10,0x31415926u);check(view.load32(10)==0x31415926u && mem.load32(base+10)==0x31415926u,"Native view bypassed memory aliases");
@@ -144,12 +238,21 @@ int main(){try{
     check(chunk_of(kChunkWords-1)==0 && offset_in_chunk(kChunkWords-1)==kChunkWords-1,"Last word of a chunk belongs to it");
     check(chunk_of(kChunkWords)==1 && offset_in_chunk(kChunkWords)==0 && chunk_of(2u*kChunkWords)==2,"Chunk boundary is off by one");
     check(chunk_of(0)==0 && offset_in_chunk(0)==0,"First word is not chunk 0 offset 0");
-    constexpr std::uint64_t kState=85'983'232u; // words actually used by the backend
-    check(chunk_count(kState)==3,"State must split into three ranges");
-    check(chunk_words(kState,0)==kChunkWords && chunk_words(kState,1)==kChunkWords && chunk_words(kState,2)==kState-2u*kChunkWords,"Range sizes are wrong");
-    check(chunk_words(kState,0)+chunk_words(kState,1)+chunk_words(kState,2)==kState,"Ranges do not cover the state");
-    check(chunk_words(kState,2)<=kChunkWords && chunk_words(kState,3)==0,"Range exceeds the limit or invents a fourth chunk");
-    check(chunk_count(2u*kState)==6,"Two buffers need six ranges");
+    for(bool mobile:{false,true}){
+        const Layout layout(mobile);
+        check(layout.fits_shaders() && chunk_count(layout.raster_words)==2,"Raster storage must fit in two ranges");
+        check(chunk_words(layout.raster_words,0)==kChunkWords &&
+              chunk_words(layout.raster_words,1)==layout.raster_words-kChunkWords &&
+              chunk_words(layout.raster_words,2)==0,"Raster descriptors do not cover exactly the working set");
+        check(layout.host_words-layout.raster_words==Layout::scanout_words &&
+              chunk_count(Layout::scanout_words)==1,"Scanouts need a separate bounded host range");
+        constexpr unsigned mib=1024u*1024u;
+        check(layout.host_words*4u==(mobile?230u:294u)*mib &&
+              layout.raster_words*4u==(mobile?162u:226u)*mib,"Unexpected storage budget");
+    }
     check(chunk_offset_aligned(1,256) && chunk_offset_aligned(2,4096) && !chunk_offset_aligned(1,268435456),"Chunk offsets do not respect minStorageBufferOffsetAlignment");
-    std::cout<<"PASS: clear formats/masks, flat triangle strips, shared-edge coverage, blend/stencil, culling, alpha/depth and scissor, renderer name, storage chunks\n";return 0;
+    check_video_requests();
+    check_reused_draws(mem);
+    check_pool_budget(mem);
+    std::cout<<"PASS: clear formats/masks, flat triangle strips, shared-edge coverage, blend/stencil, culling, alpha/depth and scissor, renderer name, storage chunks, queued draw reuse\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -37,7 +38,13 @@ public:
     std::uint64_t device_underruns()const{return underruns_.load(std::memory_order_relaxed);}
     // Blocking writers may queue about 24 ms ahead (KON_AUDIO_QUEUE_MS; 0 keeps
     // the original one-buffer-ahead behaviour).
-    NativeAudio(){const char* ms=std::getenv("KON_AUDIO_QUEUE_MS");mixer_.min_queued_frames=std::uint64_t((ms?std::stod(ms):24.0)*44.1);}
+    NativeAudio(){
+        double ms=24.0;
+        if(const char* raw=std::getenv("KON_AUDIO_QUEUE_MS")){
+            try{const double parsed=std::stod(raw);if(std::isfinite(parsed))ms=std::clamp(parsed,0.0,200.0);}catch(const std::exception&){ms=24.0;}
+        }
+        mixer_.min_queued_frames=static_cast<std::uint64_t>(ms*44.1);
+    }
     ~NativeAudio(){stopping_.store(true);if(worker_.joinable())worker_.join();}  // then device_ closes
     NativeAudio(const NativeAudio&)=delete;NativeAudio& operator=(const NativeAudio&)=delete;
     std::uint32_t reserve(std::int32_t requested,unsigned frames,unsigned format){
@@ -45,11 +52,11 @@ public:
         if(requested<0){requested=-1;for(unsigned n=0;n<8;++n)if(!mixer_.channels[n].reserved && mixer_.channels[n].queue.empty()){requested=n;break;}if(requested<0)return 0x80260005u;}
         if(static_cast<unsigned>(requested)>=8 || mixer_.channels[requested].reserved || !mixer_.channels[requested].queue.empty())return invalid_channel;
         if(!valid_frames(frames))return 0x80260006u;if(format!=0 && format!=0x10)return 0x80260007u;
+        // Leave the channel available if opening the device or creating its
+        // worker fails. The worker takes mutex_ before consuming channel data.
+        if(!device_.is_open())device_.open();
+        if(!worker_.joinable())worker_=std::thread([this]{run();});
         mixer_.reserve(requested,frames,format);
-        if(!device_.is_open()){
-            device_.open();
-            worker_=std::thread([this]{run();});
-        }
         return requested;
     }
     std::uint32_t release(unsigned channel){std::lock_guard lock(mutex_);check_failure();if(channel>=8)return invalid_channel;auto& c=mixer_.channels[channel];if(!c.reserved)return not_reserved;c.reserved=false;return 0;}
@@ -107,11 +114,11 @@ private:
             send(staging);send(staging);std::uint64_t timeline=2u*block,steps=0;unsigned cursor=0;auto start=now_us();
             while(!stopping_.load()){
                 if(paused_.load(std::memory_order_acquire)){
-                    device_.set_paused(true);
+                    try{device_.set_paused(true);}catch(const std::exception& error){++device_errors;warn(error.what());}
                     const auto pause_begin=now_us();
                     while(paused_.load(std::memory_order_acquire) && !stopping_.load())wait.wait_for(10000);
                     start+=now_us()-pause_begin;
-                    if(!stopping_.load())device_.set_paused(false);
+                    if(!stopping_.load())try{device_.set_paused(false);}catch(const std::exception& error){++device_errors;warn(error.what());}
                     continue;
                 }
                 retire();playback();const auto next=start+(steps+1u)*64000000ull/44100u;const auto now=now_us();
@@ -120,7 +127,7 @@ private:
                 cursor+=64;++steps;
                 if(cursor==block){
                     while(device_.queued()>=4 && !stopping_.load()){wait.wait_for(500);retire();playback();}
-                    if(stopping_.load())break;retire();if(!device_.queued())underruns_.fetch_add(1,std::memory_order_relaxed);
+                    if(stopping_.load())break;retire();if(device_.tracks_queue() && !device_.queued())underruns_.fetch_add(1,std::memory_order_relaxed);
                     send(staging);timeline+=block;cursor=0;
                 }
             }

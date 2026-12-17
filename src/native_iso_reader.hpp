@@ -361,6 +361,7 @@ private:
         if (pos > raw_size_) throw std::runtime_error("Bloque CSO fuera del archivo (CSO truncado).");
         if (plain) {
             if (pos + expected_len > std::min(raw_size_, next_pos)) throw std::runtime_error("Bloque CSO sin comprimir truncado.");
+            cached_block_ = 0xFFFFFFFFu;
             cached_data_.resize(cso_block_size_, 0);
             read_raw(pos, cached_data_.data(), expected_len);
         } else {
@@ -430,6 +431,7 @@ private:
     }
 
     void walk(std::uint32_t lba, std::uint32_t size, const std::string& prefix, int depth) {
+        if (!size) return;
         directory_bytes_+=size;
         if (depth > 16 || ++directory_count_ > 8192 || directory_bytes_ > (64u << 20))
             throw std::runtime_error("Directorio de la imagen no válido. Usa una imagen de PSP ULJM05709 sin dañar.");

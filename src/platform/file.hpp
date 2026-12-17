@@ -122,6 +122,7 @@ public:
         while(total<data.size()){
             const auto done=::write(handle_,data.data()+total,data.size()-total);
             if(done<0){if(errno==EINTR)continue;return last_file_error();}
+            if(!done)return FileError::Other;
             total+=static_cast<std::size_t>(done);
         }
         count=static_cast<std::uint32_t>(total);

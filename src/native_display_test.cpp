@@ -3,6 +3,55 @@
 #include <iostream>
 #include <stdexcept>
 void check(bool c,const char* message){if(!c)throw std::runtime_error(message);}
+static void check_composition(psprecomp::GuestMemory& memory){
+    constexpr unsigned width=480,height=272,stride=512,base=0x04000000;
+    constexpr std::uint32_t padding=0x12345678u;
+    kon::NativeDisplay display(memory);
+    display.set_mode(0,width,height);
+    std::atomic<int> readers{0};
+    for(unsigned format=0;format<4;++format)for(unsigned scale:{2u,3u,4u}){
+        const unsigned bytes=format==3?4u:2u,pitch=width*scale+11u;
+        const kon::NativeDisplay::Buffer buffer{base,stride,format};
+        std::vector<std::uint32_t> snap(stride*height,0),samples(stride*height*scale*scale);
+        for(unsigned i=0;i<samples.size();++i)samples[i]=0xff000000u|((i*0x2135u)&0xffffffu);
+        const kon::NativeHiresView view{samples.data(),snap,scale,stride,width,height,&readers};
+        auto* raw=memory.raw_pointer(base,stride*height*bytes);
+        std::memset(raw,0,stride*height*bytes);
+        raw[width*bytes]=1; // pitch padding never affects visible tiles
+        const auto initial=display.hires_fallback_tiles();
+        auto clean=display.hires_compose(buffer,view);
+        check(clean && readers==1 && display.hires_fallback_tiles()==initial,"Clean image or reservation lost");
+        std::vector<std::uint32_t> out(pitch*height*scale,padding);
+        clean({out.data(),pitch,true});
+        for(unsigned y=0;y<height*scale;++y)for(unsigned x=0;x<pitch;++x){
+            const auto v=x<width*scale?samples[y*stride*scale+x]:0;
+            const auto expected=x<width*scale?((v&0xff00ff00u)|((v&255u)<<16u)|((v>>16u)&255u)):padding;
+            check(out[y*pitch+x]==expected,"Clean RGBA scanout corrupted a pixel or row padding");
+        }
+        clean={};check(!readers,"Dropped frame retained its reader");
+        const auto put=[&](unsigned x,unsigned y,std::uint32_t value){
+            std::memcpy(raw+(y*stride+x)*bytes,&value,bytes);
+        };
+        put(0,0,0x44332211u);put(15,15,0x33554433u);put(16,0,0x00221177u);
+        put(width-1,height-1,0xaabbccddu);
+        const auto original=display.pixels(buffer);
+        auto mixed=display.hires_compose(buffer,view);
+        check(mixed && readers==1 && display.hires_fallback_tiles()==initial+3,"Dirty tile count wrong");
+        std::memset(raw,0,stride*height*bytes); // guest can write again before deferred painting
+        for(bool rgba:{false,true}){
+            mixed({out.data(),pitch,rgba});
+            for(unsigned y=0;y<height*scale;++y)for(unsigned x=0;x<pitch;++x){
+                if(x>=width*scale){check(out[y*pitch+x]==padding,"Touched row padding");continue;}
+                const unsigned sx=x/scale,sy=y/scale;
+                const bool changed=(sx<32 && sy<16) || (sx>=width-16 && sy>=height-16);
+                const auto color=changed?original[sy*width+sx]:samples[y*stride*scale+x];
+                const auto expected=rgba?((color&0xff00ff00u)|((color&255u)<<16u)|((color>>16u)&255u)):color;
+                check(out[y*pitch+x]==expected,"Mixed scanout lost a frozen tile or an enlarged sample");
+            }
+        }
+        mixed={};check(!readers,"Composed frame retained its reader");
+    }
+}
 int main(){try {
     check(kon::psp_pixel_bgra(0x001Fu,0)==0xFFFF0000u,"565 red conversion incorrect");
     check(kon::psp_pixel_bgra(0x07E0u,0)==0xFF00FF00u,"565 green conversion incorrect");
@@ -40,5 +89,6 @@ int main(){try {
     const auto frames=display.submitted_frames();
     check(display.set_buffer(0,512,3,0)==0 && display.pixels()[0]==0xFF000000u,"Display disable failed");
     display.update(50000);check(display.submitted_frames()==frames,"Disabled display or repeated refresh must not fabricate frames");
-    std::cout<<"PASS: native pixel conversion, mapped framebuffer scanout and vblank-latched swaps\n";return 0;
+    check_composition(rt.memory());
+    std::cout<<"PASS: native pixel conversion, padded scanout, frozen tiles and vblank-latched swaps\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

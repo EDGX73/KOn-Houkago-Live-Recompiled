@@ -34,6 +34,12 @@ int main(){try {
     const auto before=ge.state.vertex_address;mem.store32(list,0xFF123456u);mem.store32(list+4,0x0F000000u);mem.store32(list+8,0x0C000000u);
     unsigned nop_finishes=0;ge.enqueue(list,0,-1);ge.process(draw,[&](auto&,auto,auto){++nop_finishes;});
     check(nop_finishes==1 && ge.state.vertex_address==before,"NOP FF changed execution or blocked completion");
+    // Queue entry must be popped before the finish callback executes so an
+    // exception inside finish does not leave a finished ID stuck at queue.front().
+    ge.enqueue(list,0,-1);
+    bool popped_before_finish=false;
+    try{ge.process(draw,[&](auto&,auto,auto){popped_before_finish=ge.queue.empty();throw std::runtime_error("finish threw");});}catch(const std::runtime_error&){}
+    check(popped_before_finish && ge.queue.empty(),"GE queue was not popped before finish callback");
     // Host quantum boundaries preserve CALL/RET, vertex consumption, primitive
     // order, and the one actual completion after FINISH/END.
     kon::GeQueue full(mem),sliced(mem);constexpr unsigned slice_list=0x08820000u;

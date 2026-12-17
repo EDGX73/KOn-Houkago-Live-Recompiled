@@ -1,6 +1,7 @@
 #include "content_mount.hpp"
 #include "native_mods.hpp"
 #include "native_image_wic.hpp"
+#include "test_directory.hpp"
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -25,27 +26,36 @@ int main(int argc, char** argv) {
             try { (void)mount.resolve(path); } catch (const std::exception&) { rejected = true; }
             require(rejected, "Invalid disc path was accepted");
         }
-        const auto settings = root / "work/tests/language.ini";
+        const kon::test::TestDirectory sandbox(root / "work/tests");
+        const auto settings = sandbox.path() / "language.ini";
+        std::ofstream(settings) << "# user preferences\nfps=60\n";
         mount.save_setting(settings);
         require(kon::ContentMount::read_setting(settings) == "en", "English setting did not persist");
         mount.select("ja");
         mount.save_setting(settings);
         require(kon::ContentMount::read_setting(settings) == "ja", "Japanese setting did not persist");
-        bool missing_spanish = false;
-        try { mount.select("es"); } catch (const std::exception&) { missing_spanish = true; }
-        require(missing_spanish, "Spanish pack unexpectedly exists");
-        require(mount.language() == "ja", "Failed locale selection changed active locale");
+        require(kon::read_port_setting(settings, "fps") == "60", "Language change lost FPS");
+        std::ifstream saved(settings);
+        std::string firstLine;
+        std::getline(saved, firstLine);
+        require(firstLine == "# user preferences", "Language change lost comments");
         // Synthetic archives in an isolated root exercise adding languages
         // without shipping or altering original commercial resources.
-        const auto fixture=root/"work/tests/locale_extension";
+        const auto& fixture = sandbox.path();
         const auto fake_archive=[&](const std::string& folder,const std::string& file){
             const auto path=fixture/folder/"PSP_GAME/USRDIR"/file;
             std::filesystem::create_directories(path.parent_path());std::ofstream out(path,std::ios::binary);out<<"synthetic test resource";
         };
         fake_archive("analysis/extracted/jp","std.cpk");fake_archive("analysis/extracted/jp","snd.cpk");
-        fake_archive("analysis/extracted/en","std.cpk");fake_archive("assets/locales/es","std.cpk");
+        fake_archive("analysis/extracted/en","std.cpk");
+        kon::ContentMount extensible(fixture, "ja");
+        bool missing_spanish = false;
+        try { extensible.select("es"); } catch (const std::runtime_error&) { missing_spanish = true; }
+        require(missing_spanish, "Missing language pack was accepted");
+        require(extensible.language() == "ja", "Failed locale selection changed active locale");
+        fake_archive("assets/locales/es","std.cpk");
         fake_archive("assets/locales/pt-br","std.cpk");
-        kon::ContentMount extensible(fixture,"es");
+        extensible.select("es");
         require(extensible.resolve("disc0:/PSP_GAME/USRDIR/std.cpk")==std::filesystem::weakly_canonical(fixture/"assets/locales/es/PSP_GAME/USRDIR/std.cpk"),"Spanish pack not selected");
         require(extensible.resolve("disc0:/PSP_GAME/USRDIR/snd.cpk")==std::filesystem::weakly_canonical(fixture/"analysis/extracted/jp/PSP_GAME/USRDIR/snd.cpk"),"Custom language duplicated shared sound");
         extensible.select("pt-br");extensible.save_setting(fixture/"settings.ini");
@@ -81,6 +91,10 @@ int main(int argc, char** argv) {
         std::ofstream(pack/"textures.ini")<<"[options]\nhash = xxh64\nignoreAddress=true\nreduceHash=true\n";
         const std::uint8_t data[]={11,22,33,44,55,66,77,88};
         const auto digest=kon::pack::data_hash(data,2,2,2,16,true);
+        require(!kon::pack::data_hash(data,2,2,0,16,true) &&
+                !kon::pack::data_hash(data,2,2,0x80000002u,16,true) &&
+                !kon::pack::data_hash(data,0xffffffffu,0xffffffffu,0xffffffffu,32,false),
+                "Invalid texture dimensions produced a hash");
         char name[40];std::snprintf(name,sizeof(name),"0000000000000101%08x.png",digest);
         std::ofstream(pack/"textures"/name)<<"fixture";
         textures.load({{"hd",pack,true}},+[](const std::filesystem::path&,unsigned& w,unsigned& h){
@@ -92,6 +106,9 @@ int main(int argc, char** argv) {
         require(hd && hd->size()==64 && factor==4,"4x replacement lookup");
         require(!textures.enlarged(id,2,1,factor) && !textures.identify(data,2,2,2,16,0x101,abc,1).id,
                 "Layout or palette mismatch must preserve the original");
+        std::ofstream(pack/"textures.ini", std::ios::app) << "ignoreAddress=false\n";
+        textures.load({{"hd",pack,true}},nullptr);
+        require(!textures.identify(data,2,2,2,16,0x101,{},0).id,"Overridden texture option ignored");
         std::cout << "PASS: actual JP/EN content mounts, shared sound, persistence, missing locale, path checks and resource mods\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

@@ -1,6 +1,6 @@
 #include "native_disc_integrity.hpp"
 #include "native_iso_reader.hpp"
-#include <chrono>
+#include "test_directory.hpp"
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -90,7 +90,7 @@ void write_packet(std::vector<std::uint8_t>& buf, std::size_t offset, const char
     std::memcpy(buf.data() + offset + 16, payload.data(), payload.size());
 }
 
-std::vector<std::uint8_t> make_synthetic_cpk(std::uint64_t member_size) {
+std::vector<std::uint8_t> make_synthetic_cpk(std::uint64_t member_size, bool wrapped_offset=false) {
     constexpr std::uint64_t kTocOffset = 256;
     constexpr std::uint64_t kContentOffset = 1024;
     const auto header_tbl = make_utf_table("CpkHeader",
@@ -99,7 +99,7 @@ std::vector<std::uint8_t> make_synthetic_cpk(std::uint64_t member_size) {
     const auto toc_tbl = make_utf_table("CpkTocInfo",
         {{"DirName", 10}, {"FileName", 10}, {"FileOffset", 6}, {"FileSize", 4}},
         {
-            {{0, "PSP_GAME\\USRDIR\\bind"}, {0, "menu.bin"}, {kContentOffset - kTocOffset, ""}, {member_size, ""}},
+            {{0, "PSP_GAME\\USRDIR\\bind"}, {0, "menu.bin"}, {wrapped_offset ? UINT64_MAX : kContentOffset - kTocOffset, ""}, {member_size, ""}},
             {{0, "PSP_GAME/USRDIR/font"}, {0, "KKS_2D.bin"}, {kContentOffset - kTocOffset + member_size, ""}, {member_size, ""}},
         });
     std::vector<std::uint8_t> buf(static_cast<std::size_t>(kContentOffset + member_size * 2), 0);
@@ -126,10 +126,10 @@ int main(int argc,char** argv){
         }
         return 0;
     }
-    const auto root=fs::temp_directory_path()/("kon-disc-check-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(root);
+    const kon::test::TestDirectory fixture;
+    const auto& root = fixture.path();
     const auto check=[](bool ok,const char* what){if(!ok)throw std::runtime_error(std::string("disc validation: ")+what);};
-    try{
+    {
         const FileIdentity file{"asset.bin",3,"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"};
         check(!matches(root,file),"missing");
         {std::ofstream out(root/file.path,std::ios::binary);out<<"abc";}
@@ -168,6 +168,9 @@ int main(int argc,char** argv){
         check(valid_cpk_archive(cpk_path, 2, {"PSP_GAME/USRDIR/bind/menu.bin","PSP_GAME/USRDIR/font/KKS_2D.bin"}),"valid cpk");
         check(!valid_cpk_archive(cpk_path, 3, {"PSP_GAME/USRDIR/bind/menu.bin"}),"min entries check");
         check(!valid_cpk_archive(cpk_path, 2, {"PSP_GAME/USRDIR/font/MISSING.bin"}),"missing sentinel");
+        const auto wrapped=make_synthetic_cpk(64,true);
+        {std::ofstream out(cpk_path,std::ios::binary);out.write(reinterpret_cast<const char*>(wrapped.data()),std::streamsize(wrapped.size()));}
+        check(!kon::CpkIndex::load(cpk_path),"CPK member offset wrapped into archive header");
 
         // Truncate by 1 byte -> member extends beyond file size
         cpk.pop_back();
@@ -365,7 +368,6 @@ int main(int argc,char** argv){
             check(rejected,"overlapping CSO entries must fail");
         }
 
-        fs::remove_all(root);
         std::cout<<"PASS disc integrity: hashes, zero-pad, containers, SFO, ISO/CSO, PS3/wrong-game, Prometheus, CPK\n";
-    }catch(...){fs::remove_all(root);throw;}
+    }
 }

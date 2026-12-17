@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import struct
-import uuid
+import tempfile
 import re
 
 ELF_HASH = "eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1"
@@ -64,6 +64,13 @@ def digest(path):
 
 
 def check(root, executable):
+    parent = root / "work/tests"
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bootstrap-", dir=parent) as temp:
+        check_bootstrap(root, executable, Path(temp))
+
+
+def check_bootstrap(root, executable, fixture):
     report = {
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "executable": str(executable),
@@ -81,10 +88,11 @@ def check(root, executable):
     require(report["elf_sha256"] == ELF_HASH, "Unexpected guest executable")
     outputs = {}
     # Bootstrap absence tests must never inspect or replace a player's saves.
-    fixture_storage = root / "work" / ("bootstrap_fixture_" + uuid.uuid4().hex)
+    fixture_storage = fixture / "ms0"
     for language, bootstrap in (("en", False), ("ja", True), ("en", True)):
         arguments = [str(executable), "--root", str(root), "--language", language,
-                     "--userdata", str(fixture_storage)]
+                     "--userdata", str(fixture_storage), "--silent-test",
+                     "--settings-file", str(fixture / "settings.ini")]
         if bootstrap:
             frame = root / "analysis" / f"native_initial_frame_{language}.bmp"
             arguments.extend(("--bootstrap", "--stop-after-visible-frame", "--capture-frame", str(frame)))

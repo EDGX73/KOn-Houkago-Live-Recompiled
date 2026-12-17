@@ -8,6 +8,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 
 /** Native launcher surfaces. All gradients and paths are local, with no background render loop. */
 final class Glass {
@@ -16,6 +17,26 @@ final class Glass {
     private static int dp(View v, int n) { return Math.round(v.getResources().getDisplayMetrics().density*n); }
     static void backdrop(View v) {
         v.setBackground(new Aurora());
+    }
+
+    static LinearLayout settingsPage(ScrollView scroll) {
+        final int pad = dp(scroll, 20);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        final LinearLayout root = new LinearLayout(scroll.getContext());
+        root.setOrientation(LinearLayout.VERTICAL);
+        backdrop(scroll);
+        scroll.addView(root);
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            final int left = insets.getSystemWindowInsetLeft();
+            final int right = insets.getSystemWindowInsetRight();
+            final int width = view.getResources().getDisplayMetrics().widthPixels - left - right;
+            final int side = Math.max(pad, (width - dp(view, 680)) / 2);
+            view.setPadding(left + side, pad + insets.getSystemWindowInsetTop(),
+                    right + side, pad + insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        return root;
     }
 
     private static final class Aurora extends Drawable {

@@ -11,26 +11,59 @@ final class TexturePack {
     static File folder(File root, boolean enabled) {
         return new File(root, enabled ? "mods/hd" : "mods/-hd");
     }
-    static void toggle(File root) throws IOException {
+    private static InstallTransaction transaction(File root) throws IOException {
+        return new InstallTransaction(root, ".hd-import", "mods/hd", "mods/-hd");
+    }
+
+    static synchronized void recover(File root) throws IOException {
+        transaction(root).close();
+        // Older versions could leave hd-pending and hd-backup behind after an
+        // interrupted import. hd-pending is always temporary; hd-backup is only
+        // restored when no active or disabled package exists.
+        removeLegacy(new File(root, "hd-pending").toPath());
+        File legacy = new File(root, "hd-backup");
+        File enabled = folder(root, true), disabled = folder(root, false);
+        if (legacy.isDirectory()) {
+            if (enabled.exists() || disabled.exists()) {
+                removeLegacy(legacy.toPath());
+            } else {
+                java.nio.file.Files.createDirectories(disabled.toPath().getParent());
+                java.nio.file.Files.move(legacy.toPath(), disabled.toPath());
+            }
+        }
+    }
+
+    private static void removeLegacy(java.nio.file.Path path) throws IOException {
+        if (java.nio.file.Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try (java.nio.file.DirectoryStream<java.nio.file.Path> entries =
+                         java.nio.file.Files.newDirectoryStream(path)) {
+                for (java.nio.file.Path child : entries) removeLegacy(child);
+            }
+        }
+        java.nio.file.Files.deleteIfExists(path);
+    }
+
+    static synchronized void toggle(File root) throws IOException {
+        recover(root);
         boolean enabled = folder(root, true).isDirectory();
         if (!folder(root, enabled).renameTo(folder(root, !enabled)))
             throw new IOException("No se pudo cambiar el estado del paquete HD.");
     }
-    private static void remove(File dir) throws IOException {
-        if (!dir.exists()) return;
-        File[] children = dir.listFiles();
-        if (children != null) for (File child : children) remove(child);
-        if (!dir.delete()) throw new IOException("No se pudo limpiar el paquete temporal.");
+    static synchronized int install(File root, InputStream input) throws IOException {
+        recover(root);
+        if (folder(root, true).exists() && folder(root, false).exists()) {
+            throw new IOException("Hay dos paquetes HD. Conserva uno antes de importar otro.");
+        }
+        try (InstallTransaction tx = transaction(root)) {
+            File staging = folder(tx.staging().toFile(), true);
+            int count = extract(staging, input);
+            tx.commit("mods/-hd");
+            return count;
+        }
     }
-    static int install(File root, InputStream input) throws IOException {
-        File staging = new File(root, "hd-pending");
-        File images = new File(staging,"textures");
-        File backup = new File(root,"hd-backup");
-        File target = folder(root,true);
-        File previous = target.isDirectory() ? target : folder(root,false);
-        if (backup.exists() && !previous.exists() && !backup.renameTo(previous))
-            throw new IOException("No se pudo recuperar el paquete anterior.");
-        remove(staging);
+
+    private static int extract(File staging, InputStream input) throws IOException {
+        File images = new File(staging, "textures");
         if (!images.mkdirs()) throw new IOException("Falta espacio para el paquete HD.");
         String prefix = null;
         int count = 0, entries = 0;
@@ -75,24 +108,12 @@ final class TexturePack {
                     line = line.split("[#;]",2)[0].replaceAll("\\s+","").toLowerCase(Locale.ROOT);
                     if (line.startsWith("[")) options = line.equals("[options]");
                     if (!options) continue;
-                    if (line.equals("hash=xxh64")) hash = true;
-                    if (line.equals("ignoreaddress=true")) address = true;
+                    if (line.startsWith("hash=")) hash = line.equals("hash=xxh64");
+                    if (line.startsWith("ignoreaddress=")) address = line.equals("ignoreaddress=true");
                 }
             }
             if (!hash || !address) throw new IOException("Este paquete requiere xxh64 e ignoreAddress=true.");
-            if (!target.getParentFile().isDirectory() && !target.getParentFile().mkdirs())
-                throw new IOException("No se pudo crear la carpeta de paquetes.");
-            remove(backup);
-            if (previous.exists() && !previous.renameTo(backup))
-                throw new IOException("No se pudo conservar el paquete anterior.");
-            if (!staging.renameTo(target)) {
-                if (backup.exists()) backup.renameTo(previous);
-                throw new IOException("No se pudo activar el paquete HD.");
-            }
-            remove(backup);
             return count;
-        } finally {
-            remove(staging);
         }
     }
 }

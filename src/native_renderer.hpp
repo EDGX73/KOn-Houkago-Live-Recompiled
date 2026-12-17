@@ -15,6 +15,7 @@
 #include <functional>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <stdexcept>
 #include <optional>
@@ -36,13 +37,18 @@ public:
         std::uint64_t projections=0,nonfinite=0;int x0=0,y0=0,x1=0,y1=0;std::exception_ptr error;
         std::vector<GeometryVertex> vertices;std::vector<unsigned char> projected; // reused scratch
         std::vector<std::uint32_t> encoded; // jobs in GPU packet form
+        std::size_t capacity_bytes()const{
+            return triangles.capacity()*sizeof(triangles[0])+jobs.capacity()*sizeof(jobs[0])+
+                   vertices.capacity()*sizeof(vertices[0])+projected.capacity()+encoded.capacity()*sizeof(encoded[0]);
+        }
         void reset(){ok=jobs_ready=false;bounded_through_uv=true;vertex_stride=0;triangles.clear();jobs.clear();encoded.clear();projections=nonfinite=0;x0=y0=x1=y1=0;error=nullptr;}
     };
     explicit NativeRenderer(psprecomp::GuestMemory& memory,unsigned lanes=4,bool texture_cache=true,bool projection_cache=true,bool persistent_texture_cache=false,bool prepared_raster=false,bool direct_vertex_reads=true,bool fast_blend=true,unsigned parallel_threshold=8192,bool balanced_rows=true):memory_(memory),raster_pool_(lanes),texture_cache_enabled_(texture_cache),projection_cache_enabled_(projection_cache),persistent_texture_cache_enabled_(persistent_texture_cache),prepared_raster_enabled_(prepared_raster),direct_vertex_reads_enabled_(direct_vertex_reads),fast_blend_enabled_(fast_blend),parallel_threshold_(parallel_threshold),balanced_rows_(balanced_rows){}
     void set_gpu_clear(NativeGpuClear* backend){gpu_clear_=backend;}
     // The backend records into its other staging slot while a submitted batch
     // is still in flight, so the next batch opens without waiting.
-    void begin_gpu_batch(){if(async_main()){push({~std::uint64_t{0},[this]{begin_gpu_batch();},false});return;}if(gpu_raster_ && !gpu_batch_open_){gpu_batch_open_=true;gpu_batch_has_draws_=false;gpu_batch_colors_bytes_=gpu_batch_depth_bytes_=0;gpu_batch_zrect_=kEmptyRect;gpu_raster_->begin_batch();}}
+    void begin_gpu_batch_now(){if(gpu_raster_ && !gpu_batch_open_){gpu_batch_open_=true;gpu_batch_has_draws_=false;gpu_batch_colors_bytes_=gpu_batch_depth_bytes_=0;gpu_batch_zrect_=kEmptyRect;gpu_raster_->begin_batch();}}
+    void begin_gpu_batch(){if(async_main()){push({~std::uint64_t{0},[this]{begin_gpu_batch_now();},false});return;}begin_gpu_batch_now();}
     // Synchronous end: publish everything and close the batch, even if empty.
     void end_gpu_batch(){
         if(async_main())drain();
@@ -120,7 +126,7 @@ public:
     // previous call; main-RAM textures are then revalidated once per epoch.
     void begin_guest_epoch(){process_pending();std::lock_guard lock(texture_mutex_);++texture_epoch_;decoded_texture_cache_.set_epoch(texture_epoch_);gpu_decoded_texture_cache_.set_epoch(texture_epoch_);}
     std::array<std::uint64_t,6> gpu_profile()const{return gpu_raster_?gpu_raster_->profile():std::array<std::uint64_t,6>{};}
-    void flush_gpu_batch(unsigned reason=0){if(async_main())drain();process_pending();if(gpu_batch_open_){if(gpu_batch_has_draws_)++flush_reasons[std::min(reason,4u)];end_gpu_batch();begin_gpu_batch();}}
+    void flush_gpu_batch(unsigned reason=0){if(async_main())drain();process_pending();if(gpu_batch_open_){if(gpu_batch_has_draws_)++flush_reasons[std::min(reason,4u)];end_gpu_batch();begin_gpu_batch_now();}}
     std::array<std::uint64_t,5> flush_reasons{}; // external, clear/VRAM source, unsafe, identity, capacity
     void set_frame_stream(NativeFrameStream* stream){drain();process_pending();frame_stream_=stream;}
     void set_gpu_raster(NativeGpuRaster* backend){gpu_raster_=backend;}
@@ -138,12 +144,63 @@ public:
     mutable std::array<std::uint64_t,6> overlap_waits{};
     ~NativeRenderer(){try{drain();}catch(...){}stop_render_thread();stop_builders();}
 private:
+    // Keep tiny UI strips local. A rare large mesh must not grow all 2048
+    // slots permanently as the ring turns. Larger storage follows the draw
+    // until recording is finished, then returns to a bounded size class.
+    struct DrawStorage {
+        FlatGeometry geo;
+        std::vector<std::uint8_t> vertices; // asynchronous snapshot of guest bytes
+        std::size_t capacity_bytes()const{return geo.capacity_bytes()+vertices.capacity();}
+    };
+    class DrawStoragePool {
+        // Eight size classes: at most 2 MiB each, 16 MiB total retained by the pool.
+        static constexpr std::size_t kBytesPerClass=2u*1024u*1024u;
+        struct Bucket {
+            std::array<std::unique_ptr<DrawStorage>,128> free;
+            std::size_t count=0,bytes=0;
+        };
+        std::array<Bucket,8> buckets_;
+        std::mutex mutex_;
+        // 9..16, 17..32, ..., 513..1024, 1025 and up.
+        Bucket& bucket(unsigned count){return buckets_[std::min(7u,std::bit_width(count-1u)-4u)];}
+    public:
+        std::unique_ptr<DrawStorage> take(unsigned count){
+            if(count<=8)return {};
+            {
+                std::lock_guard lock(mutex_);
+                auto& b=bucket(count);
+                if(b.count){
+                    auto storage=std::move(b.free[--b.count]);
+                    b.bytes-=storage->capacity_bytes();
+                    return storage;
+                }
+            }
+            return std::make_unique<DrawStorage>();
+        }
+        void recycle(unsigned count,std::unique_ptr<DrawStorage> storage){
+            if(!storage)return;
+            const auto bytes=storage->capacity_bytes();
+            std::lock_guard lock(mutex_);
+            auto& b=bucket(count);
+            if(b.count<b.free.size() && bytes<=kBytesPerClass-b.bytes){
+                b.bytes+=bytes;
+                b.free[b.count++]=std::move(storage);
+            }
+        }
+        std::size_t retained_bytes()const{
+            std::size_t bytes=0;
+            for(const auto& b:buckets_)bytes+=b.bytes;
+            return bytes;
+        }
+    } draw_storage_;
     // Draw queue: a ring of fixed slots (never reallocated while builders read
     // them). produced_ counts queued slots and claimed_ the slots a builder took
     // (both guarded by queue_mutex_); recorded_ counts slots recorded, in order.
     struct PendingDraw {
-        GeState state;unsigned kind=0,count=0;FlatGeometry geo;std::atomic<bool> done{false};
-        std::vector<std::uint8_t> vertices; // asynchronous mode: copy of the vertex bytes
+        GeState state;unsigned kind=0,count=0;std::atomic<bool> done{false};
+        DrawStorage local;
+        std::unique_ptr<DrawStorage> large;
+        DrawStorage& storage(){return large?*large:local;}
         // Asynchronous mode: texture decoded and pinned when the draw was queued.
         bool texture_ready=false;std::span<const std::uint32_t> texels;std::uint32_t token=0;
         TextureMods::PackKey pack_key{};
@@ -164,7 +221,9 @@ private:
     PendingDraw& slot(std::uint64_t n){return pending_[n%kQueueSlots];}
     const PendingDraw& slot(std::uint64_t n)const{return pending_[n%kQueueSlots];}
     void build_slot(PendingDraw& p){
-        try{build_flat_geometry(p.state,p.kind,p.count,true,p.geo,p.vertices.empty()?nullptr:&p.vertices);}catch(...){p.geo.error=std::current_exception();}
+        auto& data=p.storage();
+        try{build_flat_geometry(p.state,p.kind,p.count,true,data.geo,data.vertices.empty()?nullptr:&data.vertices);}
+        catch(...){data.geo.error=std::current_exception();}
         p.done.store(true,std::memory_order_release);
     }
     bool help_build(){
@@ -193,6 +252,7 @@ private:
     }
     void release_slot(PendingDraw& p){
         if(p.texture_ready){std::lock_guard lock(texture_mutex_);gpu_decoded_texture_cache_.unpin(p.token);p.texture_ready=false;}
+        draw_storage_.recycle(p.count,std::move(p.large));
         p.done.store(false,std::memory_order_relaxed);
         recorded_.fetch_add(1); // sequentially consistent with producer_waiting_ (no lost wake-up)
         if(producer_waiting_.load()){std::lock_guard lock(queue_mutex_);queue_space_.notify_all();}
@@ -204,7 +264,7 @@ private:
         if(!gpu_batch_open_)begin_gpu_batch();
         if(gpu_inflight_ && inflight_conflict(p.state,false))collect_gpu_batch();
         NativeVramInternalScope ownership;recording_slot_=&p;
-        if(!draw_flat_triangles(p.state,p.kind,p.count,&p.geo))throw std::runtime_error("Queued GE draw is not supported");
+        if(!draw_flat_triangles(p.state,p.kind,p.count,&p.storage().geo))throw std::runtime_error("Queued GE draw is not supported");
     }
     // Render thread (asynchronous mode): runs queued draws, clears, batch
     // operations and frame presentations in order while original code runs.
@@ -402,6 +462,13 @@ public:
         while(recorded_.load()<produced_)record_slot(recorded_.load());
     }
     std::uint64_t pending_flushes=0,pending_draws=0;
+    // Diagnostics only. Inspect capacities after the last worker has finished.
+    std::size_t retained_draw_bytes(){
+        drain();process_pending();
+        std::size_t bytes=draw_storage_.retained_bytes();
+        for(const auto& p:pending_)bytes+=p.local.capacity_bytes();
+        return bytes;
+    }
     // Opt-in (the game enables it): callers that inspect results right after
     // draw() keep the synchronous behaviour.
     void set_draw_queue(bool enabled){drain();process_pending();draw_queue_=enabled;}
@@ -437,7 +504,15 @@ public:
             if(const auto stride=flat_vertex_stride(state,kind,count)){
                 bool queueable=true,texture_ready=false;std::span<const std::uint32_t> texels;std::uint32_t token=0;
                 TextureMods::PackKey pack_key{};
-                if(async_main() && (state.registers[0x1E]&1u)){
+                if(async_main() && !memory_.contains(state.vertex_address,static_cast<std::size_t>(count)*stride))queueable=false;
+                struct PinGuard{
+                    using Cache=decltype(gpu_decoded_texture_cache_);
+                    Cache* cache=nullptr;std::mutex* mutex=nullptr;std::uint32_t token=0;
+                    void arm(Cache& c,std::mutex& m,std::uint32_t t){cache=&c;mutex=&m;token=t;}
+                    void disarm(){token=0;}
+                    ~PinGuard(){if(token && cache && mutex){std::lock_guard lock(*mutex);cache->unpin(token);}}
+                } pin_guard;
+                if(queueable && async_main() && (state.registers[0x1E]&1u)){
                     // The render thread must not read guest memory: decode now and pin.
                     try{
                         NativeVramInternalScope addresses_only; // the views below only compare address ranges
@@ -450,11 +525,10 @@ public:
                             if(texture.prepare_cache(gpu_decoded_texture_cache_))++texture_cache_preparations;else ++texture_cache_hits;
                             texels=texture.decoded_pixels();token=texture.decoded_token();
                             pack_key=texture.pack_key();
-                            if(texels.empty() || !token)queueable=false;else{gpu_decoded_texture_cache_.pin(token);texture_ready=true;}
+                            if(texels.empty() || !token)queueable=false;else{gpu_decoded_texture_cache_.pin(token);pin_guard.arm(gpu_decoded_texture_cache_,texture_mutex_,token);texture_ready=true;}
                         }
                     }catch(const std::exception&){queueable=false;}
                 }
-                if(queueable && async_main() && !memory_.contains(state.vertex_address,static_cast<std::size_t>(count)*stride))queueable=false;
                 if(queueable){
                     if(produced_-recorded_.load(std::memory_order_acquire)==kQueueSlots){
                         if(async_main()){std::unique_lock lock(queue_mutex_);producer_waiting_=true;queue_space_.wait(lock,[&]{return produced_-recorded_.load()<kQueueSlots;});producer_waiting_=false;}
@@ -464,8 +538,11 @@ public:
                     const auto n=produced_;
                     {auto& p=slot(n);p.state=state;p.kind=kind;p.count=count;p.texture_ready=texture_ready;p.texels=texels;p.token=token;
                      p.pack_key=pack_key;
-                     if(async_main()){p.vertices.resize(static_cast<std::size_t>(count)*stride);memory_.copy_out(state.vertex_address,p.vertices);}else p.vertices.clear();
+                     p.large=draw_storage_.take(count);
+                     auto& vertices=p.storage().vertices;
+                     if(async_main()){vertices.resize(static_cast<std::size_t>(count)*stride);memory_.copy_out(state.vertex_address,vertices);}else vertices.clear();
                      std::lock_guard lock(queue_mutex_);++produced_;if(builders_waiting_)queue_work_.notify_one();}
+                    pin_guard.disarm();
                     if(async_main())push({n,{},false});
                     state.vertex_address+=count*stride;return true;
                 }
@@ -549,19 +626,21 @@ public:
             // supersedes its depth result instead of waiting for it.
             // The game clears in 64-pixel strips: the strips spanning z's rows
             // must together span its columns.
-            const auto& z=gpu_inflight_zrect_;bool covered=z[0]>=z[2] || z[1]>=z[3];
-            if(!covered){
+            const bool same_depth=depth==gpu_inflight_identity_[4] && zstride==gpu_inflight_identity_[1];
+            const auto& z=gpu_inflight_zrect_;bool covered=same_depth && (z[0]>=z[2] || z[1]>=z[3]);
+            if(same_depth && !covered){
                 std::vector<std::pair<int,int>> spans;
                 for(const auto& rectangle:rectangles)if(rectangle.top<=z[1] && rectangle.bottom>=z[3])spans.push_back({rectangle.left,rectangle.right});
                 std::sort(spans.begin(),spans.end());int reach=z[0];
                 for(const auto& [left,right]:spans){if(left>reach)break;reach=std::max(reach,right);}
                 covered=reach>=z[2];
             }
-            const bool color_owned=color_length && vram_overlap(frame,color_length,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_);
+            const bool color_owned=color_length && (vram_overlap(frame,color_length,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_) || (!gpu_inflight_depth_superseded_ && vram_overlap(frame,color_length,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_)));
+            const bool depth_hits_color=depth_length && vram_overlap(depth,depth_length,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_);
             const bool depth_owned=depth_length && !gpu_inflight_depth_superseded_ && vram_overlap(depth,depth_length,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_);
             static const bool disabled=std::getenv("KON_NO_GPU_OVERLAP")!=nullptr;
             if(depth_owned && !covered && std::getenv("KON_OVERLAP_TRACE") && overlap_waits[4]<8){std::cout<<"overlap_clear z="<<z[0]<<","<<z[1]<<","<<z[2]<<","<<z[3];for(const auto& r:rectangles)std::cout<<" rect="<<r.left<<","<<r.top<<","<<r.right<<","<<r.bottom;std::cout<<" depth="<<std::hex<<depth<<" inflight_depth="<<gpu_inflight_identity_[4]<<std::dec<<" bytes="<<depth_length<<"/"<<gpu_inflight_depth_bytes_<<"\n";}
-            if(disabled || color_owned || (depth_owned && !covered)){++overlap_waits[color_owned?3:4];collect_gpu_batch();}else if(depth_owned){++overlap_waits[5];gpu_inflight_depth_superseded_=true;}
+            if(disabled || color_owned || depth_hits_color || (depth_owned && !covered)){++overlap_waits[(color_owned||depth_hits_color)?3:4];collect_gpu_batch();}else if(depth_owned){++overlap_waits[5];gpu_inflight_depth_superseded_=true;}
         }
         NativeMemoryView color_buffer(memory_,frame,color_length,true),depth_buffer(memory_,depth,depth_length,true);
         if(frame_stream_){std::vector<NativeFrameClear> commands;for(const auto& r:rectangles)commands.push_back({unsigned(r.left),unsigned(r.top),unsigned(r.right),unsigned(r.bottom),r.color,mask,r.z});frame_stream_->clear(frame,depth,stride,zstride,format,zwrite,commands);}
@@ -653,9 +732,16 @@ private:
         return identity==gpu_batch_identity_ && (r[0x12]&0xFFFFFFu)==0x80011Cu;
     }
     bool clear_in_batch(const std::vector<BatchClear>& boxes,unsigned mask,bool zwrite,unsigned format,unsigned bytes,unsigned stride,unsigned zstride,std::uint32_t frame,std::uint32_t depth,std::size_t color_length,std::size_t depth_length){
-        if(boxes.empty() || (!mask && !zwrite))return false;
+        if(boxes.empty() || (!mask && !zwrite) || !stride)return false;
+        int x0=1024,y0=1024,x1=0,y1=0;
+        for(const auto& b:boxes){x0=std::min(x0,b.left);y0=std::min(y0,b.top);x1=std::max(x1,b.right);y1=std::max(y1,b.bottom);}
+        if(x0>=x1 || y0>=y1 || x1>static_cast<int>(stride))return false;
         // Whole batch extent (the batch's own prefix plus this clear's rows).
-        color_length=std::max(color_length,gpu_batch_colors_bytes_);if(zwrite)depth_length=std::max(depth_length,gpu_batch_depth_bytes_);
+        // Even depth-only clears must cover (y1-1)*stride+x1 in color storage
+        // because Vulkan raster validates color_storage against batch bounds.
+        color_length=std::max({color_length,gpu_batch_colors_bytes_,(static_cast<std::size_t>(y1-1)*stride+static_cast<std::size_t>(x1))*bytes});
+        if(!memory_.contains(frame,color_length))return false;
+        if(zwrite)depth_length=std::max(depth_length,gpu_batch_depth_bytes_);
         NativeMemoryView color_buffer(memory_,frame,color_length,true),depth_buffer(memory_,depth,zwrite?depth_length:0u,true);
         if(!color_buffer.direct() || (zwrite && (!depth_buffer.direct() || color_buffer.overlaps(depth_buffer))))return false;
         // The batch in flight (the previous frame's) may still own these words:
@@ -663,15 +749,16 @@ private:
         // replaces all of its depth (then its depth result is dropped, as on
         // the CPU clear path).
         if(gpu_inflight_){
-            const bool color_owned=vram_overlap(frame,color_length,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_);
+            const bool color_owned=vram_overlap(frame,color_length,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_) || (!gpu_inflight_depth_superseded_ && vram_overlap(frame,color_length,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_));
+            const bool depth_hits_color=zwrite && vram_overlap(depth,depth_length,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_);
             const bool depth_owned=zwrite && !gpu_inflight_depth_superseded_ && vram_overlap(depth,depth_length,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_);
-            const auto& z=gpu_inflight_zrect_;bool covered=z[0]>=z[2] || z[1]>=z[3];
-            if(!covered){std::vector<std::pair<int,int>> spans;for(const auto& b:boxes)if(b.top<=z[1] && b.bottom>=z[3])spans.push_back({b.left,b.right});
+            const bool same_depth=depth==gpu_inflight_identity_[4] && zstride==gpu_inflight_identity_[1];
+            const auto& z=gpu_inflight_zrect_;bool covered=same_depth && (z[0]>=z[2] || z[1]>=z[3]);
+            if(same_depth && !covered){std::vector<std::pair<int,int>> spans;for(const auto& b:boxes)if(b.top<=z[1] && b.bottom>=z[3])spans.push_back({b.left,b.right});
                 std::sort(spans.begin(),spans.end());int reach=z[0];for(const auto& [l,r]:spans){if(l>reach)break;reach=std::max(reach,r);}covered=reach>=z[2];}
-            if(color_owned || (depth_owned && !covered)){++overlap_waits[color_owned?3:4];collect_gpu_batch();}else if(depth_owned){++overlap_waits[5];gpu_inflight_depth_superseded_=true;}
+            if(color_owned || depth_hits_color || (depth_owned && !covered)){++overlap_waits[(color_owned||depth_hits_color)?3:4];collect_gpu_batch();}else if(depth_owned){++overlap_waits[5];gpu_inflight_depth_superseded_=true;}
         }
         auto& jobs=gpu_clear_jobs_;jobs.clear();
-        int x0=1024,y0=1024,x1=0,y1=0;
         const auto inclusive=[](int ax,int ay,int bx,int by){return by<ay || (by==ay && bx>ax);};
         for(const auto& b:boxes){
             // Two triangles over the rectangle's pixel centers (1/16 pixel units).
@@ -687,7 +774,6 @@ private:
                 job.state={unsigned(b.left),unsigned(b.top),unsigned(b.right),unsigned(b.bottom),flags,b.color,unsigned(b.right<=512 && b.bottom<=512),0};
                 jobs.push_back(job);
             }
-            x0=std::min(x0,b.left);y0=std::min(y0,b.top);x1=std::max(x1,b.right);y1=std::max(y1,b.bottom);
         }
         if(jobs.empty())return false;
         gpu_color_scratch_.resize(color_buffer.size()/bytes);gpu_depth_scratch_.resize(zwrite?depth_buffer.size()/2u:0u);
@@ -713,9 +799,14 @@ private:
         const auto& r=state.registers;
         const unsigned bytes=(r[0xD2]&3u)==3?4u:2u,stride=r[0x9D]&0x7FCu,zstride=r[0x9F]&0x7FCu,rows=((r[0xD5]>>10u)&1023u)+1u;
         const auto frame=0x04000000u|(r[0x9C]&0x1FFFF0u),depth=0x04000000u|(r[0x9E]&0x1FFFF0u);
-        if(vram_overlap(frame,std::size_t(std::max(stride,512u))*rows*bytes,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_)){++overlap_waits[1];return true;}
+        const auto color_span=std::size_t(std::max(stride,512u))*rows*bytes;
+        if(vram_overlap(frame,color_span,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_) ||
+           (!gpu_inflight_depth_superseded_ && vram_overlap(frame,color_span,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_))){++overlap_waits[1];return true;}
         const bool clear=r[0xD3]&1u,depth_test=r[0x23]&1u;
-        const bool depth_conflict=!clear && depth_test && !gpu_inflight_depth_superseded_ && vram_overlap(depth,std::size_t(std::max(zstride,512u))*rows*2u,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_);
+        const auto depth_span=std::size_t(std::max(zstride,512u))*rows*2u;
+        const bool depth_conflict=!clear && depth_test &&
+            (vram_overlap(depth,depth_span,gpu_inflight_identity_[3],gpu_inflight_colors_bytes_) ||
+             (!gpu_inflight_depth_superseded_ && vram_overlap(depth,depth_span,gpu_inflight_identity_[4],gpu_inflight_depth_bytes_)));
         if(depth_conflict)++overlap_waits[2];return depth_conflict;
     }
     std::uint64_t texture_epoch_=0;
@@ -968,12 +1059,11 @@ private:
                 state.vertex_address+=count*vertex_stride;++draw_primitives;return true;
             }
         }
-        struct alignas(64) Stats {std::uint64_t covered=0,alpha=0,depth=0,drawn=0;};std::array<Stats,16> stats{};
-        // One barrier for the complete draw, rather than every triangle. Each
-        // worker owns a screen-row strip and traverses triangles in original
-        // order. This is only safe without output/texture aliasing.
+        // Only CPU workers need row bounds. The GPU already has the bounds
+        // from the builder and returns after submitting a nonempty job list.
+        const bool gpu_jobs=(gpu_raster_ || frame_stream_) && parallel_safe && !native_write_watch_enabled();
         std::uint64_t work_area=0;int work_top=bottom,work_bottom=top;
-        if(parallel_safe && raster_pool_.lanes()>1 && bottom-top>=32){
+        if(!(gpu_jobs && gpu_raster_ && !geo.jobs.empty()) && parallel_safe && raster_pool_.lanes()>1 && bottom-top>=32){
             for(const auto& t:raster_triangles){
                 const int x0=std::max(left,static_cast<int>(std::floor(std::min({t[0].x,t[1].x,t[2].x})/16.0)));
                 const int x1=std::min(right,static_cast<int>(std::ceil(std::max({t[0].x,t[1].x,t[2].x})/16.0)));
@@ -1014,7 +1104,7 @@ private:
             }
             return true;
         };
-        if((gpu_raster_ || frame_stream_) && parallel_safe && !native_write_watch_enabled()){
+        if(gpu_jobs){
             if(!geo.jobs_ready)throw std::logic_error("GPU jobs were not built for this draw");
             auto& jobs=geo.jobs;const int x0=geo.x0,y0=geo.y0,x1=geo.x1,y1=geo.y1;
             if(!jobs.empty()){
@@ -1079,6 +1169,7 @@ private:
                 }
             }
         }
+        struct alignas(64) Stats {std::uint64_t covered=0,alpha=0,depth=0,drawn=0;};std::array<Stats,16> stats{};
         const bool parallel_draw=work_area>=parallel_threshold_;
         const bool use_prepared=prepared_raster_enabled_ || (parallel_draw && raster_triangles.size()>=2u);
         if(use_prepared){

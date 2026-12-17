@@ -9,6 +9,7 @@
 #include "game_module_abi.hpp"
 #include "native_gamepads.hpp"
 #include "native_video_settings.hpp"
+#include "native_logic_rate.hpp"
 #include "kon_version.h"
 
 #include <android/native_window.h>
@@ -44,8 +45,7 @@ ANativeWindow* window=nullptr;
 unsigned window_w=0,window_h=0;
 std::atomic<unsigned> target_fps_{60};
 std::atomic<bool> first_present_logged{false};
-std::atomic<bool> focused_{true},closed_{false};
-std::atomic<std::uint32_t> keys_{0};
+std::atomic<bool> focused_{true},closed_{false},surface_ready_{false};
 NativeWindow* active=nullptr;
 JavaVM* vm=nullptr;
 jobject activity=nullptr;
@@ -61,7 +61,7 @@ std::thread present_thread;
 bool present_stop=false;
 bool present_has_frame=false;
 std::vector<std::uint32_t> pending_pixels;
-std::function<void(std::uint32_t*)> pending_compose;
+ScanoutCompose pending_compose;
 unsigned pending_w=0,pending_h=0;
 
 void apply_frame_rate_hint(ANativeWindow* w,unsigned fps){
@@ -71,13 +71,39 @@ void apply_frame_rate_hint(ANativeWindow* w,unsigned fps){
     if(fn)fn(w,static_cast<float>(fps),0);
 }
 
+// Serialize window destruction with the last post. No game memory is read
+// here: a deferred compose only refers to a reserved image and frozen tiles.
+template<class Fill> void paint_surface(unsigned width,unsigned height,Fill&& fill){
+    if(!focused() || closed())return;
+    std::lock_guard lock(surface_mutex);
+    if(!window || !focused() || closed())return;
+    if(width!=window_w || height!=window_h){
+        if(ANativeWindow_setBuffersGeometry(window,static_cast<int32_t>(width),static_cast<int32_t>(height),WINDOW_FORMAT_RGBA_8888)!=0){
+            window_w=window_h=0;
+            return;
+        }
+        window_w=width;window_h=height;
+    }
+    ANativeWindow_Buffer buffer{};
+    if(ANativeWindow_lock(window,&buffer,nullptr)!=0){window_w=window_h=0;return;}
+    if(buffer.bits && buffer.width==int(width) && buffer.height==int(height) && buffer.stride>=int(width)
+            && (buffer.format==WINDOW_FORMAT_RGBA_8888 || buffer.format==WINDOW_FORMAT_RGBX_8888)){
+        if(!first_present_logged.exchange(true)){
+            const char* r=kon_renderer_name();
+            KON_LOG("first present %ux%u (buffer %dx%d stride=%d) renderer=%s",width,height,buffer.width,buffer.height,buffer.stride,r?r:"unknown");
+        }
+        fill(ScanoutTarget{static_cast<std::uint32_t*>(buffer.bits),unsigned(buffer.stride),true});
+    }else window_w=window_h=0; // retry geometry after a surface transition
+    if(ANativeWindow_unlockAndPost(window)!=0)window_w=window_h=0;
+}
+
 void ensure_presenter_started(){
     if(present_thread.joinable())return;
     present_stop=false;
     present_thread=std::thread([]{
-        std::vector<std::uint32_t> work_pixels,enlarged;
+        std::vector<std::uint32_t> work_pixels;
         for(;;){
-            std::function<void(std::uint32_t*)> compose;
+            ScanoutCompose compose;
             unsigned w=0,h=0;
             {
                 std::unique_lock lock(present_mutex);
@@ -92,17 +118,21 @@ void ensure_presenter_started(){
                     work_pixels.swap(pending_pixels);
                 }
             }
-            if(!w || !h)continue;
+            if(!w || !h || !focused() || closed())continue;
             if(compose){
-                work_pixels.resize(static_cast<std::size_t>(w)*h);
-                compose(work_pixels.data());
-            }
-            if(work_pixels.size()>=static_cast<std::size_t>(w)*h){
+                paint_surface(w,h,compose);
+            }else if(work_pixels.size()>=static_cast<std::size_t>(w)*h){
                 if(w==480 && h==272){
-                    enlarged.resize(std::size_t(w)*h*4);
-                    enlarge_scanout_2x(work_pixels.data(),w,h,enlarged.data());
-                    present(enlarged.data(),2*w,2*h);
-                }else present(work_pixels.data(),w,h);
+                    // The filter treats red and blue symmetrically. Convert
+                    // once per source pixel and expand directly to the window.
+                    for(auto& pixel:work_pixels)pixel=ScanoutTarget::swap_rb(pixel);
+                    paint_surface(w*2,h*2,[&](ScanoutTarget target){
+                        enlarge_scanout_2x(work_pixels.data(),w,h,target.pixels,target.stride);
+                    });
+                }else paint_surface(w,h,[&](ScanoutTarget target){
+                    for(unsigned y=0;y<h;++y)target.copy_row(target.pixels+std::size_t(y)*target.stride,
+                                                            work_pixels.data()+std::size_t(y)*w,w);
+                });
             }
         }
     });
@@ -144,11 +174,6 @@ std::string narrow(const std::wstring& text){
 }
 } // namespace
 
-ANativeWindow* surface(){
-    std::lock_guard lock(surface_mutex);
-    return window;
-}
-
 void set_surface(ANativeWindow* value){
     if(value)ANativeWindow_acquire(value);
     std::lock_guard lock(surface_mutex);
@@ -158,6 +183,7 @@ void set_surface(ANativeWindow* value){
     if(window){
         apply_frame_rate_hint(window,target_fps_.load(std::memory_order_relaxed));
     }
+    surface_ready_.store(window!=nullptr,std::memory_order_release);
 }
 
 void set_target_fps(unsigned fps){
@@ -178,7 +204,7 @@ void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsign
     present_cv.notify_one();
 }
 
-void present_async_compose(std::function<void(std::uint32_t*)> compose,unsigned width,unsigned height){
+void present_async_compose(ScanoutCompose compose,unsigned width,unsigned height){
     if(!compose || !width || !height)return;
     std::lock_guard lock(present_mutex);
     ensure_presenter_started();
@@ -203,44 +229,18 @@ void stop_presenter(){
 }
 
 void clear_surface(){
+    // Stop starting new posts before waiting for the current one. Android
+    // requires the last writer to finish before surfaceDestroyed returns.
+    surface_ready_.store(false,std::memory_order_release);
     std::lock_guard lock(surface_mutex);
     if(window){ANativeWindow_release(window);window=nullptr;}
     window_w=0;window_h=0;
 }
 
-void present(const std::uint32_t* pixels,unsigned width,unsigned height){
-    if(!pixels || !width || !height)return;
-    std::lock_guard lock(surface_mutex);
-    if(!window)return;
-    if(width!=window_w || height!=window_h){
-        ANativeWindow_setBuffersGeometry(window,static_cast<int32_t>(width),static_cast<int32_t>(height),WINDOW_FORMAT_RGBA_8888);
-        window_w=width;window_h=height;
-    }
-    ANativeWindow_Buffer buffer{};
-    if(ANativeWindow_lock(window,&buffer,nullptr)!=0)return;
-    if(!first_present_logged.exchange(true)){
-        const char* r=kon_renderer_name();
-        KON_LOG("first present %ux%u (buffer %dx%d stride=%d) renderer=%s",width,height,buffer.width,buffer.height,buffer.stride,r?r:"unknown");
-    }
-    const unsigned rows=std::min(height,unsigned(buffer.height));
-    const unsigned columns=std::min(width,unsigned(buffer.width));
-    auto* destination=static_cast<std::uint32_t*>(buffer.bits);
-    for(unsigned y=0;y<rows;++y){
-        const auto* in=pixels+static_cast<std::size_t>(y)*width;
-        auto* out=destination+static_cast<std::size_t>(y)*buffer.stride;
-        for(unsigned x=0;x<columns;++x){
-            const auto p=in[x];
-            out[x]=(p&0xFF00FF00u)|((p&0xFFu)<<16u)|((p>>16u)&0xFFu);
-        }
-    }
-    ANativeWindow_unlockAndPost(window);
-}
-
-bool focused(){return focused_.load(std::memory_order_relaxed);}
+bool focused(){return focused_.load(std::memory_order_relaxed) && surface_ready_.load(std::memory_order_acquire);}
 void set_focused(bool value){focused_.store(value,std::memory_order_relaxed);}
 bool closed(){return closed_.load(std::memory_order_relaxed);}
 void set_closed(bool value){closed_.store(value,std::memory_order_relaxed);}
-void key_press(std::uint32_t bit){keys_.fetch_or(bit);}
 
 void set_active_window(NativeWindow* value){
     std::lock_guard lock(game_mutex);
@@ -265,16 +265,29 @@ void request_text(std::wstring description,std::wstring initial,unsigned limit){
         if(activity)target=env->NewLocalRef(activity);
     }
     if(target){
-        const auto description_text=narrow(description),initial_text=narrow(initial);
-        jstring d=env->NewStringUTF(description_text.c_str());
-        jstring i=env->NewStringUTF(initial_text.c_str());
-        jclass cls=env->GetObjectClass(target);
-        jmethodID method=env->GetMethodID(cls,"requestTextInput","(Ljava/lang/String;Ljava/lang/String;I)V");
-        if(method)env->CallVoidMethod(target,method,d,i,jint(limit));
+        auto to_jstring=[&](const std::wstring& s)->jstring{
+            std::vector<jchar> utf16;
+            utf16.reserve(s.size());
+            for(wchar_t w:s){
+                const auto cp=static_cast<std::uint32_t>(w);
+                if(cp<=0xFFFFu)utf16.push_back(static_cast<jchar>(cp));
+                else if(cp<=0x10FFFFu){
+                    const auto u=cp-0x10000u;
+                    utf16.push_back(static_cast<jchar>(0xD800u+(u>>10)));
+                    utf16.push_back(static_cast<jchar>(0xDC00u+(u&0x3FFu)));
+                }
+            }
+            return env->NewString(utf16.data(),static_cast<jsize>(utf16.size()));
+        };
+        jstring d=to_jstring(description);
+        jstring i=(!env->ExceptionCheck())?to_jstring(initial):nullptr;
+        jclass cls=(!env->ExceptionCheck())?env->GetObjectClass(target):nullptr;
+        jmethodID method=(cls && !env->ExceptionCheck())?env->GetMethodID(cls,"requestTextInput","(Ljava/lang/String;Ljava/lang/String;I)V"):nullptr;
+        if(method && d && i && !env->ExceptionCheck())env->CallVoidMethod(target,method,d,i,jint(limit));
         if(env->ExceptionCheck())env->ExceptionClear();
         if(d)env->DeleteLocalRef(d);
         if(i)env->DeleteLocalRef(i);
-        env->DeleteLocalRef(cls);
+        if(cls)env->DeleteLocalRef(cls);
         env->DeleteLocalRef(target);
     }
     if(attached)vm->DetachCurrentThread();
@@ -310,6 +323,7 @@ void stop_game_thread(JNIEnv* env=nullptr){
     {
         std::lock_guard lock(game_mutex);
         kon_android_game_register=nullptr;
+        kon::bind_rate_mirror(nullptr,nullptr,nullptr,nullptr,nullptr);
         old_handle=loaded_module_handle;
         loaded_module_handle=nullptr;
         if(env && activity){old_activity=activity;activity=nullptr;}
@@ -363,6 +377,14 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
         dlclose(module_handle);
         return JNI_FALSE;
     }
+    // Borrow the exact module owned by this session. Its symbols remain valid
+    // until stop_game_thread joins both workers and unbinds the mirror.
+    kon::bind_rate_mirror(
+        static_cast<std::uint32_t*>(dlsym(module_handle,"kon_logic_frame_ticks")),
+        static_cast<std::uint32_t*>(dlsym(module_handle,"kon_logic_step30")),
+        static_cast<std::uint32_t*>(dlsym(module_handle,"kon_logic_fps")),
+        static_cast<float*>(dlsym(module_handle,"kon_logic_frame_ticks_f")),
+        static_cast<float*>(dlsym(module_handle,"kon_logic_smooth_factor")));
     kon_android_game_register=register_game;
     {
         std::lock_guard lock(game_mutex);
@@ -447,10 +469,10 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeTouch(JNIEnv*,jobject,jint butt
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_edgx73_konrecompiled_GameActivity_nativeGamepad(JNIEnv* env,jobject,jint device,jstring name,jint buttons,jint x,jint y,jboolean connected){
-    const std::string label=utf8(env,name);
+Java_com_edgx73_konrecompiled_GameActivity_nativeGamepad(JNIEnv* env,jobject,jint device,jstring name,jint buttons,jint x,jint y,jboolean connected,jboolean controller){
+    const auto id=std::uint64_t(100)+std::uint32_t(device);
     if(connected!=JNI_TRUE){
-        kon::GamepadHub::instance().remove(std::uint64_t(100+device));
+        kon::GamepadHub::instance().remove(id);
         return;
     }
     kon::PadState state;
@@ -458,14 +480,8 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeGamepad(JNIEnv* env,jobject,jin
     state.x=static_cast<std::uint8_t>(std::clamp(int(x),0,255));
     state.y=static_cast<std::uint8_t>(std::clamp(int(y),0,255));
     state.valid=true;
-    kon::GamepadHub::instance().submit(std::uint64_t(100+device),{label,0,0,kon::InputStyle::Xbox},state);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_edgx73_konrecompiled_GameActivity_nativeKey(JNIEnv*,jobject,jint key,jboolean down){
-    if(down!=JNI_TRUE)return;
-    // Menu/help shortcuts; the game's pad buttons come from nativeTouch/nativeGamepad.
-    if(key==82)key_press(0x1u); // KEYCODE_MENU
+    const auto style=controller==JNI_TRUE?kon::InputStyle::Xbox:kon::InputStyle::Keyboard;
+    kon::GamepadHub::instance().submit(id,{utf8(env,name),0,0,style},state);
 }
 
 extern "C" JNIEXPORT void JNICALL

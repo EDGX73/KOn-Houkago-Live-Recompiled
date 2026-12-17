@@ -1,8 +1,33 @@
-# Renderizado Vulkan en desarrollo
+# Renderizado Vulkan y compatibilidad gráfica
 
-Prioridad acordada: Vulkan completo y ventajas de FPS, con desarrollo y mediciones en AMD Radeon 780M. NVIDIA se revisará en el hito posterior, manteniendo un único ejecutable de selección automática.
+Windows usa un solo ejecutable y selecciona automáticamente el adaptador.
+El uso de una GPU concreta en las pruebas permite comparar resultados en el
+mismo equipo. Para ver los cambios posteriores a los ensayos de este documento,
+consulta el [plan y las pruebas](ROADMAP.md) y el [historial de versiones](CHANGELOG.md).
 
-## Ruta actual
+## Compatibilidad comprobada el 5 de octubre de 2026
+
+En Radeon 780M, la compilación `28578064…` superó 35 pruebas generales y
+cuatro de Vulkan. Se comparó la VRAM completa en 67 casos de borrado,
+121 de triángulos planos y 161 de rasterización texturada. Se incluyeron
+nueve casos de acceso compartido entre CPU y GPU. La prueba independiente
+del hilo de dibujo comprobó los 2 MiB de un dibujo original.
+
+La Radeon 780M y la RTX 5050 Laptop también superaron las cuatro pruebas
+con los mismos binarios de una revisión anterior. La medición de lotes
+residentes con `51cf907e…` pasó de 5,33 a 7,02 FPS en AMD y de 6,20 a
+8,94 FPS en NVIDIA, con el mismo guardado, entradas y tramo de canción.
+Estas cifras corresponden únicamente a aquel ensayo.
+
+Los informes locales son `analysis/native_gpu_compatibility_20261005.json`,
+`analysis/native_gpu_compatibility_amd_active_20261005.json`,
+`analysis/native_vulkan_integration_verification.json` y
+`analysis/native_vulkan_render_worker_verification.json`.
+
+## Implementación de octubre de 2026
+
+Los apartados siguientes describen las primeras implementaciones. Los
+límites de presentación, tasas y rendimiento corresponden a esa fecha.
 
 `--vulkan` conecta borrados y rasterización texturada propia: filtrado nearest/bilinear, perspectiva, combinación de texturas, mezcla, alfa, profundidad y máscaras de los cuatro formatos. `--vulkan-resident-batch` conserva destinos entre turnos gráficos y publica antes de los accesos originales que dependen de ellos. Una propiedad explícita de VRAM impide leer o sobrescribir resultados incompletos. Cuando el almacenamiento fijo se llena, se termina el grupo anterior y se reintenta el dibujo actual con la memoria publicada.
 
@@ -94,6 +119,6 @@ La primera captura de 355 vertices produjo 0 pixeles cubiertos al reproducirla: 
 
 La segunda captura contiene 3818 vertices y su repeticion CPU cubre 43430 pixeles y escribe 40641. La referencia binaria conserva los 2097152 bytes completos de VRAM, SHA-256 `619c9dda756eba8b01aa8945133f5a77285ab3ecea468709229a0cae8d241e6f`. En 80 repeticiones con cuatro trabajadores y las opciones de cache de produccion, su mediana aislada fue 5,59 ms. El recorrido de captura observo 57 frames en cinco segundos (11,4 FPS) y 0 envios de triangulos GPU; las capturas muestran notas, Tension Down y GAME OVER. El framebuffer final fue negro al detener el diagnostico. No se acredita mejora de FPS, sincronizacion o una cancion completada. Esta es la referencia real para implementar despues texturas, mezcla y profundidad en GPU, conservando las pruebas planas anteriores.
 
-## Verificacion actual de rendimiento (2026-10-05)
+## Verificación de rendimiento del 5 de octubre de 2026
 
 Las tres pruebas de hardware del build histórico 96d5ff seleccionaron NVIDIA GeForce RTX 5050 Laptop GPU. Las comparaciones repetidas del mismo tramo de gameplay dieron 15,9 frente a 20,6 FPS (+29,6 % y +29,7 %), usando las mismas opciones Vulkan en ambas versiones. Los cambios medidos son O2 en todo el corpus recompilado y el reparto de filas por geometria. Las escenas con texturas todavia usan CPU; no es evidencia de un backend Vulkan completo ni de una mejora atribuible a Vulkan. Informe: `analysis/native_performance_release_roi_20261005.json`.

@@ -80,13 +80,20 @@ public:
     // Releases the buffers the device has finished.
     void retire(){while(!queue_.empty() && queue_.front()->done.load(std::memory_order_acquire)){checked(waveOutUnprepareHeader(device_,&queue_.front()->header,sizeof(WAVEHDR)),"Retire continuous PCM buffer");queue_.pop_front();}}
     std::size_t queued()const{return queue_.size();}
+    bool tracks_queue()const noexcept{return true;}
     // Frames played according to the driver's sample clock (64-bit, monotonic).
     std::uint64_t played_frames(){
         MMTIME time{};time.wType=TIME_SAMPLES;checked(waveOutGetPosition(device_,&time,sizeof(time)),"Read continuous audio sample clock");
         if(time.wType!=TIME_SAMPLES)throw std::runtime_error("Audio driver did not provide its sample clock");
-        const auto current=time.u.sample;if(current<previous_position_)position_high_+=0x100000000ull;previous_position_=current;
-        const auto played=position_high_+current;if(played>submitted_)throw std::runtime_error("Audio driver played beyond submitted PCM");
-        return played;
+        const auto current=time.u.sample;
+        if(current<previous_position_){
+            // Only count a real 32-bit wrap (~27 h at 44.1 kHz); small backwards
+            // driver jitter must not jump the clock by +2^32 or go backwards.
+            if(previous_position_-current>0x80000000u){position_high_+=0x100000000ull;previous_position_=current;}
+        }else previous_position_=current;
+        const auto position=std::max<std::uint32_t>(current,previous_position_);
+        const auto played=position_high_+position;
+        return std::min(played,submitted_);
     }
     // Stops playback; buffers stay alive until the driver has relinquished them.
     void set_paused(bool){}
@@ -160,6 +167,7 @@ public:
     }
     void retire(){}
     std::size_t queued()const{return 0;}
+    bool tracks_queue()const noexcept{return false;}
     std::uint64_t played_frames(){
         if(fallback_)return submitted_;
         if(!stream_)return base_+last_position_;
@@ -226,6 +234,7 @@ public:
     }
     void retire(){advance();while(!ends_.empty() && ends_.front()<=played_)ends_.pop_front();}
     std::size_t queued()const{return ends_.size();}
+    bool tracks_queue()const noexcept{return true;}
     std::uint64_t played_frames(){advance();return played_;}
     void set_paused(bool){}
     void stop(){ends_.clear();running_=false;}

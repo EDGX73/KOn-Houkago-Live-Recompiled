@@ -19,7 +19,7 @@
 // use, redrawn for it (Xbox, PlayStation, Nintendo, keyboard).
 namespace kon {
 // Style shown on screen (InputStyle values; the window/input side sets it).
-inline std::atomic<std::uint8_t>& glyph_style(){static std::atomic<std::uint8_t> style{0};return style;}
+inline std::atomic<std::uint8_t>& glyph_style(){static std::atomic<std::uint8_t> style{static_cast<std::uint8_t>(default_input_style)};return style;}
 inline std::uint64_t texture_hash(std::span<const std::uint32_t> pixels,unsigned width,unsigned height){
     std::uint64_t h=1469598103934665603ull^(std::uint64_t(width)<<32)^height;
     for(const auto p:pixels){h^=p;h*=1099511628211ull;}

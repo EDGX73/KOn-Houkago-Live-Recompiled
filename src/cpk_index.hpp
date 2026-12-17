@@ -18,11 +18,12 @@ public:
     static std::optional<CpkIndex> load(const std::filesystem::path& path){
         try{
             std::ifstream in(path,std::ios::binary);if(!in)return std::nullopt;
+            const auto archive_size=std::filesystem::file_size(path);
             CpkIndex index;
             const auto header=packet(in,0,"CPK ");if(!header)return std::nullopt;
             const auto top=Table::parse(*header);if(!top || top->rows.size()!=1)return std::nullopt;
             const auto toc=top->number(0,"TocOffset"),content=top->number(0,"ContentOffset");
-            if(!toc || !*toc)return std::nullopt;
+            if(!toc || !*toc || *toc>=archive_size)return std::nullopt;
             const auto base=content && *content?std::min(*content,*toc):*toc;
             const auto list=packet(in,*toc,"TOC ");if(!list)return std::nullopt;
             const auto table=Table::parse(*list);if(!table)return std::nullopt;
@@ -30,6 +31,7 @@ public:
                 auto dir=table->text(row,"DirName").value_or("");if(dir=="<NULL>")dir.clear();
                 const auto file=table->text(row,"FileName");const auto offset=table->number(row,"FileOffset"),size=table->number(row,"FileSize");
                 if(!file || !offset || !size)continue;
+                if(*offset>archive_size-base || *size>archive_size-base-*offset)return std::nullopt;
                 index.members_.push_back({base+*offset,*size,dir.empty()?*file:dir+"/"+*file});
             }
             std::sort(index.members_.begin(),index.members_.end(),[](const Member& a,const Member& b){return a.offset<b.offset;});
@@ -40,7 +42,7 @@ public:
     const Member* at(std::uint64_t offset)const{
         auto it=std::upper_bound(members_.begin(),members_.end(),offset,[](std::uint64_t o,const Member& m){return o<m.offset;});
         if(it==members_.begin())return nullptr;--it;
-        return offset<it->offset+std::max<std::uint64_t>(it->size,1)?&*it:nullptr;
+        return offset-it->offset<std::max<std::uint64_t>(it->size,1)?&*it:nullptr;
     }
     std::size_t size()const{return members_.size();}
     const std::vector<Member>& members()const{return members_;}
@@ -67,8 +69,13 @@ private:
             if(d.size()<32 || std::memcmp(d.data(),"@UTF",4))return std::nullopt;
             const auto total=be(4,4)+8,row_off=be(8,4)+8,str_off=be(12,4)+8,blob_off=be(16,4)+8;const auto cols=unsigned(be(24,2)),row_size=unsigned(be(26,2));const auto count=be(28,4);
             if(total>d.size() || !(32<=row_off && row_off<=str_off && str_off<=blob_off && blob_off<=total) || cols>4096 || count>1000000)return std::nullopt;
+            if(std::uint64_t(cols)*count>4000000u)return std::nullopt;
+            if(count*row_size>str_off-row_off || cols*5u>row_off-32)return std::nullopt;
             const auto string=[&](std::uint64_t rel){const auto start=str_off+rel;if(start>=blob_off)throw std::out_of_range("utf string");
-                const auto end=std::find(d.begin()+std::ptrdiff_t(start),d.begin()+std::ptrdiff_t(blob_off),0);return std::string(d.begin()+std::ptrdiff_t(start),end);};
+                const auto limit=d.begin()+std::ptrdiff_t(blob_off);
+                const auto end=std::find(d.begin()+std::ptrdiff_t(start),limit,0);
+                if(end==limit)throw std::out_of_range("unterminated utf string");
+                return std::string(d.begin()+std::ptrdiff_t(start),end);};
             const auto read=[&](unsigned type,std::size_t& at)->Value{
                 static constexpr unsigned widths[]{1,1,2,2,4,4,8,8,4,8};
                 if(type<10){const auto v=be(at,widths[type]);at+=widths[type];return {v,{},false};}
@@ -83,12 +90,14 @@ private:
                 else if(col.storage!=0x10u && col.storage!=0x50u && col.storage!=0)return std::nullopt;
                 t.columns.push_back(col);
             }
+            if(at>row_off)return std::nullopt;
             for(std::uint64_t r=0;r<count;++r){
                 at=std::size_t(row_off+r*row_size);std::vector<Value> row;
                 for(const auto& col:t.columns){
                     if(col.storage==0x50u)row.push_back(read(col.type,at));
                     else row.push_back({col.number,col.text,col.type==10});
                 }
+                if(at>row_off+(r+1)*row_size)return std::nullopt;
                 t.rows.push_back(std::move(row));
             }
             return t;

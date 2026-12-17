@@ -91,7 +91,7 @@
     <string name="button_open_settings">Abrir ajustes</string>
 
     <string name="import_confirm_title">Importar partidas</string>
-    <string name="import_confirm_message">Importar reemplazará todas las partidas y ajustes actuales de la app.\n\nAntes de reemplazarlos se guardará una copia de seguridad en la caché de la app.\n\n¿Quieres continuar?</string>
+    <string name="import_confirm_message">Se sustituirá cada carpeta incluida en el ZIP (partidas o ajustes). Si falta una de las dos, se conservará la actual.\n\nAntes del cambio se guardará una copia de seguridad en la caché de la app.\n\n¿Quieres continuar?</string>
     <string name="button_import_confirm">Importar y reemplazar</string>
 
     <string name="section_settings">Ajustes</string>

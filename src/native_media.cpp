@@ -112,7 +112,8 @@ std::uint32_t NativeMedia::bind_atrac3plus(unsigned channels,unsigned rate,unsig
         if(!slot.decoder)throw std::bad_alloc();
         slot.decoder->block_align=static_cast<int>(block_bytes);slot.decoder->sample_rate=static_cast<int>(rate);
         slot.decoder->ch_layout=channels==1?AVChannelLayout(AV_CHANNEL_LAYOUT_MONO):AVChannelLayout(AV_CHANNEL_LAYOUT_STEREO);
-        api.checked(api.avcodec_open2(slot.decoder,api.avcodec_find_decoder(slot.type),nullptr),"Open streaming ATRAC3+ decoder");
+        const int open_result=api.avcodec_open2(slot.decoder,api.avcodec_find_decoder(slot.type),nullptr);
+        if(open_result<0){api.avcodec_free_context(&slot.decoder);api.checked(open_result,"Open streaming ATRAC3+ decoder");}
         slot.bound=true;return id;
     }
     return 0x80630003u;
@@ -144,12 +145,12 @@ std::vector<std::int16_t> NativeMedia::decode_atrac_packet(std::uint32_t id,std:
     AVChannelLayout stereo=AV_CHANNEL_LAYOUT_STEREO;
     if(!slot.converter){
         api.checked(api.swr_alloc_set_opts2(&slot.converter,&stereo,AV_SAMPLE_FMT_S16,44100,&frame->ch_layout,static_cast<AVSampleFormat>(frame->format),frame->sample_rate,0,nullptr),"Create streaming PCM converter");
-        api.checked(api.swr_init(slot.converter),"Initialize streaming PCM converter");
+        const int init_result=api.swr_init(slot.converter);
+        if(init_result<0){api.swr_free(&slot.converter);api.checked(init_result,"Initialize streaming PCM converter");}
     }
     const auto capacity=api.swr_get_out_samples(slot.converter,frame->nb_samples);api.checked(capacity,"Streaming PCM capacity");
     std::vector<std::int16_t> pcm(static_cast<std::size_t>(capacity)*2u);auto* output=reinterpret_cast<std::uint8_t*>(pcm.data());
-    std::vector<const std::uint8_t*> planes(frame->ch_layout.nb_channels);for(unsigned n=0;n<planes.size();++n)planes[n]=frame->extended_data[n];
-    const auto frames=api.swr_convert(slot.converter,&output,capacity,planes.data(),frame->nb_samples);api.checked(frames,"Convert streaming PCM");
+    const auto frames=api.swr_convert(slot.converter,&output,capacity,const_cast<const std::uint8_t**>(frame->extended_data),frame->nb_samples);api.checked(frames,"Convert streaming PCM");
     pcm.resize(static_cast<std::size_t>(frames)*2u);return pcm;
 }
 std::uint32_t NativeMedia::initialize_video(){
@@ -190,9 +191,7 @@ PcmSound NativeMedia::decode_audio_file(const std::filesystem::path& file){
             const int capacity=api.swr_get_out_samples(converter,frame->nb_samples);api.checked(capacity,"PCM capacity");
             const auto start=sound.samples.size();sound.samples.resize(start+static_cast<std::size_t>(capacity)*2u);
             auto* destination=reinterpret_cast<std::uint8_t*>(sound.samples.data()+start);
-            std::vector<const std::uint8_t*> planes(static_cast<std::size_t>(frame->ch_layout.nb_channels));
-            for(std::size_t n=0;n<planes.size();n++)planes[n]=frame->extended_data[n];
-            const int converted=api.swr_convert(converter,&destination,capacity,planes.data(),frame->nb_samples);api.checked(converted,"Convert original PCM");
+            const int converted=api.swr_convert(converter,&destination,capacity,const_cast<const std::uint8_t**>(frame->extended_data),frame->nb_samples);api.checked(converted,"Convert original PCM");
             sound.samples.resize(start+static_cast<std::size_t>(converted)*2u);
         }
     };

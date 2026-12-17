@@ -68,8 +68,8 @@ public:
     void stop(){stop_=true;if(worker_.joinable())worker_.join();}
     void write(const std::filesystem::path& path){
         stop();const auto process=GetCurrentProcess();
-        wchar_t module[MAX_PATH]{};GetModuleFileNameW(nullptr,module,MAX_PATH);const auto folder=std::filesystem::path(module).parent_path().string();
-        SymSetOptions(SYMOPT_UNDNAME|SYMOPT_DEFERRED_LOADS|SYMOPT_LOAD_ANYTHING);const bool symbols=SymInitialize(process,folder.c_str(),TRUE);
+        wchar_t module[MAX_PATH]{};GetModuleFileNameW(nullptr,module,MAX_PATH);const auto folder=std::filesystem::path(module).parent_path().wstring();
+        SymSetOptions(SYMOPT_UNDNAME|SYMOPT_DEFERRED_LOADS|SYMOPT_LOAD_ANYTHING);const bool symbols=SymInitializeW(process,folder.c_str(),TRUE);
         alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO)+512]{};auto* symbol=reinterpret_cast<SYMBOL_INFO*>(buffer);
         std::map<DWORD64,std::string> names;
         const auto name_of=[&](DWORD64 address)->const std::string&{
@@ -88,7 +88,7 @@ public:
             ++chains[chain];
         }
         if(symbols)SymCleanup(process);
-        std::ofstream out(path);out<<"samples="<<samples_.size()<<"\n";
+        std::ofstream out(path);if(!out)return;out<<"samples="<<samples_.size()<<"\n";
         const auto section=[&](const char* title,const std::map<std::string,std::uint64_t>& table,std::size_t count){
             std::vector<std::pair<std::string,std::uint64_t>> sorted(table.begin(),table.end());
             std::sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b){return a.second>b.second;});
@@ -100,12 +100,27 @@ public:
 private:
     HANDLE target_=nullptr;Window window_;std::thread worker_;std::atomic<bool> stop_{false};std::vector<std::vector<DWORD64>> samples_;
     // x64 unwind of the suspended thread through the images' unwind tables.
+    static bool readable_stack_qword(DWORD64 address){
+        if(!address || (address&7u))return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if(!VirtualQuery(reinterpret_cast<LPCVOID>(address),&mbi,sizeof(mbi)))return false;
+        if(mbi.State!=MEM_COMMIT || (mbi.Protect&(PAGE_NOACCESS|PAGE_GUARD)))return false;
+        constexpr DWORD kReadable=PAGE_READONLY|PAGE_READWRITE|PAGE_WRITECOPY|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY;
+        if(!(mbi.Protect&kReadable))return false;
+        const auto base=reinterpret_cast<DWORD64>(mbi.BaseAddress);
+        return address>=base && address-base+8u<=mbi.RegionSize;
+    }
     static unsigned walk(CONTEXT context,std::array<DWORD64,32>& stack){
         unsigned depth=0;
         for(;depth<32 && context.Rip;){
             stack[depth++]=context.Rip;DWORD64 base=0;
             const auto entry=RtlLookupFunctionEntry(context.Rip,&base,nullptr);
-            if(!entry){context.Rip=*reinterpret_cast<DWORD64*>(context.Rsp);context.Rsp+=8;continue;}
+            if(!entry){
+                if(!readable_stack_qword(context.Rsp))break;
+                context.Rip=*reinterpret_cast<const DWORD64*>(context.Rsp);
+                context.Rsp+=8;
+                continue;
+            }
             void* handler=nullptr;DWORD64 frame=0;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,context.Rip,entry,&context,&handler,&frame,nullptr);
         }

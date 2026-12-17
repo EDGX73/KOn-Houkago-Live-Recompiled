@@ -1,5 +1,11 @@
 # K-On! Houkago Live!! Recompiled 0.2.0
 
+> **Notas históricas de la primera APK base.** Una candidata posterior de
+> la misma serie para ARM64 añadió la preparación desde la ISO en el móvil.
+> Las pruebas iniciales en un Galaxy S24 no acreditan el rendimiento en
+> otros dispositivos. Para instalar la versión actual consulta el
+> [README](../README.md).
+
 Segunda versión pública del port nativo. **El juego jugable de esta entrega es
 el de Windows**; Android incluye por primera vez una APK pública con
 actualizador y partidas, pero la integración del juego completo sigue en curso.

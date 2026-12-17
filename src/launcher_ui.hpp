@@ -4,6 +4,7 @@
 #endif
 #include "kon_version.h"
 #include "controls_dialog.hpp"
+#include "content_mount.hpp"
 #include "native_build.hpp"
 #include "native_disc_integrity.hpp"
 #include "native_install.hpp"
@@ -129,14 +130,6 @@ inline std::wstring utf8_to_wide(const std::string& s) {
     return w;
 }
 
-inline bool valid_locale_id(const std::string& id) {
-    if (id.empty() || id.size() > 63 || id.front() == '-' || id.back() == '-') return false;
-    for (unsigned char c : id) {
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
-    }
-    return true;
-}
-
 struct LangOption {
     std::string id;
     std::wstring label;
@@ -170,7 +163,7 @@ inline std::vector<LangOption> detect_languages(const std::filesystem::path& roo
             for (const auto& entry : std::filesystem::directory_iterator(locales, ec)) {
                 if (!entry.is_directory(ec)) continue;
                 const auto id = entry.path().filename().string();
-                if (id == "en" || id == "ja" || !valid_locale_id(id)) continue;
+                if (id == "en" || id == "ja" || !ContentMount::valid_language_id(id)) continue;
                 if (std::filesystem::is_regular_file(entry.path() / "PSP_GAME/USRDIR/std.cpk", ec))
                     packs.push_back(id);
             }
@@ -185,7 +178,7 @@ inline std::vector<LangOption> detect_languages(const std::filesystem::path& roo
 // launcher requires no Vulkan SDK link dependency.
 inline std::vector<std::string> detect_vulkan_gpus() {
     std::vector<std::string> names;
-    HMODULE vk = LoadLibraryW(L"vulkan-1.dll");
+    HMODULE vk = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!vk) return names;
     using VkResult = std::int32_t;
     using VkInstance = void*;
@@ -944,14 +937,21 @@ private:
     void open_update_dialog() {
         if (busy_) return;
         const bool auto_install = _wgetenv(L"KON_UPDATE_YES") != nullptr;
-        const auto outcome = run_update_dialog(root_, available_update_, auto_install);
+        const auto outcome = run_update_dialog(root_, available_update_, auto_install, hwnd_);
         if (!outcome) return;
         if (outcome->action == UpdateDialogResult::Action::Skipped && !outcome->tag.empty()) {
             launcher_ui_detail::write_skipped_version(root_, outcome->tag);
             available_update_.reset();
             SetWindowTextW(update_btn_, L"Actualizaciones…");
         } else if (outcome->action == UpdateDialogResult::Action::Installed) {
-            if (restart_cb_) restart_cb_(false);
+            if (restart_cb_) {
+                try {
+                    restart_cb_(false);
+                } catch (const std::exception& e) {
+                    MessageBoxW(hwnd_, launcher_ui_detail::utf8_to_wide(e.what()).c_str(), L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONERROR);
+                    return;
+                }
+            }
             DestroyWindow(hwnd_);
         }
     }
@@ -1128,7 +1128,8 @@ private:
                         DragQueryFileW(drop, i, buf.data(), len + 1);
                         buf.resize(len);
                         std::filesystem::path p(buf);
-                        if (std::filesystem::is_regular_file(p)) isos.push_back(std::move(p));
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(p, ec) && !ec) isos.push_back(std::move(p));
                     }
                 }
                 DragFinish(drop);

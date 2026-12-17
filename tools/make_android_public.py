@@ -238,31 +238,14 @@ def write_update_manifest(output: Path, version_name: str, version_code: int,
 
 def build(args: argparse.Namespace) -> int:
     version_name, _, _, _ = base.read_version_header()
-    version_code = args.version_code
-    abis = tuple(part.strip() for part in args.abis.split(",") if part.strip())
-    for abi in abis:
-        if abi not in base.ABI_TRIPLES:
-            raise base.BuildError(f"unsupported ABI {abi!r}")
-    java_home = base.find_java_home(args.java_home)
-    sdk = base.find_sdk(args.sdk)
-    build_tools = base.find_build_tools(sdk, args.build_tools)
-    ndk = base.find_ndk(args.ndk, sdk)
-    android_jar = sdk / "platforms" / f"android-{base.TARGET_SDK}" / "android.jar"
-    java_exe = java_home / "bin" / "java.exe"
-    javac_exe = java_home / "bin" / "javac.exe"
-    keytool = java_home / "bin" / "keytool.exe"
-    aapt2 = build_tools / "aapt2.exe"
-    zipalign = build_tools / "zipalign.exe"
-    apksigner_jar = build_tools / "lib" / "apksigner.jar"
-    d8_jar = build_tools / "lib" / "d8.jar"
-    for tool in (java_exe, javac_exe, keytool, aapt2, zipalign, apksigner_jar, d8_jar, android_jar):
-        if not tool.is_file():
-            raise base.BuildError(f"missing build tool: {tool}")
+    version_code = base.checked_version_code(args.version_code)
+    abis = base.parse_abis(args.abis)
+    tools = base.AndroidTools(args)
 
-    runtime = build_runtime(abis, args.skip_build, ndk)
+    runtime = build_runtime(abis, args.skip_build, tools.ndk)
     probe = probes(abis)
     for library in probe.values():
-        base.sanitize_native_library(library, ndk)
+        base.sanitize_native_library(library, tools.ndk)
     toolchain_id = ""
     extras: dict[str, Path] = {}
     if args.toolchain:
@@ -302,27 +285,27 @@ def build(args: argparse.Namespace) -> int:
                 raise base.BuildError(f"missing source directory: {source_dir}")
             shutil.copytree(source_dir, sources, dirs_exist_ok=True)
     compiled = BUILD / "resources.zip"
-    base.run([aapt2, "compile", "--dir", resources, "-o", compiled])
+    base.run([tools.aapt2, "compile", "--dir", resources, "-o", compiled])
     base_apk = BUILD / "base.apk"
     base.run([
-        aapt2, "link", "-o", base_apk, "-I", android_jar, "--manifest", manifest,
+        tools.aapt2, "link", "-o", base_apk, "-I", tools.android_jar, "--manifest", manifest,
         "-R", compiled, "-A", licenses, "--java", BUILD / "gen", "--auto-add-overlay",
     ])
-    classes_jar, _ = base.compile_java(javac_exe, android_jar, BUILD)
-    dex = base.make_dex(java_exe, d8_jar, android_jar, BUILD, classes_jar)
+    classes_jar, _ = base.compile_java(tools.javac, tools.android_jar, BUILD)
+    dex = base.make_dex(tools.java, tools.d8_jar, tools.android_jar, BUILD, classes_jar)
     unsigned = BUILD / "unsigned.apk"
     package_apk(base_apk, dex, runtime, probe, extras, unsigned)
     unsigned = finalize_payload_inventory(unsigned, version_name, version_code, abis)
     aligned = BUILD / "aligned.apk"
-    base.run([zipalign, "-p", "-f", "4", unsigned, aligned])
-    password_file = base.ensure_keystore(keytool, None)
+    base.run([tools.zipalign, "-p", "-f", "4", unsigned, aligned])
+    password_file = base.ensure_keystore(tools.keytool, None)
     signed = BUILD / f"KOn-Houkago-Live-Recompiled-{version_name}-android.apk"
-    signature, schemes = base.sign_apk(java_exe, apksigner_jar, aligned, signed, password_file)
+    signature, schemes = base.sign_apk(tools.java, tools.apksigner_jar, aligned, signed, password_file)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     output = out / signed.name
     shutil.copy2(signed, output)
-    base.verify_badging(aapt2, output, version_name, version_code, abis)
+    base.verify_badging(tools.aapt2, output, version_name, version_code, abis)
     manifest_path = write_update_manifest(output, version_name, version_code, abis, signature, schemes)
     print("")
     print(f"Public APK: {output}")

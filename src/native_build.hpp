@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -35,10 +36,17 @@ namespace kon {
 inline std::string sha256_bytes(const void* data,std::size_t size){
     BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;unsigned char digest[32]{};
     if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)!=0)throw std::runtime_error("SHA-256 no disponible");
-    BCryptCreateHash(alg,&hash,nullptr,0,nullptr,0,0);
+    auto status=BCryptCreateHash(alg,&hash,nullptr,0,nullptr,0,0);
     const auto* p=static_cast<const unsigned char*>(data);
-    while(size){const ULONG n=ULONG(std::min<std::size_t>(size,1u<<30));BCryptHashData(hash,const_cast<PUCHAR>(p),n,0);p+=n;size-=n;}
-    BCryptFinishHash(hash,digest,32,0);BCryptDestroyHash(hash);BCryptCloseAlgorithmProvider(alg,0);
+    while(!status && size){
+        const ULONG n=ULONG(std::min<std::size_t>(size,1u<<30));
+        status=BCryptHashData(hash,const_cast<PUCHAR>(p),n,0);
+        p+=n;size-=n;
+    }
+    if(!status)status=BCryptFinishHash(hash,digest,32,0);
+    if(hash)BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg,0);
+    if(status)throw std::runtime_error("No se pudo calcular SHA-256");
     static const char* hex="0123456789abcdef";std::string out;for(const auto b:digest){out+=hex[b>>4];out+=hex[b&15];}
     return out;
 }
@@ -47,7 +55,34 @@ inline std::string read_file(const std::filesystem::path& path){
     std::ostringstream s;s<<in.rdbuf();return s.str();
 }
 inline std::string read_text_or_empty(const std::filesystem::path& path){std::ifstream in(path,std::ios::binary);std::ostringstream s;s<<in.rdbuf();return s.str();}
-inline void write_text(const std::filesystem::path& path,const std::string& text){std::ofstream(path,std::ios::binary|std::ios::trunc)<<text;}
+inline void write_text(const std::filesystem::path& path,const std::string& text){
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out<<text;
+    out.close();
+    if(!out)throw std::runtime_error("No se pudo escribir "+path.string());
+}
+
+// Keep exceptions on the launching thread, including errors from file I/O
+// and the progress callback. Join every started worker before unwinding.
+template<class Work>
+void run_build_workers(unsigned count,std::atomic<bool>& failed,Work work){
+    std::mutex mutex;
+    std::exception_ptr error;
+    std::vector<std::jthread> pool;
+    pool.reserve(count);
+    for(unsigned n=0;n<count && !failed;++n){
+        pool.emplace_back([&]{
+            try{work();}
+            catch(...){
+                failed=true;
+                std::lock_guard lock(mutex);
+                if(!error)error=std::current_exception();
+            }
+        });
+    }
+    for(auto& thread:pool)thread.join();
+    if(error)std::rethrow_exception(error);
+}
 inline std::string sha256_of_file(const std::filesystem::path& path){const auto s=read_file(path);return sha256_bytes(s.data(),s.size());}
 
 // Runs a program hidden, its output appended to a log; returns the exit code.
@@ -69,19 +104,51 @@ inline std::wstring quoted(const std::filesystem::path& p){return L"\""+p.wstrin
 // (zig c++ does not link .res files); same as tools/embed_resources.py.
 inline void embed_resources(const std::filesystem::path& res,const std::filesystem::path& exe){
     const auto data=read_file(res);
-    auto u16=[&](std::size_t at){return std::uint16_t(std::uint8_t(data[at])|(std::uint8_t(data[at+1])<<8));};
+    auto u16=[&](std::size_t at){
+        if(at>data.size() || data.size()-at<2)throw std::runtime_error("Archivo .res truncado");
+        return std::uint16_t(std::uint8_t(data[at])|(std::uint8_t(data[at+1])<<8));
+    };
     auto u32=[&](std::size_t at){return std::uint32_t(u16(at))|(std::uint32_t(u16(at+2))<<16);};
     struct Id{bool number;WORD value;std::wstring name;LPCWSTR get()const{return number?MAKEINTRESOURCEW(value):name.c_str();}};
-    auto read_id=[&](std::size_t& at){Id id{};if(u16(at)==0xFFFF){id.number=true;id.value=u16(at+2);at+=4;}else{while(u16(at)){id.name+=wchar_t(u16(at));at+=2;}at+=2;}return id;};
-    HANDLE h=BeginUpdateResourceW(exe.wstring().c_str(),FALSE);if(!h)throw std::runtime_error("No se pudo poner el icono al juego");
+    auto read_id=[&](std::size_t& at,std::size_t limit){
+        Id id{};
+        if(at>limit || limit-at<2)throw std::runtime_error("Cabecera .res truncada");
+        if(u16(at)==0xFFFF){
+            if(limit-at<4)throw std::runtime_error("Identificador .res truncado");
+            id.number=true;id.value=u16(at+2);at+=4;
+        }else{
+            for(;;){
+                if(at>limit || limit-at<2)throw std::runtime_error("Nombre de recurso .res sin terminador");
+                const auto ch=u16(at);at+=2;
+                if(!ch)break;
+                id.name+=wchar_t(ch);
+            }
+        }
+        return id;
+    };
+    struct ResourceUpdateGuard{
+        HANDLE handle=nullptr;
+        ~ResourceUpdateGuard(){if(handle)EndUpdateResourceW(handle,TRUE);}
+    } guard{BeginUpdateResourceW(exe.wstring().c_str(),FALSE)};
+    if(!guard.handle)throw std::runtime_error("No se pudo poner el icono al juego");
     for(std::size_t at=0;at+8<=data.size();){
-        const auto size=u32(at),header=u32(at+4);std::size_t p=at+8;
-        const auto type=read_id(p),name=read_id(p);p=(p+3)&~std::size_t(3);
+        const std::size_t size=u32(at),header=u32(at+4);
+        if(header<32 || header>data.size()-at || size>data.size()-at-header)
+            throw std::runtime_error("Cabecera .res inválida");
+        const std::size_t header_end=at+header;
+        std::size_t p=at+8;
+        const auto type=read_id(p,header_end),name=read_id(p,header_end);
+        p=(p+3)&~std::size_t(3);
+        if(p>header_end || header_end-p<8)throw std::runtime_error("Metadatos .res truncados");
         const WORD language=u16(p+6);
-        if(!(type.number && type.value==0 && name.number && name.value==0) && at+header+size<=data.size())
-            if(!UpdateResourceW(h,type.get(),name.get(),language,const_cast<char*>(data.data()+at+header),size)){EndUpdateResourceW(h,TRUE);throw std::runtime_error("No se pudo poner el icono al juego");}
-        at=(at+header+size+3)&~std::size_t(3);
+        if(!(type.number && type.value==0 && name.number && name.value==0))
+            if(!UpdateResourceW(guard.handle,type.get(),name.get(),language,const_cast<char*>(data.data()+header_end),DWORD(size)))
+                throw std::runtime_error("No se pudo poner el icono al juego");
+        const std::size_t step=(header+size+3)&~std::size_t(3);
+        if(step<header || step>data.size()-at)break;
+        at+=step;
     }
+    HANDLE h=guard.handle;guard.handle=nullptr;
     if(!EndUpdateResourceW(h,FALSE))throw std::runtime_error("No se pudo poner el icono al juego");
 }
 
@@ -98,7 +165,8 @@ struct GameBuild {
     // from the one the game was built with, something has to be rebuilt.
     std::string kit_id()const{return read_text_or_empty(kit()/"kit_id.txt");}
     bool up_to_date()const{
-        return std::filesystem::is_regular_file(game()) && !kit_id().empty() && read_text_or_empty(cache()/"built_with.txt")==kit_id();
+        std::error_code ec;
+        return std::filesystem::is_regular_file(game(),ec) && !ec && !kit_id().empty() && read_text_or_empty(cache()/"built_with.txt")==kit_id();
     }
     void build(BuildProgress progress={}){
         if(!has_toolkit())throw std::runtime_error("Falta la carpeta recomp junto al juego (vuelve a descomprimir el paquete)");
@@ -169,8 +237,7 @@ private:
             MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
             const auto available=GlobalMemoryStatusEx(&memory)?memory.ullAvailPhys:0;
             const unsigned workers=native_build_workers(std::thread::hardware_concurrency(),todo.size(),available);
-            std::vector<std::thread> pool;
-            for(unsigned w=0;w<workers;++w)pool.emplace_back([&]{
+            run_build_workers(workers,failed,[&]{
                 for(std::size_t i;!failed && (i=next++)<todo.size();){
                     const auto& job=todo[i];std::filesystem::remove(job.key_file);
                     const auto command=quoted(kit()/"zig"/"zig.exe")+L" c++ "+flags+L" -I"+quoted(corpus)+L" -isystem "+quoted(kit()/"include")+L" -c "+quoted(job.source)+L" -o "+quoted(job.object);
@@ -183,7 +250,6 @@ private:
                     }else std::cout<<"\r  "<<n*100/todo.size()<<" %   "<<std::flush;
                 }
             });
-            for(auto& t:pool)t.join();
             if(!progress)std::cout<<"\n";
             if(failed)throw std::runtime_error("La compilación ha fallado (mira recomp_cache\\compilacion.log)");
         }
@@ -195,7 +261,10 @@ private:
         if(progress)progress("Montando el ejecutable del juego...",95);
         else std::cout<<"  Montando el ejecutable...\n"<<std::flush;
         std::filesystem::create_directories(game().parent_path());
-        auto slash=[](std::filesystem::path p){auto s=p.generic_string();return "\""+s+"\"";};
+        auto slash=[](const std::filesystem::path& p){
+            const auto u8=p.generic_u8string();
+            return "\""+std::string(reinterpret_cast<const char*>(u8.data()),u8.size())+"\"";
+        };
         std::string rsp;for(const auto& o:objects)rsp+=slash(o)+"\n";
         for(const char* lib:{"libkon_host.a","libkon_native_media.a","libkon_native_vulkan.a","libpsprecomp_core.a"})rsp+=slash(kit()/"lib"/lib)+"\n";
         rsp+="-luser32 -lgdi32 -lwinmm -liphlpapi -lole32 -ldbghelp -lhid -lws2_32 -lcomdlg32 -lkernel32 -lshell32 -loleaut32 -luuid -ladvapi32\n";
@@ -206,11 +275,11 @@ private:
         if(run_hidden(quoted(kit()/"zig"/"zig.exe")+L" c++ -target x86_64-windows-gnu -O2 @"+quoted(cache()/"link.rsp")+L" -o "+quoted(staging),root,log()) || !std::filesystem::is_regular_file(staging))
             throw std::runtime_error("No se pudo montar el ejecutable (mira recomp_cache\\compilacion.log)");
         embed_resources(kit()/"app.res",staging);
-        std::error_code e;std::filesystem::remove(game(),e);
-        if(e)throw std::runtime_error("Cierra el juego antes de actualizarlo");
-        std::filesystem::rename(staging,game());
+        std::error_code e;
+        std::filesystem::rename(staging,game(),e);
+        if(e)throw std::system_error(e,"No se pudo reemplazar el ejecutable. Cierra el juego antes de actualizarlo");
         auto pdb=staging;pdb.replace_extension(".pdb");auto lib=staging;lib.replace_extension(".lib");
-        if(std::filesystem::is_regular_file(pdb)){auto to=game();to.replace_extension(".pdb");std::filesystem::remove(to,e);std::filesystem::rename(pdb,to,e);}
+        if(std::filesystem::is_regular_file(pdb)){auto to=game();to.replace_extension(".pdb");std::filesystem::rename(pdb,to,e);}
         std::filesystem::remove(lib,e);
     }
 };

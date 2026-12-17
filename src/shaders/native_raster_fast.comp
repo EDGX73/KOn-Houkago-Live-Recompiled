@@ -3,8 +3,7 @@
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0,std430) buffer Storage0 {uint w0[];};
 layout(set=0,binding=1,std430) buffer Storage1 {uint w1[];};
-layout(set=0,binding=2,std430) buffer Storage2 {uint w2[];};
-layout(set=0,binding=3,std430) writeonly buffer Host {uint host[];};
+layout(set=0,binding=2,std430) writeonly buffer Host {uint host[];};
 
 const uint kChunk=33554432u; // 128 MiB in 32-bit words
 
@@ -18,8 +17,8 @@ const uint kChunk=33554432u; // 128 MiB in 32-bit words
 layout(constant_id=0) const uint kMode=0u;
 layout(push_constant) uniform Push {uvec4 a;uvec4 b;uvec4 c;} pc;
 
-uint wLoad(uint i){if(i<kChunk)return w0[i];i-=kChunk;if(i<kChunk)return w1[i];i-=kChunk;return w2[i];}
-void wStore(uint i,uint v){if(i<kChunk){w0[i]=v;return;}i-=kChunk;if(i<kChunk){w1[i]=v;return;}i-=kChunk;w2[i]=v;}
+uint wLoad(uint i){return i<kChunk?w0[i]:w1[i-kChunk];}
+void wStore(uint i,uint v){if(i<kChunk)w0[i]=v;else w1[i-kChunk]=v;}
 // Textures always live in words [16M..48M), spanning only Storage0 and Storage1.
 uint wTex(uint i){return i<kChunk?w0[i]:w1[i-kChunk];}
 // Enlarged color/depth planes live strictly inside Storage1 ([kPlaneBase..kBgraBase)).
@@ -566,7 +565,8 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                     for(uint s=0u;s<4u;++s)zold[s]=depth&&zloaded?zbuffer[s]:0u;
                 }
                 uint j=item.y;
-                if((bx+1u)/N<w0[j+6u]||(by+1u)/N<w0[j+7u]||bx/N>=w0[j+8u]||by/N>=w0[j+9u])continue;
+                uint jx0=w0[j+6u],jy0=w0[j+7u],jx1=w0[j+8u],jy1=w0[j+9u];
+                if((bx+1u)/N<jx0||(by+1u)/N<jy0||bx/N>=jx1||by/N>=jy1)continue;
                 uint flags=w0[j+10u];
                 ivec2 a=ivec2(int(w0[j]),int(w0[j+1u]))*iN;
                 ivec2 b=ivec2(int(w0[j+2u]),int(w0[j+3u]))*iN;
@@ -576,6 +576,7 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                 vec2 dab=vec2(b-a)*16.0,dbc=vec2(c-b)*16.0,dca=vec2(a-c)*16.0;
                 float fa0=fedge(a,b,p0),fb0=fedge(b,c,p0),fc0=fedge(c,a,p0);
                 for(uint s=0u;s<4u;++s){
+                    if(N==3u){uint ox=(bx+(s&1u))/N,oy=(by+(s>>1u))/N;if(ox<jx0||ox>=jx1||oy<jy0||oy>=jy1)continue;}
                     float dx=float(s&1u),dy=float(s>>1u);
                     float fea=fa0+dab.x*dy-dab.y*dx;
                     float feb=fb0+dbc.x*dy-dbc.y*dx;

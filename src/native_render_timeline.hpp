@@ -58,6 +58,9 @@ inline NativeGpuRasterTriangle interpolate_native_triangle(const NativeGpuRaster
  out.state[2]=std::min(std::max(a.state[2],b.state[2]),unsigned(std::max(0,hi(std::max({xy[0],xy[2],xy[4]})))));
  out.state[3]=std::min(std::max(a.state[3],b.state[3]),unsigned(std::max(0,hi(std::max({xy[1],xy[3],xy[5]})))));
  if(out.state[0]>=out.state[2] || out.state[1]>=out.state[3])return b;
+ bool narrow=out.state[2]<=512 && out.state[3]<=512;
+ for(const auto v:out.xy)narrow=narrow && v>=-8192 && v<=8191;
+ out.state[6]=static_cast<std::uint32_t>(narrow);
  return out;
 }
 }

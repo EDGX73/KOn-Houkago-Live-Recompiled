@@ -1,6 +1,7 @@
 // Exercise the production service handlers and scheduler, not a duplicate model.
 #define KON_SERVICE_FIXTURE
 #include "boot_probe.cpp"
+#include "test_directory.hpp"
 void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 unsigned callbacks=0;bool wake_runner=false;
 int main(int argc,char** argv){try{
@@ -24,7 +25,26 @@ int main(int argc,char** argv){try{
     const auto relocation=image.load_and_relocate(rt.memory());
     require(!relocation.invalid && !relocation.unsupported,"Fixture relocation failed");
     const auto module=image.find_module_info(rt.memory());require(module.has_value(),"Missing fixture module");
-    BootstrapServices services(rt,module->gp,0x08C00000u,image,content,false,content.root()/"work/sleep_fixture_userdata");services.install();
+    const kon::test::TestDirectory fixture(content.root() / "work/tests");
+    const auto storage = fixture.path() / "ms0";
+    BootstrapServices services(rt,module->gp,0x08C00000u,image,content,false,storage);services.install();
+    const auto storage_present = [](psprecomp::Runtime& runtime) {
+        constexpr unsigned device = 0x09FE0300u, result = 0x09FE0340u;
+        constexpr char name[] = "fatms0:";
+        for (unsigned i = 0; i < sizeof(name); ++i) runtime.memory().store8(device + i, name[i]);
+        auto& cpu = runtime.cpu();
+        cpu.gpr[4] = device;
+        cpu.gpr[5] = 0x02425823u;
+        cpu.gpr[8] = result;
+        cpu.gpr[9] = 4;
+        runtime.memory().store32(result, 0xFFFFFFFFu);
+        runtime.invoke_import("IoFileMgrForUser", 0x54F5FB11u, cpu);
+        require(!runtime.stopped() && cpu.gpr[2] == 0, "Storage query failed");
+        return runtime.memory().load32(result);
+    };
+    require(storage_present(rt) == 0, "Separate storage must start absent");
+    std::filesystem::create_directories(storage);
+    require(storage_present(rt) == 1, "Selected storage was not detected");
     auto& c=rt.cpu();
     for(unsigned id:{2u,3u}){
         Thread t{id,0x08801000u,id==2?16u:24u,0x09F00000u+id*0x10000u,0x4000u,0,"sleep fixture"};
@@ -182,7 +202,8 @@ int main(int argc,char** argv){try{
         // device or timed wakeup. Runnable graphics must keep the idle loop alive.
         psprecomp::Runtime graphics_rt;const auto loaded=image.load_and_relocate(graphics_rt.memory());
         require(!loaded.invalid && !loaded.unsupported,"Graphics idle fixture relocation failed");
-        BootstrapServices graphics(graphics_rt,module->gp,0x08C00000u,image,content,false,content.root()/"work/sleep_fixture_userdata");graphics.install();
+        BootstrapServices graphics(graphics_rt,module->gp,0x08C00000u,image,content,false,fixture.path() / "graphics");graphics.install();
+        require(storage_present(graphics_rt) == 0, "Storage state leaked between runtime instances");
         Thread task{2,0x08801000u,32,0x09F40000u,0x4000u,0,"graphics idle fixture"};
         kon::reset_guest_context(task.context);kon::initialize_thread_stack(graphics_rt.memory(),task.context,2,task.stack_base,task.stack_size);
         task.started=true;task.context.pc=0x08801010u;task.context.gpr[31]=0x08801020u;task.context.gpr[16]=0xAABB0002u;graphics.threads.emplace(2,task);
@@ -206,7 +227,7 @@ int main(int argc,char** argv){try{
         // the caller mask, registers and stack even if the handler masks again.
         psprecomp::Runtime irq_rt;const auto loaded=image.load_and_relocate(irq_rt.memory());
         require(!loaded.invalid && !loaded.unsupported,"IRQ fixture relocation failed");
-        BootstrapServices irq(irq_rt,module->gp,0x08C00000u,image,content,false,content.root()/"work/sleep_fixture_userdata");irq.install();
+        BootstrapServices irq(irq_rt,module->gp,0x08C00000u,image,content,false,fixture.path() / "irq");irq.install();
         Thread task{2,0x08801000u,32,0x09F40000u,0x4000u,0,"interrupt mask fixture"};
         kon::reset_guest_context(task.context);kon::initialize_thread_stack(irq_rt.memory(),task.context,2,task.stack_base,task.stack_size);
         task.started=true;task.initial_priority=32;task.context.pc=0x08801010u;task.context.gpr[31]=0x08801020u;task.context.gpr[16]=0xAABB0002u;irq.threads.emplace(2,task);

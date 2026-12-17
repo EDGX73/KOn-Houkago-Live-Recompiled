@@ -17,6 +17,7 @@
 #include "update_dialog.hpp"
 #include <cstdio>
 #include <future>
+#include <thread>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -64,13 +65,13 @@ void restart_launcher(const std::filesystem::path& root, int argc, wchar_t** arg
 }
 bool offer_update_headless(const std::filesystem::path& root, int argc, wchar_t** argv) {
     if (kon::read_port_setting(root / "config" / "settings.ini", "updates").value_or("1") == "0") return false;
-    auto check = std::async(std::launch::async, [] {
+    std::packaged_task<std::optional<kon::ReleaseInfo>()> request([] {
         try { return kon::latest_release(); } catch (const std::exception&) { return std::optional<kon::ReleaseInfo>{}; }
     });
-    if (check.wait_for(std::chrono::seconds(4)) != std::future_status::ready) {
-        new auto(std::move(check));
-        return false;
-    }
+    // The request owns its state and can finish after the launcher stops waiting.
+    auto check = request.get_future();
+    std::thread(std::move(request)).detach();
+    if (check.wait_for(std::chrono::seconds(4)) != std::future_status::ready) return false;
     const auto release = check.get();
     if (!release) return false;
     const auto latest = kon::Version::parse(release->tag), current = kon::Version::parse(KON_VERSION_STRING);

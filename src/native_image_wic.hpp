@@ -20,7 +20,8 @@ inline bool read_dump_bmp(const std::filesystem::path& path,std::vector<std::uin
     std::uint8_t header[54]{};const bool head=std::fread(header,1,54,f)==54;
     const auto u32=[&](int o){return std::uint32_t(header[o])|(std::uint32_t(header[o+1])<<8)|(std::uint32_t(header[o+2])<<16)|(std::uint32_t(header[o+3])<<24);};
     if(!head || header[0]!='B' || header[1]!='M' || u32(10)!=54 || u32(14)!=40 || (u32(28)&0xFFFF)!=32 || u32(30)!=0){std::fclose(f);return false;}
-    const auto w=std::int32_t(u32(18)),h=std::int32_t(u32(22));const unsigned aw=unsigned(w),ah=unsigned(h<0?-h:h);
+    const auto w=std::int32_t(u32(18)),h=std::int32_t(u32(22));
+    const unsigned aw=unsigned(w),ah=h<0?0u-unsigned(h):unsigned(h);
     if(w<=0 || !ah || aw>4096 || ah>4096){std::fclose(f);return false;}
     std::vector<std::uint8_t> data(std::size_t(aw)*ah*4u);const bool body=std::fread(data.data(),1,data.size(),f)==data.size();std::fclose(f);
     if(!body)return false;

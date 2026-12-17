@@ -1,12 +1,44 @@
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 SPEC = importlib.util.spec_from_file_location("android_apk", Path(__file__).parents[1] / "make_android_apk.py")
 apk = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(apk)
+
+
+class AndroidBuildTest(unittest.TestCase):
+    def test_build_inputs(self):
+        self.assertEqual(apk.parse_abis(" arm64-v8a , x86_64 "), apk.DEFAULT_ABIS)
+        for invalid in ("", " , ", "arm64-v8a,arm64-v8a", "mips"):
+            with self.subTest(value=invalid), self.assertRaises(apk.BuildError):
+                apk.parse_abis(invalid)
+        self.assertEqual(apk.checked_version_code(None), apk.DEFAULT_VERSION_CODE)
+        self.assertEqual(apk.checked_version_code(123), 123)
+        for invalid in (0, -1):
+            with self.assertRaises(apk.BuildError):
+                apk.checked_version_code(invalid)
+
+    def test_shared_tool_discovery_requires_a_compiler(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("bin/java.exe", "bin/keytool.exe", "aapt2.exe", "zipalign.exe",
+                         "lib/apksigner.jar", "lib/d8.jar", f"platforms/android-{apk.TARGET_SDK}/android.jar"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            args = SimpleNamespace(java_home=temp, sdk=temp, build_tools=temp, ndk=temp)
+            with patch.object(apk, "find_ndk", return_value=root):
+                with self.assertRaisesRegex(apk.BuildError, "javac"):
+                    apk.AndroidTools(args)
+                (root / "bin/javac.exe").touch()
+                tools = apk.AndroidTools(args)
+                self.assertEqual(tools.javac, root / "bin/javac.exe")
+                self.assertEqual(tools.d8_jar, root / "lib/d8.jar")
 
 
 class AndroidArchiveTest(unittest.TestCase):

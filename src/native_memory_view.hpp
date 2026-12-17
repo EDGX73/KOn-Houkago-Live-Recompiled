@@ -1,7 +1,6 @@
 #pragma once
 #include "psprecomp/guest_memory.hpp"
 #include "native_bytes.hpp"
-#include <cassert>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -49,8 +48,7 @@ public:
         if(pointer_ && bytes==4){std::memcpy(words.data()+first,pointer_+first*4,length_-first*4);return;}
         if(pointer_){const auto* in=pointer_;for(std::size_t n=first;n<words.size();++n){std::uint16_t value;std::memcpy(&value,in+n*2,2);words[n]=value;}return;}
         for(std::size_t n=first;n<words.size();++n){
-            if(pointer_){std::uint16_t value;std::memcpy(&value,pointer_+n*2,2);words[n]=value;}
-            else words[n]=bytes==4?memory_.load32(address_+unsigned(n*4)):memory_.load16(address_+unsigned(n*2));
+            words[n]=bytes==4?memory_.load32(address_+unsigned(n*4)):memory_.load16(address_+unsigned(n*2));
         }
     }
     void write_words(std::span<const std::uint32_t> words,unsigned bytes){
@@ -58,8 +56,8 @@ public:
         if(pointer_ && bytes==4){if(!words.empty())std::memcpy(pointer_,words.data(),words.size_bytes());return;}
         if(pointer_){auto* out=pointer_;for(std::size_t n=0;n<words.size();++n){const auto value=static_cast<std::uint16_t>(words[n]);std::memcpy(out+n*2,&value,2);}return;}
         for(std::size_t n=0;n<words.size();++n){
-            if(pointer_){const auto value=static_cast<std::uint16_t>(words[n]);std::memcpy(pointer_+n*2,&value,2);}
-            else if(bytes==4)memory_.store32(address_+unsigned(n*4),words[n]);else memory_.store16(address_+unsigned(n*2),static_cast<std::uint16_t>(words[n]));
+            if(bytes==4)memory_.store32(address_+unsigned(n*4),words[n]);
+            else memory_.store16(address_+unsigned(n*2),static_cast<std::uint16_t>(words[n]));
         }
     }
     std::size_t size()const{return length_;}
@@ -73,6 +71,9 @@ public:
     }
 private:
     psprecomp::GuestMemory& memory_;std::uint32_t address_;std::size_t length_;std::uint8_t* pointer_=nullptr;
-    void bounds(std::size_t offset,std::size_t width)const{assert(width<=length_ && offset<=length_-width);}
+    void bounds(std::size_t offset,std::size_t width)const{
+        if(width>length_ || offset>length_-width)
+            throw std::out_of_range("Access outside native drawing view");
+    }
 };
 }

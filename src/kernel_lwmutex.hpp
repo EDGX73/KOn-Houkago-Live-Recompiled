@@ -29,9 +29,9 @@ public:
         const auto current=read_count(area),owner=read_count(area+4);const auto attributes=memory_.load32(area+8);
         if(count<=0 || (count>1 && !(attributes&0x200u))){result.error=0x800201BDu;return result;}
         if(current<0)throw std::runtime_error("Negative lightweight mutex counter in game memory");
-        if(count>std::numeric_limits<std::int32_t>::max()-current){result.error=overflow;return result;}
-        if(current && owner==thread && !(attributes&0x200u)){result.error=already_locked;return result;}
         if(current && owner!=thread){result.blocked=true;return result;}
+        if(current && owner==thread && !(attributes&0x200u)){result.error=already_locked;return result;}
+        if(count>std::numeric_limits<std::int32_t>::max()-current){result.error=overflow;return result;}
         memory_.store32(area,static_cast<std::uint32_t>(current+count));memory_.store32(area+4,static_cast<std::uint32_t>(thread));return result;
     }
     LwMutexResult release(std::uint32_t area,std::int32_t thread,std::int32_t count){

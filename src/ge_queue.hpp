@@ -91,7 +91,7 @@ public:
                 list.pc=list.stack.back();list.stack.pop_back();break;
             case 12:
                 if(!list.finished_command)throw std::runtime_error("GE END without FINISH requires signal semantics");
-                list.status=0;finish(list,list.finish_argument,list.pc);queue.pop_front();break;
+                list.status=0;queue.pop_front();finish(list,list.finish_argument,list.pc);break;
             case 14:throw std::runtime_error("Unsupported GE signal "+psprecomp::hex32(word));
             case 15:list.finished_command=true;list.finish_argument=data&0xFFFFu;break;
             case 0x10:break;

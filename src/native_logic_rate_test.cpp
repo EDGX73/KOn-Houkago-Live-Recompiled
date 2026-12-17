@@ -21,6 +21,47 @@ std::uint64_t run(kon::NativeLogicRate& rate,std::uint64_t now,std::uint64_t unt
 }
 }
 int main(){
+    {
+        kon::NativeLogicRate rate;
+        rate.set_target(165);
+        auto start=rate.pace(1'000'000);
+        double total=kon_logic_frame_ticks_f;
+        const auto elapsed=[&](std::uint64_t next){
+            check(std::abs(kon_logic_frame_ticks_f*rate.kTickUs-double(next-start))<1.1,
+                  "Changing FPS published time not covered by the frame");
+            start=next;
+            total+=kon_logic_frame_ticks_f;
+            check(rate.published_ticks==std::uint64_t(total) && rate.published_steps30==std::uint64_t(total/2),
+                  "Changing FPS lost the fractional part of a game timer");
+        };
+        rate.set_target(60);
+        elapsed(rate.pace(start+5000));
+        rate.set_target(120);
+        elapsed(rate.pace(start+70'000));
+        check(kon_logic_step30>=2,"A late transition must advance the game's timers");
+        rate.set_target(30);
+        check(rate.needs_initial_vblank(),"Switching back to 30 FPS must align to vblank");
+        rate.align_original(start+24'000);elapsed(start+24'000);
+        check(!rate.needs_initial_vblank(),"Original mode should only realign once");
+        elapsed(rate.pace(start+5000));
+        rate.set_target(165);elapsed(rate.pace(start+8000));
+        rate.set_target(30);rate.align_original(start+44'000);elapsed(start+44'000);
+    }
+    {
+        for(bool recover:{false,true}){
+            kon::AdaptiveScale scale;scale.reset(2);
+            std::uint64_t now=100;
+            const unsigned steps=recover?20:10;
+            scale.sample(now,30,recover);
+            // One slow window and most of another one at the previous target.
+            for(unsigned i=0;i<steps*2-1;++i)
+                check(!scale.sample(now+=50'000,30,recover),"Unexpected scale change before retarget");
+            check(!scale.sample(now+=50'000,60,recover),"Mixed FPS targets caused a false downshift");
+            for(unsigned i=1;i<=steps*2;++i)
+                check(scale.sample(now+=50'000,60,recover)==(i==steps*2?1u:0u),
+                      "Expected two complete slow windows after retarget");
+        }
+    }
     for(unsigned target:{30u,60u,120u,165u}){
         kon::NativeLogicRate slow;
         slow.set_target(target);
@@ -76,6 +117,11 @@ int main(){
     check(kon::rate_mirror_bound() && mirror_ticks==2 && mirror_step==1 && mirror_fps==30 && mirror_exact==2.0f && mirror_smooth==0.5f,"Rate mirror did not receive the published constants");
     mirrored.set_target(60);mirrored.pace(20'000'000);
     check(mirror_ticks==kon_logic_frame_ticks && mirror_step==kon_logic_step30 && mirror_fps==kon_logic_fps && mirror_exact==kon_logic_frame_ticks_f && mirror_smooth==kon_logic_smooth_factor,"Rate mirror diverged from the runtime globals");
+    kon::bind_rate_mirror(&mirror_ticks,&mirror_step,&mirror_fps,nullptr,&mirror_smooth);
+    check(!kon::rate_mirror_bound(),"Partially exported module retained a rate mirror");
+    mirror_ticks=123;
+    mirrored.original_frame();
+    check(mirror_ticks==123,"Incomplete mirror retained a pointer to a previous session");
     kon::bind_rate_mirror(nullptr,nullptr,nullptr,nullptr,nullptr);
     check(!kon::rate_mirror_bound(),"Rate mirror could not be unbound");
     std::uint64_t now=5'000'000;

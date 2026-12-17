@@ -34,7 +34,11 @@ std::optional<Url> parse_url(const std::string& url){
     if(lower(url.substr(0,7))!="http://")return std::nullopt;
     const auto rest=url.substr(7);const auto slash=rest.find('/');
     Url u;auto authority=rest.substr(0,slash);u.path=slash==std::string::npos?"/":rest.substr(slash);
-    if(const auto colon=authority.rfind(':');colon!=std::string::npos && authority.find(']')==std::string::npos){u.port=std::uint16_t(std::atoi(authority.c_str()+colon+1));authority.resize(colon);}
+    if(const auto colon=authority.rfind(':');colon!=std::string::npos && authority.find(']')==std::string::npos){
+        const int parsed=std::atoi(authority.c_str()+colon+1);
+        if(parsed<=0 || parsed>=65536)return std::nullopt;
+        u.port=std::uint16_t(parsed);authority.resize(colon);
+    }
     u.host=authority;if(u.host.empty() || !u.port)return std::nullopt;
     return u;
 }
@@ -43,11 +47,17 @@ std::optional<std::string> http(const Url& url,const std::string& request,std::s
     addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;addrinfo* list=nullptr;
     if(getaddrinfo(url.host.c_str(),std::to_string(url.port).c_str(),&hints,&list) || !list)return std::nullopt;
     const platform::Socket s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+    if(s==platform::invalid_socket){freeaddrinfo(list);return std::nullopt;}
     platform::set_timeouts(s,3000);
-    const bool ok=s!=platform::invalid_socket && !connect(s,list->ai_addr,int(list->ai_addrlen));freeaddrinfo(list);
-    if(!ok){if(s!=platform::invalid_socket)platform::close_socket(s);return std::nullopt;}
+    const bool ok=!connect(s,list->ai_addr,int(list->ai_addrlen));freeaddrinfo(list);
+    if(!ok){platform::close_socket(s);return std::nullopt;}
     if(local_ip){sockaddr_in me{};platform::SockLen length=sizeof me;getsockname(s,reinterpret_cast<sockaddr*>(&me),&length);char text[INET_ADDRSTRLEN]{};inet_ntop(AF_INET,&me.sin_addr,text,sizeof text);*local_ip=text;}
-    send(s,request.data(),int(request.size()),platform::send_flags);
+    std::size_t sent_total=0;
+    while(sent_total<request.size()){
+        const int n=send(s,request.data()+sent_total,int(request.size()-sent_total),platform::send_flags);
+        if(n<=0){platform::close_socket(s);return std::nullopt;}
+        sent_total+=std::size_t(n);
+    }
     std::string answer;char buffer[8192];int got;
     while((got=recv(s,buffer,sizeof buffer,0))>0 && answer.size()<(1u<<20))answer.append(buffer,std::size_t(got));
     platform::close_socket(s);
@@ -74,7 +84,7 @@ std::optional<RoomAddress> parse_room_code(const std::string& raw){
     std::string text;for(const char c:raw)if(!std::isspace(static_cast<unsigned char>(c)))text+=c;
     if(text.empty())return std::nullopt;
     // "[v6]:port", "v4:port" or "name:port".
-    if(text.front()=='['){const auto close=text.find("]:");if(close!=std::string::npos){const int port=std::atoi(text.c_str()+close+2);if(port>0 && port<65536)return RoomAddress{text.substr(1,close-1),std::uint16_t(port)};}return std::nullopt;}
+    if(text.front()=='['){const auto close=text.find("]:");if(close!=std::string::npos && close>1){const int port=std::atoi(text.c_str()+close+2);if(port>0 && port<65536)return RoomAddress{text.substr(1,close-1),std::uint16_t(port)};}return std::nullopt;}
     if(const auto colon=text.find(':');colon!=std::string::npos && text.find(':',colon+1)==std::string::npos){
         const int port=std::atoi(text.c_str()+colon+1);if(port>0 && port<65536 && colon)return RoomAddress{text.substr(0,colon),std::uint16_t(port)};return std::nullopt;}
     std::size_t symbols=0;for(const char c:text)if(c!='-')++symbols;

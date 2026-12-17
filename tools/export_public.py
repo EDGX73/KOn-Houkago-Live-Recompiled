@@ -30,9 +30,9 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'dist/github/KOn-Houkago-Live-Recompiled'
 OVERLAY = 'public_overlay/'
 # Internal notes, local shortcuts and what is published in another form.
-EXCLUDE = ['AGENTS.md', 'CLAUDE.md', 'CONTEXTO_PARA_CLAUDE.md', 'ORGANIZACION_DEL_PROYECTO.md',
+EXCLUDE = ['AGENTS.md', '.claude/*', 'CLAUDE.md', 'CONTEXTO_PARA_CLAUDE.md', 'ORGANIZACION_DEL_PROYECTO.md',
            'PROMPT_PARA_CLAUDE.txt', 'ROADMAP.txt',
-           'docs/GIT_CHANGES.md', 'docs/INFORME_PROGRESO_2026-10-05.md', 'Probar *.cmd',
+           'docs/GIT_CHANGES.md', 'docs/INFORME_PROGRESO_2026-10-05.md', 'Jugar.cmd', 'Probar *.cmd',
            'third_party/*']  # PSPRecomp is published as patches/psprecomp/kon-port.patch
 AUTHOR = ['-c', 'user.name=EDGX73', '-c', 'user.email=92487113+EDGX73@users.noreply.github.com']
 
@@ -43,9 +43,11 @@ def stop(message):
     raise SystemExit(f'Export stopped: {message}')
 
 def preflight(args):
-    dirty = [l for l in git(ROOT, 'status', '--porcelain').stdout.decode('utf-8', 'replace').splitlines() if not l.startswith('??')]
+    # A new source file can be required by a tracked file. HEAD omits both
+    # untracked files and unstaged edits, so report both before exporting.
+    dirty = git(ROOT, 'status', '--porcelain', '-z', '--untracked-files=all').stdout.rstrip(b'\0')
     if dirty and not args.allow_dirty:
-        stop(f'{len(dirty)} uncommitted changes in this repository (the export is HEAD); commit them first')
+        stop('uncommitted changes or untracked files in this repository (the export is HEAD); review them first')
     if subprocess.run([sys.executable, str(ROOT / 'tools/psprecomp_patch.py'), 'check']).returncode:
         stop('the PSPRecomp patch is out of date')
     if not (OUT / '.git').is_dir():

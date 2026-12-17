@@ -56,7 +56,10 @@ inline std::vector<std::uint8_t> inflate_raw(const std::uint8_t* raw,std::size_t
     for(bool last=false;!last;){
         last=in.bit();const auto type=in.bits(2);
         if(type==0){
-            in.align();const unsigned len=in.byte()|(in.byte()<<8),nlen=in.byte()|(in.byte()<<8);
+            in.align();
+            const unsigned len_lo=in.byte(),len_hi=in.byte();
+            const unsigned nlen_lo=in.byte(),nlen_hi=in.byte();
+            const unsigned len=len_lo|(len_hi<<8),nlen=nlen_lo|(nlen_hi<<8);
             if((len^0xFFFFu)!=nlen)fail("stored block length mismatch");
             if(out.size()+len>limit)fail("image data larger than declared");
             for(unsigned i=0;i<len;++i)out.push_back(in.byte());
@@ -103,8 +106,29 @@ inline std::vector<std::uint8_t> inflate_raw(const std::uint8_t* raw,std::size_t
 }
 // zlib stream (RFC 1950) to bytes; never more than `limit` bytes.
 inline std::vector<std::uint8_t> inflate(const std::vector<std::uint8_t>& z,std::size_t limit){
-    if(z.size()<2 || (z[0]&0x0F)!=8 || ((z[0]<<8)|z[1])%31 || (z[1]&0x20))fail("unsupported zlib stream");
-    return inflate_raw(z.data()+2,z.size()-2,limit);
+    if(z.size()<6 || (z[0]&0x0F)!=8 || z[0]>0x78 || ((z[0]<<8)|z[1])%31 || (z[1]&0x20))fail("unsupported zlib stream");
+    const auto end=z.size()-4;
+    auto raw=inflate_raw(z.data()+2,end-2,limit);
+    std::uint32_t a=1,b=0;
+    for(auto byte:raw){a=(a+byte)%65521u;b=(b+a)%65521u;}
+    const auto expected=(std::uint32_t(z[end])<<24)|(std::uint32_t(z[end+1])<<16)|
+                        (std::uint32_t(z[end+2])<<8)|z[end+3];
+    if(((b<<16)|a)!=expected)fail("zlib checksum mismatch");
+    return raw;
+}
+inline std::uint32_t chunk_crc(const std::uint8_t* bytes,std::size_t length){
+    static constexpr auto table=[]{
+        std::array<std::uint32_t,256> entries{};
+        for(unsigned i=0;i<256;++i){
+            auto c=i;
+            for(unsigned bit=0;bit<8;++bit)c=(c>>1)^((c&1u)?0xedb88320u:0u);
+            entries[i]=c;
+        }
+        return entries;
+    }();
+    std::uint32_t crc=0xffffffffu;
+    for(std::size_t i=0;i<length;++i)crc=(crc>>8)^table[(crc^bytes[i])&255u];
+    return ~crc;
 }
 inline std::uint32_t be32(const std::uint8_t* p){return (std::uint32_t(p[0])<<24)|(std::uint32_t(p[1])<<16)|(std::uint32_t(p[2])<<8)|p[3];}
 inline std::uint8_t paeth(int a,int b,int c){const int p=a+b-c,pa=std::abs(p-a),pb=std::abs(p-b),pc=std::abs(p-c);return static_cast<std::uint8_t>(pa<=pb && pa<=pc?a:pb<=pc?b:c);}
@@ -123,19 +147,21 @@ inline std::vector<std::uint32_t> decode_png(const std::vector<std::uint8_t>& fi
         const auto length=be32(&file[at]);const char* type=reinterpret_cast<const char*>(&file[at+4]);
         if(length>file.size()-at-12)fail("chunk beyond the end of the file");
         const std::uint8_t* data=&file[at+8];
+        if(chunk_crc(data-4,std::size_t(length)+4)!=be32(data+length))fail("chunk CRC mismatch");
+        if(!header && std::memcmp(type,"IHDR",4))fail("IHDR must be first");
         if(!std::memcmp(type,"IHDR",4)){
-            if(length!=13)fail("bad IHDR");
+            if(header || length!=13)fail("bad IHDR");
             w=be32(data);h=be32(data+4);depth=data[8];color=data[9];interlace=data[12];
             if(data[10] || data[11] || interlace>1)fail("unsupported compression, filter or interlace method");
             header=true;
         }else if(!std::memcmp(type,"PLTE",4)){
-            if(length%3 || length>768)fail("bad palette");
+            if(!length || length%3 || length>768 || !palette.empty() || !idat.empty())fail("bad palette");
             for(unsigned i=0;i<length;i+=3)palette.push_back({data[i],data[i+1],data[i+2],255});
         }else if(!std::memcmp(type,"tRNS",4))trns.assign(data,data+length);
         else if(!std::memcmp(type,"IDAT",4))idat.insert(idat.end(),data,data+length);
-        else if(!std::memcmp(type,"IEND",4))break;
+        else if(!std::memcmp(type,"IEND",4)){if(length)fail("bad IEND");break;}
         else if(!(type[0]&0x20))fail("unknown critical chunk");
-        at+=12+length;
+        at+=std::size_t(length)+12;
     }
     if(!header)fail("missing IHDR");
     if(!w || !h || w>4096 || h>4096)fail("image size out of range");

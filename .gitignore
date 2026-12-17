@@ -9,9 +9,11 @@
 /config/settings.ini
 /config/vk_pipeline_cache.bin
 /config/vk_pipeline_cache.bin.tmp
+/.claude/
 __pycache__/
 *.pyc
 /Ultima version *.cmd
+/Jugar.cmd
 ultimo_fallo.txt
 /mods/
 /config/controls.ini

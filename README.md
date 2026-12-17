@@ -1,6 +1,6 @@
 # K-On! Houkago Live!! Recompiled
 
-![icono](assets/branding/icon_1024_v2.png)
+![icono](assets/branding/icon_1024.png)
 
 Port nativo para Windows y Android de **K-On! Hōkago Live!!** (PSP), hecho por
 recompilación estática: el código del juego original se traduce a C++ y se
@@ -23,8 +23,8 @@ resulting ISO. If it still fails, report the exact error, app version and
 patch method without uploading game files.
 Updates install themselves from this repository's releases.*
 
-Versión actual **0.6.0 beta**. Notas completas en
-[docs/RELEASE_0.6.0.md](docs/RELEASE_0.6.0.md) e historial en
+Versión actual **0.6.1 beta**. Notas completas en
+[docs/RELEASE_0.6.1.md](docs/RELEASE_0.6.1.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## ¿Qué archivo elijo?
@@ -38,7 +38,7 @@ Android aceptan **ISO** y **CSO estándar (CISO v1)**.
 | La traducción inglesa de PSP | Aplica el parche del instalador o xdelta a una copia limpia siguiendo sus instrucciones. Elige la **ISO resultante**. El ejecutable original y el banco de sonido deben conservarse. Algunas variantes pueden fallar. |
 | Un ZIP, 7z o RAR | Extráelo antes de seleccionar el disco. Cambiar la extensión no convierte el archivo. |
 | La edición HD de PS3 (BLJM60472 o NPJB40002), PKG o PBP | Necesitas el disco de **PSP ULJM05709**. La edición de PS3 es incompatible. |
-| Un paquete de texturas HD | Es opcional y se instala por separado en la 0.6.0. Necesitas igualmente el disco de PSP. |
+| Un paquete de texturas HD | Es opcional y se instala por separado. Necesitas igualmente el disco de PSP. |
 
 Si la traducción falla, prueba primero la ISO japonesa sin modificar. Si esta
 funciona, vuelve a aplicar el parche sobre una copia limpia. Al comunicar un
@@ -47,7 +47,7 @@ exacto. No adjuntes el juego ni los archivos extraídos.
 
 ## Descargar y jugar en Android (ARM64)
 
-1. Descarga `KOn-Houkago-Live-Recompiled-0.6.0-android.apk` desde la
+1. Descarga `KOn-Houkago-Live-Recompiled-0.6.1-android.apk` desde la
    [última release](../../releases/latest) e instálala (si ya tenías una versión anterior,
    instálala encima sin desinstalar para conservar tus datos y partidas).
 2. Pulsa **Elegir ISO…** y selecciona la imagen de PSP indicada arriba.
@@ -204,12 +204,18 @@ python tools\psprecomp_patch.py fetch
 python tools\make_release.py
 ```
 
+Al compilar en Windows, CMake crea `Jugar.cmd` en la raíz del proyecto.
+Ábrelo para usar los ajustes guardados. Desde PowerShell puedes elegir
+idioma con `.\Jugar.cmd en` o `.\Jugar.cmd ja`. Para probar Vulkan usa
+`.\Jugar.cmd ja vulkan`. El modo `.\Jugar.cmd en texturas` también activa
+Vulkan y deja la consola abierta al salir.
+
 Contribuir: los cambios llegan por pull request; antes de cada commit,
 `python tools/audit_public.py --tree .` (nada del juego ni datos personales).
 Tareas abiertas en [docs/BACKLOG.md](docs/BACKLOG.md); proceso de publicación
 en [docs/PUBLICACION.md](docs/PUBLICACION.md).
 
-- [Roadmap](docs/ROADMAP.md) · [Plan del port](docs/PLAN_DEL_PORT.md) ·
+- [Plan y pruebas de aceptación](docs/ROADMAP.md) ·
   [Renderizado Vulkan](docs/RENDERIZADO_VULKAN.md) ·
   [Formatos de recursos](docs/ASSET_FORMATS.md) ·
   [Paquetes de idioma](docs/PAQUETES_DE_IDIOMA.md)

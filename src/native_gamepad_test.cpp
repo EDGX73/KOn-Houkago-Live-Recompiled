@@ -1,5 +1,6 @@
 #include "native_gamepad_reports.hpp"
 #include "native_button_map.hpp"
+#include "test_directory.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -32,12 +33,22 @@ int main(){try{
     // Generic DirectInput pad: buttons 2 and 10, hat right, stick at the ends.
     const std::vector<unsigned> pressed{2,10};
     s=generic_pad(pressed,2,0,1023,0,1023,0,1023);check(s.valid && s.buttons==(cross|start|right) && s.x==0 && s.y==255,"Generic HID gamepad");
+    // Signed HID axes: scaled values arrive in the physical range, which must
+    // be used when it differs from the logical range (common on DirectInput pads).
+    int ax_min=0,ax_max=0;
+    hid_axis_scale_range(-32768,32767,-127,127,ax_min,ax_max);
+    check(ax_min==-127 && ax_max==127,"Signed HID physical range selected");
+    s=generic_pad(pressed,8,-127,127,ax_min,ax_max,ax_min,ax_max);check(s.x==0 && s.y==255,"Signed HID physical range scaled to full travel");
+    hid_axis_scale_range(-127,127,0,0,ax_min,ax_max);check(ax_min==-127 && ax_max==127,"Signed HID without physical range keeps logical range");
+    hid_axis_scale_range(0,255,0,1023,ax_min,ax_max);check(ax_min==0 && ax_max==255,"Unsigned HID axis keeps logical range");
     check(hat_buttons(8)==0 && hat_buttons(15)==0,"Centered hat");
     // Remapping (config/controls.ini): defaults, then a file moving buttons around.
     ButtonMap map;
     check(map.route(InputStyle::Xbox,circle|l)==(circle|l) && map.label(InputStyle::Xbox,circle)=="A" && map.label(InputStyle::Keyboard,cross)=="Z" && map.label(InputStyle::Keyboard,start)=="ENTER" && map.label(InputStyle::Generic,square)=="1" && map.label(InputStyle::PlayStation,circle).empty(),"Default button map");
-    {std::ofstream ini("controls_test.ini");ini<<"# test\n[keyboard]\ncircle=enter\ncross = K\n[xbox]\ncircle=B\ncross=A ; swap\nl=RB\n[nintendo]\nstart=MINUS\n[generic]\ncross=7\n[xbox]\nbogus=A\nsquare=Q\n";}
-    const auto problems=map.load("controls_test.ini");
+    const kon::test::TestDirectory fixture;
+    const auto controls = fixture.path() / "controls.ini";
+    {std::ofstream ini(controls);ini<<"# test\n[keyboard]\ncircle=enter\ncross = K\n[xbox]\ncircle=B\ncross=A ; swap\nl=RB\n[nintendo]\nstart=MINUS\n[generic]\ncross=7\n[xbox]\nbogus=A\nsquare=Q\n";}
+    const auto problems=map.load(controls);
     check(problems.size()==2,"Unknown names are reported");
     check(map.label(InputStyle::Keyboard,circle)=="ENTER" && map.label(InputStyle::Keyboard,cross)=="K","Keyboard remap and labels");
     bool enter_circle=false,x_gone=true;for(const auto& [code,bit]:map.keys()){if(code==13 && bit==circle)enter_circle=true;if(code=='X' && bit==circle)x_gone=false;}

@@ -20,9 +20,9 @@ public:
         const auto found=objects.find(uid);if(found==objects.end())return {0x800201C3u,false};
         auto& m=found->second;
         if(count<=0 || (count>1 && !(m.attributes&recursive)))return {0x800201BDu,false};
-        if(count>std::numeric_limits<std::int32_t>::max()-m.count)return {0x800201C6u,false};
-        if(m.owner==thread && !(m.attributes&recursive))return {0x800201C8u,false};
         if(m.count && m.owner!=thread)return {0,true};
+        if(m.count && m.owner==thread && !(m.attributes&recursive))return {0x800201C8u,false};
+        if(count>std::numeric_limits<std::int32_t>::max()-m.count)return {0x800201C6u,false};
         m.count+=count;m.owner=thread;return {};
     }
     std::uint32_t release(std::uint32_t uid,std::int32_t thread,std::int32_t count) {

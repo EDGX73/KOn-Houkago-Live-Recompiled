@@ -24,6 +24,7 @@ int main(){try{
     check(locks.acquire(area,2,3).error==0 && memory.load32(area)==4,"Recursive counter lost");
     check(locks.release(area,2,5).error==kon::KernelLwMutexes::underflow,"Recursive underflow accepted");
     memory.store32(area,0x7FFFFFFFu);check(locks.acquire(area,2,1).error==kon::KernelLwMutexes::overflow,"Signed lock counter overflow accepted");
+    check(locks.acquire(area,33,1).blocked && locks.acquire(area,33,1).error==0,"Foreign waiter at max lwmutex count must block");
     check(locks.acquire(area+1,2,1).error==0x8000020Du && locks.create(36,0,"invalid",0,0,2)==0x800200D3u,"Invalid workarea accepted");
     std::cout<<"PASS: PSP lightweight workarea ABI, actual shared-memory fast path, contention, ownership, recursion and lifecycle errors\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<"\n";return 1;}}

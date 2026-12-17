@@ -1,4 +1,5 @@
 #include "native_render_worker.hpp"
+#include "test_directory.hpp"
 #include <atomic>
 #include <iostream>
 using namespace std::chrono_literals;
@@ -36,6 +37,31 @@ int main(){try{
  const auto completed=worker.stats().completed;std::this_thread::sleep_for(25ms);require(worker.stats().completed==completed,"Frozen framebuffer repaints manufactured FPS");
  bool invalid=false;try{worker.set_rate(0);}catch(const std::invalid_argument&){invalid=true;}require(invalid,"Invalid render rate accepted");
  bool backward=false;try{worker.submit(frame(20));}catch(const std::invalid_argument&){backward=true;}require(backward,"Repeated input timestamp accepted");worker.stop();
+ // If the rate changes in flight, the only submitted frame must still reach the consumer.
+ auto single=std::make_shared<Control>();
+ kon::NativeRenderWorker rerated([single]{return std::make_unique<PrivateRaster>(single);},clock,60);
+ rerated.submit(original);
+ {
+  std::unique_lock lock(single->mutex);
+  const bool entered=single->cv.wait_for(lock,2s,[&]{return single->entered;});
+  rerated.set_rate(30);
+  single->release=true;single->cv.notify_all();
+  require(entered,"Single frame did not enter the rasterizer");
+ }
+ eventually([&]{return bool(rerated.latest());});
+ require(rerated.latest()->source==original && rerated.stats().completed==1,"Lost single frame on rate change");
+ rerated.stop();
+ const kon::test::TestDirectory fixture;
+ const auto snapshot=fixture.path()/"frame.bin";
+ kon::save_native_frame(snapshot,*original,original->initial_vram);
+ std::vector<std::uint8_t> expected;
+ auto reloaded=kon::load_native_frame(snapshot,expected);
+ require(expected==original->initial_vram && reloaded.commands.size()==1,"Snapshot round trip failed");
+ std::filesystem::resize_file(snapshot,std::filesystem::file_size(snapshot)-1);
+ expected={42};
+ bool truncated=false;
+ try{(void)kon::load_native_frame(snapshot,expected);}catch(const std::runtime_error&){truncated=true;}
+ require(truncated && expected.size()==1 && expected.front()==42,"Partial snapshot replaced the expected frame");
  // A genuinely moving pair produces a private intermediate frame, then
  // reaches the unchanged endpoint as time advances. Rate changes cannot
  // advance the source clock or mutate the captured original geometry.
@@ -50,6 +76,14 @@ int main(){try{
  interpolated.submit(b);source_time=350000;interpolated.set_rate(120);{std::lock_guard lock(moving->mutex);moving->release=true;moving->cv.notify_all();}
  eventually([&]{const auto out=interpolated.latest();return out && out->source->timestamp_us==300000;});
  auto middle=interpolated.latest();std::memcpy(&first,middle->vram.data(),4);require(middle->fraction==.25 && first==40,"Private worker did not draw intermediate geometry");
+ // interpolate_native_triangle must recompute state[6] (narrow flag) when a is wide and b is narrow.
+ {
+  kon::NativeGpuRasterTriangle wide=ta,narrow=tb;
+  wide.xy={-16000,0,16000,0,0,16000};wide.state={0,0,1000,1000,31,0,0,0};
+  narrow.xy={0,0,160,0,0,160};narrow.state={0,0,10,10,31,0,1,0};
+  const auto mid=kon::interpolate_native_triangle(wide,narrow,0.25);
+  require(mid.state[6]==0,"Interpolated wide triangle retained stale narrow flag");
+ }
  source_time=500000;interpolated.set_rate(30);eventually([&]{return interpolated.latest()->fraction==1;});std::memcpy(&first,interpolated.latest()->vram.data(),4);require(first==160 && ta.xy[0]==0 && tb.xy[0]==160 && source_time==500000,"Rendering changed source time or geometry endpoint");interpolated.stop();
  // A worker failure is observable on its consumer; guest state remains intact.
  auto failure=std::make_shared<Control>();failure->release=true;failure->fail=true;

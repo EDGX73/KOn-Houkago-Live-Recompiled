@@ -93,8 +93,9 @@ public:
         const auto texture=(r[0xA0]&0xFFFFF0u)|((r[0xA8]<<8u)&0x0F000000u);
         if(w==256 && h==256){
             if(q.u0==138 && q.v0==2 && q.u1==246 && q.v1==18){ // "Install" label cell
-                sheet_=texture;sheet_state_=state;label_y_=q.y0;label_x_=q.x0;label_seen_=true;
+                sheet_=texture;sheet_state_=state;label_y_=q.y0;label_x_=q.x0;
                 if(!prepare())return false;
+                label_seen_=true;
                 draw_own(state,q,0,0,108,16,render);
                 // Values: always drawn here, around where the game puts ON/OFF.
                 const auto value=[&](int centre,Text text,unsigned row){
@@ -124,7 +125,7 @@ public:
         // Help box text (8x16 cells of the help font) while the row is selected:
         // the first cell drawn this frame draws the whole replacement text with
         // the same state; every original cell of the box is then left out.
-        if(w==256 && h==128 && selected_ && in_help_box(q)){
+        if(w==256 && h==128 && selected_ && prepared_ && in_help_box(q)){
             if(!help_drawn_){
                 help_drawn_=true;
                 for(int row=0;row<3;++row)for(int col=0;col<46;++col){

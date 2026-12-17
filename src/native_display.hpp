@@ -124,7 +124,7 @@ public:
     // Deferred image: `compose` fills the pixels on the presentation thread
     // (large internal-resolution frames are built there, off the render thread).
     // A newer submission replaces one not yet shown; it is then never called.
-    using Compose=std::function<void(std::uint32_t*)>; // fills width*height BGRA words
+    using Compose=ScanoutCompose;
     void present_compose(Compose compose,unsigned width,unsigned height,bool new_frame,std::uint64_t input_us=0){
         {std::lock_guard lock(mutex_);incoming_compose_=std::move(compose);incoming_.clear();incoming_width_=width;incoming_height_=height;if(new_frame)incoming_input_us_=input_us;}
         if(new_frame)frames_submitted_.fetch_add(1,std::memory_order_relaxed);
@@ -239,8 +239,11 @@ private:
     static void copy_to_clipboard(HWND owner,const std::wstring& text){
         if(text.empty() || !OpenClipboard(owner))return;EmptyClipboard();
         if(const auto memory=GlobalAlloc(GMEM_MOVEABLE,(text.size()+1)*sizeof(wchar_t))){
-            std::memcpy(GlobalLock(memory),text.c_str(),(text.size()+1)*sizeof(wchar_t));GlobalUnlock(memory);
-            if(!SetClipboardData(CF_UNICODETEXT,memory))GlobalFree(memory);}
+            if(void* locked=GlobalLock(memory)){
+                std::memcpy(locked,text.c_str(),(text.size()+1)*sizeof(wchar_t));GlobalUnlock(memory);
+                if(!SetClipboardData(CF_UNICODETEXT,memory))GlobalFree(memory);
+            }else GlobalFree(memory);
+        }
         CloseClipboard();
     }
     static LRESULT CALLBACK online_procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l){
@@ -542,6 +545,7 @@ private:
         MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){TranslateMessage(&message);DispatchMessageW(&message);}
         release_paint_buffer();
 #ifdef KON_HAS_NATIVE_VULKAN
+        release_compose();
         vulkan_.reset(); // destroy on the thread that owns the window
 #endif
     }
@@ -572,7 +576,7 @@ private:
     static LRESULT CALLBACK procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l) {
         NativeWindow* self=reinterpret_cast<NativeWindow*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
         if(message==WM_NCCREATE){self=static_cast<NativeWindow*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}
-        if(self && (message==WM_CLOSE || message==WM_APP+1)){self->closed_=true;KillTimer(hwnd,1);self->window_=nullptr;DestroyWindow(hwnd);PostQuitMessage(0);return 0;}
+        if(self && (message==WM_CLOSE || message==WM_APP+1)){self->closed_=true;self->finish_text_input(false);self->close_online();KillTimer(hwnd,1);self->window_=nullptr;DestroyWindow(hwnd);PostQuitMessage(0);return 0;}
         if(self && message==WM_TIMER){self->update_fps(hwnd);return 0;}
         // Controllers other than XInput (PlayStation, Nintendo, generic HID), and their arrival/removal.
         if(message==WM_INPUT){GamepadHub::instance().handle_input(reinterpret_cast<HRAWINPUT>(l));return DefWindowProcW(hwnd,message,w,l);}
@@ -794,26 +798,45 @@ public:
     // reserved. Empty when the view does not cover the screen.
     NativeWindow::Compose hires_compose(const Buffer& buffer,const NativeHiresView& view)const{
         const unsigned n=view.scale,bytes=buffer.format==3?4u:2u;
-        if(n<2 || view.stride!=buffer.stride || view.width<width_ || view.rows<height_ || view.snapshot.size()<std::size_t(height_-1)*view.stride+width_)return {};
+        if(!view || buffer.format>3 || n<2 || n>4 || view.stride!=buffer.stride || view.stride<width_ || view.width<width_ || view.rows<height_ || view.snapshot.size()<std::size_t(height_-1)*view.stride+width_)return {};
         NativeMemoryView scanout(memory_,buffer.address,(static_cast<std::size_t>(height_-1)*buffer.stride+width_)*bytes);
         if(!scanout.direct())return {};
-        const auto& table=bgra_tables()[std::min(buffer.format,2u)];
         const auto* in=scanout.data();
         const unsigned columns=(width_+15)/16,rows=(height_+15)/16;
-        auto changed=std::make_shared<std::vector<std::uint32_t>>(); // BGRA original pixels of changed tiles (or empty)
-        std::vector<std::uint8_t> same(std::size_t(columns)*rows,1);unsigned changed_tiles=0;
-        for(unsigned ty=0;ty<height_;ty+=16)for(unsigned tx=0;tx<width_;tx+=16){
-            const unsigned x1=std::min(width_,tx+16),y1=std::min(height_,ty+16);bool equal=true;
-            for(unsigned y=ty;y<y1 && equal;++y){
-                const auto* snap=view.snapshot.data()+std::size_t(y)*view.stride;const auto* row=in+std::size_t(y)*buffer.stride*bytes;
-                if(bytes==4)equal=std::memcmp(row+tx*4u,snap+tx,std::size_t(x1-tx)*4u)==0;
-                else for(unsigned x=tx;x<x1;++x){std::uint16_t v;std::memcpy(&v,row+x*2u,2);if(v!=std::uint16_t(snap[x])){equal=false;break;}}
+        std::shared_ptr<std::uint32_t[]> changed;
+        std::vector<std::uint8_t> same;unsigned changed_tiles=0;
+        // Most frames have no guest writes after the GPU commit. Compare
+        // whole visible rows, ignoring pitch padding. Inspect individual
+        // tiles only on mismatched rows and freeze each changed tile once.
+        for(unsigned y=0;y<height_;++y){
+            const auto* snap=view.snapshot.data()+std::size_t(y)*view.stride;
+            const auto* row=in+std::size_t(y)*buffer.stride*bytes;
+            const auto matches=[&](unsigned left,unsigned right){
+                if(bytes==4)return bytes_equal(row+left*4u,snap+left,std::size_t(right-left)*4u);
+                for(unsigned x=left;x<right;++x){
+                    std::uint16_t v;std::memcpy(&v,row+x*2u,2);
+                    if(v!=std::uint16_t(snap[x]))return false;
+                }
+                return true;
+            };
+            if(matches(0,width_))continue;
+            if(!changed){
+                same.assign(std::size_t(columns)*rows,1);
+                // Only tiles marked dirty are ever read from this array.
+                changed.reset(new std::uint32_t[std::size_t(width_)*height_]);
             }
-            if(equal)continue;
-            ++changed_tiles;same[std::size_t(ty/16)*columns+tx/16]=0;
-            if(changed->empty())changed->assign(std::size_t(width_)*height_,0);
-            for(unsigned y=ty;y<y1;++y)for(unsigned x=tx;x<x1;++x){std::uint32_t v=0;std::memcpy(&v,in+(std::size_t(y)*buffer.stride+x)*bytes,bytes);
-                (*changed)[std::size_t(y)*width_+x]=bytes==4?((v&0x0000FF00u)|((v&0xFFu)<<16u)|((v>>16u)&0xFFu)|0xFF000000u):table[v&0xFFFFu];}
+            const auto ty=y&~15u;
+            for(unsigned tx=0;tx<width_;tx+=16){
+                auto& clean=same[std::size_t(ty/16)*columns+tx/16];
+                const unsigned x1=std::min(width_,tx+16);
+                if(!clean || matches(tx,x1))continue;
+                ++changed_tiles;clean=0;
+                const auto* table=bytes==4?nullptr:bgra_tables()[buffer.format].data();
+                for(unsigned yy=ty;yy<std::min(height_,ty+16);++yy)for(unsigned x=tx;x<x1;++x){
+                    std::uint32_t v=0;std::memcpy(&v,in+(std::size_t(yy)*buffer.stride+x)*bytes,bytes);
+                    changed[std::size_t(yy)*width_+x]=table?table[v]:(ScanoutTarget::swap_rb(v)|0xFF000000u);
+                }
+            }
         }
         // Diagnostic: original tiles shown instead of enlarged ones.
         hires_fallback_tiles_+=changed_tiles;if(changed_tiles*4>columns*rows)++hires_bad_presents_;
@@ -821,15 +844,31 @@ public:
         // Releases the plane when the image is built or replaced unbuilt.
         auto reserved=std::shared_ptr<void>(nullptr,[readers=view.readers](void*){if(readers)readers->fetch_sub(1);});
         const unsigned width=width_,height=height_,source=view.stride*n;const auto* samples=view.pixels;
-        return [=,same=std::move(same)](std::uint32_t* pixels){
-            const unsigned wide=width*n;
-            for(unsigned ty=0;ty<height;ty+=16)for(unsigned tx=0;tx<width;tx+=16){
-                const unsigned x1=std::min(width,tx+16),y1=std::min(height,ty+16);const bool equal=same[std::size_t(ty/16)*columns+tx/16];
+        return [=,same=std::move(same)](ScanoutTarget target){
+            const unsigned wide=width*n,pitch=target.stride?target.stride:wide;
+            if(!target.pixels || pitch<wide)return;
+            if(!changed){
+                for(unsigned y=0;y<height*n;++y)
+                    target.copy_row(target.pixels+std::size_t(y)*pitch,samples+std::size_t(y)*source,wide);
+                return;
+            }
+            for(unsigned ty=0;ty<height;ty+=16)for(unsigned tx=0;tx<width;){
+                // Copy adjacent clean tiles as one run, also on mixed frames.
+                const auto* band=same.data()+std::size_t(ty/16)*columns;
+                const auto equal=band[tx/16];
+                unsigned x1=tx+16;
+                while(x1<width && band[x1/16]==equal)x1+=16;
+                x1=std::min(width,x1);
+                const unsigned y1=std::min(height,ty+16);
                 for(unsigned y=ty;y<y1;++y)for(unsigned dy=0;dy<n;++dy){
-                    auto* out=pixels+(std::size_t(y)*n+dy)*wide;
-                    if(equal)std::memcpy(out+tx*n,samples+(std::size_t(y)*n+dy)*source+tx*n,std::size_t(x1-tx)*n*4u);
-                    else for(unsigned x=tx;x<x1;++x){const auto c=(*changed)[std::size_t(y)*width+x];for(unsigned i=0;i<n;++i)out[x*n+i]=c;}
+                    auto* out=target.pixels+(std::size_t(y)*n+dy)*pitch;
+                    if(equal)target.copy_row(out+tx*n,samples+(std::size_t(y)*n+dy)*source+tx*n,(x1-tx)*n);
+                    else for(unsigned x=tx;x<x1;++x){
+                        const auto c=changed[std::size_t(y)*width+x];
+                        std::fill_n(out+x*n,n,target.rgba?ScanoutTarget::swap_rb(c):c);
+                    }
                 }
+                tx=x1;
             }
             (void)reserved;
         };
@@ -858,15 +897,20 @@ public:
     std::vector<std::uint32_t> pixels() const {return pixels(current_);}
     std::vector<std::uint32_t> pixels(const Buffer& buffer) const {std::vector<std::uint32_t> result;pixels_into(buffer,result);return result;}
     void pixels_into(const Buffer& current_,std::vector<std::uint32_t>& pixels) const {
-        pixels.assign(static_cast<std::size_t>(width_)*height_,0xFF000000u);
-        if(!current_.address)return;
+        const auto count=static_cast<std::size_t>(width_)*height_;
+        if(!current_.address){pixels.assign(count,0xFF000000u);return;}
+        pixels.resize(count);
         const unsigned bytes=current_.format==3?4u:2u;
         NativeMemoryView scanout(memory_,current_.address,(static_cast<std::size_t>(height_-1)*current_.stride+width_)*bytes);
         if(scanout.direct() && bytes==4){
             // 8888 scanout: swap R/B and force alpha, one row at a time.
-            std::vector<std::uint32_t> row(width_);
-            for(unsigned y=0;y<height_;y++){const auto offset=std::size_t(y)*current_.stride*4u;for(unsigned x=0;x<width_;x++)row[x]=scanout.load32(offset+x*4u);
-                auto* out=&pixels[static_cast<std::size_t>(y)*width_];for(unsigned x=0;x<width_;x++){const auto v=row[x];out[x]=(v&0x0000FF00u)|((v&0xFFu)<<16u)|((v>>16u)&0xFFu)|0xFF000000u;}}
+            for(unsigned y=0;y<height_;y++){
+                const auto* row=scanout.data()+std::size_t(y)*current_.stride*4u;
+                auto* out=pixels.data()+std::size_t(y)*width_;
+                for(unsigned x=0;x<width_;++x){
+                    std::uint32_t v;std::memcpy(&v,row+x*4u,4);out[x]=ScanoutTarget::swap_rb(v)|0xFF000000u;
+                }
+            }
             return;
         }
         if(scanout.direct()){

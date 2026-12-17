@@ -13,7 +13,9 @@ inline CallbackResult run_native_callback(psprecomp::Runtime& rt,psprecomp::Alle
     constexpr std::uint32_t callback_return=0x08000140u;
     const auto saved=cpu;
     const auto token=psprecomp::capture_runtime_execution_context();
-    if(saved.gpr[29]<stack_floor+0x200u || !rt.memory().contains(saved.gpr[29]-0x200u,0x200u)) {
+    const auto canonical_sp=static_cast<std::uint64_t>(psprecomp::GuestMemory::canonical(saved.gpr[29]));
+    const auto canonical_floor=static_cast<std::uint64_t>(psprecomp::GuestMemory::canonical(stack_floor));
+    if(canonical_sp<canonical_floor+0x200u || !rt.memory().contains(saved.gpr[29]-0x200u,0x200u)) {
         rt.stop("Callback stack frame outside owner stack");return {false,0};
     }
     cpu.gpr[29]=(saved.gpr[29]-0x100u)&~15u;
@@ -28,6 +30,9 @@ inline CallbackResult run_native_callback(psprecomp::Runtime& rt,psprecomp::Alle
         if(!rt.invoke_isolated_aot(cpu.pc,cpu)) {
             rt.stop("Missing native callback entry "+psprecomp::hex32(cpu.pc));break;
         }
+    }
+    if(!rt.stopped() && cpu.pc==callback_return) {
+        const auto result=cpu.gpr[2];cpu=saved;return {true,result};
     }
     if(!rt.stopped())rt.stop("Native callback dispatch budget exhausted");
     // On failure leave its actual PC/registers available to the diagnostic.

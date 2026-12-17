@@ -174,8 +174,10 @@ class Audit:
         if suffix in GAME_EXTENSIONS:
             self.report(path, 'game-extension', suffix)
 
-    def check_bytes(self, path, data):
+    def check_bytes(self, path, data, *, check_name=False):
         self.content_path, self.content_digest = path, hashlib.sha256(data).hexdigest()
+        if check_name:
+            self.check_name(path)
         self.files += 1
         if self.word_re:
             hit = self.word_re.search(data)
@@ -227,10 +229,8 @@ class Audit:
 
     def check(self, path, data, where=''):
         self.where = where
-        self.content_path, self.content_digest = path, hashlib.sha256(data).hexdigest()
-        self.check_name(path)
-        self.check_bytes(path, data)
-        if self.mode == 'release' and zipfile.is_zipfile(io.BytesIO(data)) and path.lower().endswith(('.zip', '.apk')):
+        self.check_bytes(path, data, check_name=True)
+        if self.mode == 'release' and path.lower().endswith(('.zip', '.apk')) and zipfile.is_zipfile(io.BytesIO(data)):
             self.check_zip(path, data)
 
     def check_zip(self, label, data):

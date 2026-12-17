@@ -126,18 +126,39 @@ inline void save_native_frame(const std::filesystem::path& path,const NativeRend
  for(const auto& c:frame.commands){u32(c.clear);bytes(c.parameters.data(),128);u32(std::uint32_t(c.rectangles.size()));bytes(c.rectangles.data(),c.rectangles.size()*sizeof(NativeFrameClear));
   u32(c.texture?std::uint32_t(std::find(textures.begin(),textures.end(),c.texture.get())-textures.begin()):~0u);
   u32(std::uint32_t(c.triangles.size()));bytes(c.triangles.data(),c.triangles.size()*sizeof(NativeGpuRasterTriangle));u32(c.source_pc);}
+ out.close();
  if(!out)throw std::runtime_error("Cannot save native frame snapshot");
 }
 inline NativeRenderFrame load_native_frame(const std::filesystem::path& path,std::vector<std::uint8_t>& expected_vram){
- std::ifstream in(path,std::ios::binary);const auto bytes=[&](void* p,std::size_t n){in.read(static_cast<char*>(p),static_cast<std::streamsize>(n));if(!in)throw std::runtime_error("Truncated native frame snapshot");};
+ std::ifstream in(path,std::ios::binary|std::ios::ate);
+ const auto end=in.tellg();
+ if(end<0 || !in.seekg(0))throw std::runtime_error("Cannot open native frame snapshot");
+ auto remaining=static_cast<std::uint64_t>(end);
+ const auto bytes=[&](void* p,std::size_t n){
+  if(n>remaining || (n && !in.read(static_cast<char*>(p),static_cast<std::streamsize>(n))))
+   throw std::runtime_error("Truncated native frame snapshot");
+  remaining-=n;
+ };
  const auto u32=[&]{std::uint32_t v;bytes(&v,4);return v;};char magic[8];bytes(magic,8);if(std::memcmp(magic,"KONFRAM1",8))throw std::runtime_error("Not a native frame snapshot");
  NativeRenderFrame frame;frame.address=u32();frame.stride=u32();frame.format=u32();bytes(&frame.timestamp_us,8);
- frame.initial_vram.resize(u32());bytes(frame.initial_vram.data(),frame.initial_vram.size());expected_vram.resize(u32());bytes(expected_vram.data(),expected_vram.size());
- std::vector<std::shared_ptr<const std::vector<std::uint32_t>>> textures(u32());
- for(auto& t:textures){std::vector<std::uint32_t> pixels(u32());bytes(pixels.data(),pixels.size()*4);t=std::make_shared<const std::vector<std::uint32_t>>(std::move(pixels));}
- frame.commands.resize(u32());
- for(auto& c:frame.commands){c.clear=u32()!=0;bytes(c.parameters.data(),128);c.rectangles.resize(u32());bytes(c.rectangles.data(),c.rectangles.size()*sizeof(NativeFrameClear));
-  const auto texture=u32();if(texture!=~0u)c.texture=textures.at(texture);c.triangles.resize(u32());bytes(c.triangles.data(),c.triangles.size()*sizeof(NativeGpuRasterTriangle));c.source_pc=u32();}
+ const auto count=[&](std::size_t minimum){
+  const auto n=u32();
+  if(n>remaining/minimum)throw std::runtime_error("Invalid native frame element count");
+  return n;
+ };
+ const auto vram=[&](std::vector<std::uint8_t>& data){
+  const auto n=count(1);
+  if(n!=psprecomp::GuestMemory::kVramSize)throw std::runtime_error("Invalid snapshot VRAM size");
+  data.resize(n);bytes(data.data(),n);
+ };
+ std::vector<std::uint8_t> expected;
+ vram(frame.initial_vram);vram(expected);
+ std::vector<std::shared_ptr<const std::vector<std::uint32_t>>> textures(count(4));
+ for(auto& t:textures){std::vector<std::uint32_t> pixels(count(4));bytes(pixels.data(),pixels.size()*4);t=std::make_shared<const std::vector<std::uint32_t>>(std::move(pixels));}
+ frame.commands.resize(count(128+5*4)); // parameters, clear flag, two lengths, texture index, source PC
+ for(auto& c:frame.commands){c.clear=u32()!=0;bytes(c.parameters.data(),128);c.rectangles.resize(count(sizeof(NativeFrameClear)));bytes(c.rectangles.data(),c.rectangles.size()*sizeof(NativeFrameClear));
+  const auto texture=u32();if(texture!=~0u)c.texture=textures.at(texture);c.triangles.resize(count(sizeof(NativeGpuRasterTriangle)));bytes(c.triangles.data(),c.triangles.size()*sizeof(NativeGpuRasterTriangle));c.source_pc=u32();}
+ expected_vram.swap(expected);
  return frame;
 }
 // Interpolate only packets whose command, resources and topology still match.

@@ -68,7 +68,7 @@ static void room_codes(){
     const auto lenient=parse_room_code("  "+sloppy+" ");check(lenient && lenient->host=="203.0.113.45","Codes ignore case, spaces, dashes and O/0, I/L/1");
     const auto v6=room_code("2001:db8::1",41700);const auto v6back=parse_room_code(v6);check(v6back && v6back->host=="2001:db8::1" && v6back->port==41700,"IPv6 code round trip");
     check(parse_room_code("192.168.1.20:41700")->host=="192.168.1.20" && parse_room_code("[2001:db8::2]:5000")->port==5000 && parse_room_code("amigo.example:41700")->host=="amigo.example","Plain addresses");
-    check(!parse_room_code("ABCDE") && !parse_room_code("") && !parse_room_code("ABCDE-UUUUU"),"Bad codes rejected");
+    check(!parse_room_code("ABCDE") && !parse_room_code("") && !parse_room_code("ABCDE-UUUUU") && !parse_room_code("[]:41500"),"Bad codes rejected");
     check(private_ipv4("192.168.1.1") && private_ipv4("10.0.0.1") && private_ipv4("172.20.0.1") && private_ipv4("100.72.0.1") && !private_ipv4("203.0.113.45") && !private_ipv4("172.32.0.1"),"Private and carrier-NAT addresses");
     check(ssdp_location("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLocation: http://192.168.1.1:5000/rootDesc.xml\r\nST: x\r\n\r\n")=="http://192.168.1.1:5000/rootDesc.xml","SSDP location");
     const std::string description="<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL></service>"
@@ -109,7 +109,34 @@ int main(){try{
         check(until([&]{return b.pdp_recv(pb,d)==AdhocNet::Status::Ok;}) && until([&]{return c.pdp_recv(pc,d)==AdhocNet::Status::Ok;}),"Broadcast reaches both other members");
         check(a.pdp_recv(pa,d)==AdhocNet::Status::WouldBlock,"Not echoed to the sender");
         c.online_leave();check(until([&]{return !c.online().linked && a.online().players==2;},6000),"Leaving the room");
-        a.online_leave();check(until([&]{return !b.online().linked;},6000),"The room closes with its host");
+        // Early relayed PTP stream data arriving before ptp_accept() must not be dropped,
+        // and zero-length ptp_recv must not close the connection.
+        {
+            const int listen_id=a.ptp_listen(222),open_id=b.ptp_open(0,a.mac(),222);
+            check(until([&]{return b.ptp_connect(open_id)==AdhocNet::Status::Ok;}),"Relayed PTP connected before accept");
+            const std::uint8_t early[]{'h','i','!'};std::size_t n=sizeof early;
+            check(b.ptp_send(open_id,early,n)==AdhocNet::Status::Ok && n==sizeof early,"Early relayed PTP send");
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            AdhocNet::Accepted acc{};
+            check(until([&]{return a.ptp_accept(listen_id,acc)==AdhocNet::Status::Ok;}),"Relayed PTP accept after early send");
+            std::uint8_t buf[8]{};std::size_t zero=0;
+            check(a.ptp_recv(acc.id,buf,zero)==AdhocNet::Status::Ok,"Zero-length ptp_recv keeps stream alive");
+            std::size_t got=sizeof buf;
+            check(until([&]{got=sizeof buf;return a.ptp_recv(acc.id,buf,got)==AdhocNet::Status::Ok;}) && got==3 && !std::memcmp(buf,"hi!",3),"Early relayed PTP bytes preserved across accept");
+            // Re-joining closes previous relayed streams instead of keeping them open.
+            check(b.online_join("127.0.0.1",port),"Re-join the relay");
+            check(until([&]{return b.online().linked;},6000),"Re-linked to the relay");
+            got=sizeof buf;
+            check(b.ptp_recv(open_id,buf,got)==AdhocNet::Status::Closed,"Re-joining closes previous relayed PTP streams");
+            zero=0;check(b.ptp_recv(open_id,buf,zero)==AdhocNet::Status::Closed,"Zero-length recv on closed relayed stream reports Closed");
+            zero=0;check(b.ptp_send(open_id,nullptr,zero)==AdhocNet::Status::Closed,"Zero-length send on closed relayed stream reports Closed");
+            // Leaving the relay closes active relayed PTP streams instead of hanging forever.
+            a.online_leave();
+            check(until([&]{return !b.online().linked;},6000),"The room closes with its host");
+            got=sizeof buf;
+            check(b.ptp_recv(open_id,buf,got)==AdhocNet::Status::Closed,"Relayed PTP recv reports Closed after relay disconnect");
+            b.ptp_close(open_id);a.ptp_close(acc.id);a.ptp_close(listen_id);
+        }
         check(until([&]{return b.peers().empty();},6000),"Relayed peers dropped when the room closes");
     }
     std::cout<<"PASS: ad hoc over 127.0.0.1 and through the online relay: discovery, scan, create/join, peers, PDP unicast/broadcast, PTP connect/accept/stream both ways/refuse/close, disconnect, three players, leave\n";return 0;

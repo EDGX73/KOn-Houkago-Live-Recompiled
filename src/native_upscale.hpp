@@ -163,6 +163,53 @@ inline std::vector<std::uint32_t> upscale_edges(std::span<const std::uint32_t> s
     if(mode!=1 && !std::getenv("KON_NO_EDGE_STEEPEN"))steepen_edges(big,src,width,height,factor>=4?4u:2u);
     return big;
 }
+namespace upscale_detail {
+// A queued or running job has an entry with no image. Its position is set
+// by the last draw that requested it, independent of worker completion order.
+class UpscaleCache {
+public:
+    using Image=std::shared_ptr<const std::vector<std::uint32_t>>;
+    explicit UpscaleCache(std::size_t budget):budget_(budget){}
+    // Missing key: nullptr. Pending key: pointer to an empty Image.
+    const Image* find(std::uint64_t key){
+        const auto it=entries_.find(key);
+        if(it==entries_.end())return nullptr;
+        order_.splice(order_.begin(),order_,it->second.position);
+        return &it->second.image;
+    }
+    void queue(std::uint64_t key){
+        order_.push_front(key);
+        try{entries_.emplace(key,Entry{{},order_.begin()});}
+        catch(...){order_.pop_front();throw;}
+    }
+    void complete(std::uint64_t key,Image image){
+        auto& entry=entries_.at(key);
+        if(!image){
+            order_.erase(entry.position);
+            entries_.erase(key);
+            return;
+        }
+        bytes_+=image->size()*sizeof(std::uint32_t);
+        entry.image=std::move(image);
+        // Skip in-flight work, including older requests that have not
+        // finished yet. A draw can retain an image after it leaves the cache.
+        auto pos=order_.end();
+        while(bytes_>budget_ && pos!=order_.begin()){
+            const auto victim=entries_.find(*--pos);
+            if(!victim->second.image)continue;
+            bytes_-=victim->second.image->size()*sizeof(std::uint32_t);
+            entries_.erase(victim);
+            pos=order_.erase(pos);
+        }
+    }
+private:
+    using Order=std::list<std::uint64_t>;
+    struct Entry {Image image;Order::iterator position;};
+    std::size_t budget_,bytes_=0;
+    Order order_;
+    std::unordered_map<std::uint64_t,Entry> entries_;
+};
+}
 // Enlarged copies of decoded textures, keyed by their decode token (which
 // identifies immutable pixels). Built by low-priority background threads so a
 // scene's first frames never wait: until a copy is ready the draw uses the
@@ -176,11 +223,14 @@ public:
         if(!enabled() || !token || width>512u || height>512u || width<8u || height<8u || pixels.size()!=std::size_t(width)*height)return nullptr;
         std::lock_guard lock(mutex_);
         const auto key=(std::uint64_t(token)<<8)|factor;
-        if(const auto found=ready_.find(key);found!=ready_.end()){lru_.splice(lru_.begin(),lru_,found->second.second);return found->second.first;}
+        if(const auto* found=cache_.find(key))return *found;
         // Streaming screens can invalidate textures faster than the workers
         // can enlarge them. Drop requests under pressure and retry next draw.
-        if(jobs_.size()<32 && queued_.insert({key,true}).second){
-            jobs_.push_back({key,std::vector<std::uint32_t>(pixels.begin(),pixels.end()),width,height,factor});
+        if(jobs_.size()<32){
+            try{
+                jobs_.push_back({key,std::vector<std::uint32_t>(pixels.begin(),pixels.end()),width,height,factor});
+                try{cache_.queue(key);}catch(...){jobs_.pop_back();throw;}
+            }catch(const std::bad_alloc&){return nullptr;}
             if(workers_.empty()){
                 const unsigned n=std::clamp(std::thread::hardware_concurrency()/4u,2u,6u);
                 for(unsigned i=0;i<n;++i)workers_.emplace_back([this]{run();});
@@ -199,11 +249,14 @@ private:
         for(;;){
             Job job;
             {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stop_ || !jobs_.empty();});if(stop_)return;job=std::move(jobs_.back());jobs_.pop_back();}
-            auto result=std::make_shared<const std::vector<std::uint32_t>>(upscale_edges(job.pixels,job.width,job.height,job.factor));
+            upscale_detail::UpscaleCache::Image result;
+            try{
+                result=std::make_shared<const std::vector<std::uint32_t>>(upscale_edges(job.pixels,job.width,job.height,job.factor));
+            }catch(const std::bad_alloc&){
+                // Optional enhancement: keep using the original and allow a retry.
+            }
             std::lock_guard lock(mutex_);
-            bytes_+=result->size()*4u;lru_.push_front(job.key);ready_[job.key]={std::move(result),lru_.begin()};queued_.erase(job.key);
-            // Oldest copies go first beyond the budget (a draw holding one keeps it alive).
-            while(bytes_>kBudgetBytes && lru_.size()>1){const auto old=lru_.back();lru_.pop_back();const auto it=ready_.find(old);bytes_-=it->second.first->size()*4u;ready_.erase(it);}
+            cache_.complete(job.key,std::move(result));
         }
     }
 #ifdef __ANDROID__
@@ -212,8 +265,6 @@ private:
     static constexpr std::size_t kBudgetBytes=384u*1024u*1024u;
 #endif
     std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::vector<std::thread> workers_;bool stop_=false;
-    std::list<std::uint64_t> lru_;std::size_t bytes_=0;
-    std::unordered_map<std::uint64_t,std::pair<std::shared_ptr<const std::vector<std::uint32_t>>,std::list<std::uint64_t>::iterator>> ready_;
-    std::unordered_map<std::uint64_t,bool> queued_;
+    upscale_detail::UpscaleCache cache_{kBudgetBytes};
 };
 }

@@ -22,6 +22,15 @@ public final class PadInputStateTest {
         check(first.buttons() == 0 && first.x() == 128 && first.y() == 128, "reconnect neutral");
         first.motion(Float.NaN, Float.POSITIVE_INFINITY, 0, 0);
         check(first.x() == 128 && first.y() == 128, "invalid axes neutral");
+        check(first.changed(0, 128, 128, false), "first neutral report");
+        check(!first.changed(0, 128, 128, false), "duplicate neutral report");
+        check(first.changed(0x10, 128, 128, false), "keyboard direction");
+        check(!first.changed(0x10, 128, 128, false), "repeated key-down");
+        check(first.changed(0x10, 128, 128, true), "controller mode change");
+        check(first.changed(0x10, 129, 128, true), "stick moved");
+        check(first.changed(0, 129, 128, true), "short release");
+        check(first.changed(0x10, 129, 128, true), "second press after release");
+        check(second.changed(0x10, 129, 128, true), "other device still reports");
         System.out.println("PASS controller isolation, release, shoulders, reconnect and axes");
     }
 }

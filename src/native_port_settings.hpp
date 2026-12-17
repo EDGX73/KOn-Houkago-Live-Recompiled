@@ -1,4 +1,6 @@
 #pragma once
+#include "platform/process.hpp"
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -38,9 +40,13 @@ inline bool write_port_settings(const std::filesystem::path& file,PortSettings c
     for(const auto& [key,value]:changes)lines.push_back(key+"="+value);
     if(!file.parent_path().empty())std::filesystem::create_directories(file.parent_path(),error);
     if(error)return false;
-    const auto temporary=std::filesystem::path(file).concat(".tmp");
-    {std::ofstream output(temporary,std::ios::trunc);if(!output)return false;for(const auto& l:lines)output<<l<<'\n';output.flush();if(!output)return false;}
-    std::filesystem::rename(temporary,file,error);return !error;
+    static std::atomic<std::uint64_t> sequence{0};
+    auto temporary=file;
+    temporary+=".tmp."+std::to_string(platform::current_process_id())+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed));
+    {std::ofstream output(temporary,std::ios::trunc);if(!output)return false;for(const auto& l:lines)output<<l<<'\n';output.flush();if(!output){output.close();std::error_code cleanup;std::filesystem::remove(temporary,cleanup);return false;}}
+    std::filesystem::rename(temporary,file,error);
+    if(error){std::error_code cleanup;std::filesystem::remove(temporary,cleanup);return false;}
+    return true;
 }
 inline bool write_port_setting(const std::filesystem::path& file,const std::string& key,const std::string& value){
     return write_port_settings(file,{{key,value}});

@@ -56,7 +56,7 @@ public:
     std::uint64_t sent()const{return sent_.load();}
 private:
     std::string client_id_,large_image_;platform::NativeString pipe_prefix_;
-    std::mutex mutex_;std::condition_variable wake_;bool stop_=false,dirty_=false;std::optional<Presence> pending_;
+    std::mutex mutex_;std::condition_variable wake_;std::atomic<bool> stop_{false};bool dirty_=false;std::optional<Presence> pending_;
     std::atomic<bool> connected_{false};std::atomic<std::uint64_t> sent_{0};platform::LocalChannel pipe_;unsigned nonce_=0;
     std::thread thread_;
     bool write(std::uint32_t op,const std::string& json){
@@ -72,11 +72,17 @@ private:
     }
     void disconnect(){pipe_.close();connected_=false;}
     bool connect(){
-        for(int n=0;n<10;++n){
+        for(int n=0;n<10 && !stop_.load(std::memory_order_acquire);++n){
             if(!pipe_.open(pipe_prefix_+platform::native_number(n)))continue;
             if(write(0,"{\"v\":1,\"client_id\":"+json_string(client_id_)+"}")){
                 // Give Discord a moment to answer (READY) before the first command.
-                for(int wait=0;wait<30;++wait){std::size_t available=0;if(!pipe_.available(available)){disconnect();break;}if(available)break;std::this_thread::sleep_for(std::chrono::milliseconds(100));}
+                for(int wait=0;wait<30 && !stop_.load(std::memory_order_acquire);++wait){
+                    std::size_t available=0;if(!pipe_.available(available)){disconnect();break;}
+                    if(available)break;
+                    std::unique_lock lock(mutex_);
+                    if(wake_.wait_for(lock,std::chrono::milliseconds(100),[&]{return stop_.load(std::memory_order_acquire);}))break;
+                }
+                if(stop_.load(std::memory_order_acquire)){disconnect();return false;}
                 if(!pipe_.is_open())continue;
                 connected_=true;return true;}
             disconnect();
@@ -85,10 +91,10 @@ private:
     }
     void run(){
         std::unique_lock lock(mutex_);
-        while(!stop_){
+        while(!stop_.load(std::memory_order_acquire)){
             if(!pipe_.is_open()){
                 lock.unlock();const bool ok=connect();lock.lock();
-                if(!ok){wake_.wait_for(lock,std::chrono::seconds(10),[&]{return stop_;});continue;}
+                if(!ok){wake_.wait_for(lock,std::chrono::seconds(10),[&]{return stop_.load(std::memory_order_acquire);});continue;}
                 dirty_=pending_.has_value();
             }
             if(dirty_ && pending_){
@@ -99,7 +105,7 @@ private:
             }
             lock.unlock();const bool alive=drain();lock.lock();
             if(!alive){disconnect();continue;}
-            wake_.wait_for(lock,std::chrono::seconds(2),[&]{return stop_ || dirty_;});
+            wake_.wait_for(lock,std::chrono::seconds(2),[&]{return stop_.load(std::memory_order_acquire) || dirty_;});
         }
         if(pipe_.is_open()){
             // Clear the presence on exit.

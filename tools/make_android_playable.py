@@ -71,23 +71,9 @@ def package(base_apk: Path, dex: Path, abi: str, runtime: Path, module: Path,
 
 def build(args: argparse.Namespace) -> int:
     version_name, _, _, _ = base.read_version_header()
-    version_code = args.version_code
+    version_code = base.checked_version_code(args.version_code)
     abi = args.abi
-    java_home = base.find_java_home(args.java_home)
-    sdk = base.find_sdk(args.sdk)
-    build_tools = base.find_build_tools(sdk, args.build_tools)
-    ndk = base.find_ndk(args.ndk, sdk)
-    android_jar = sdk / "platforms" / f"android-{base.TARGET_SDK}" / "android.jar"
-    java_exe = java_home / "bin" / "java.exe"
-    javac_exe = java_home / "bin" / "javac.exe"
-    keytool = java_home / "bin" / "keytool.exe"
-    aapt2 = build_tools / "aapt2.exe"
-    zipalign = build_tools / "zipalign.exe"
-    apksigner_jar = build_tools / "lib" / "apksigner.jar"
-    d8_jar = build_tools / "lib" / "d8.jar"
-    for tool in (java_exe, javac_exe, keytool, aapt2, zipalign, apksigner_jar, d8_jar, android_jar):
-        if not tool.is_file():
-            raise base.BuildError(f"missing build tool: {tool}")
+    tools = base.AndroidTools(args)
 
     runtime, module = build_libraries(abi, args.skip_build)
     probe_path = ROOT / "build" / "android_apk" / "native" / abi / "libkon_probe.so"
@@ -107,22 +93,22 @@ def build(args: argparse.Namespace) -> int:
     manifest = base.stage_manifest(BUILD, version_name, version_code)
     licenses = base.stage_licenses(BUILD)
     compiled = BUILD / "resources.zip"
-    base.run([aapt2, "compile", "--dir", resources, "-o", compiled])
+    base.run([tools.aapt2, "compile", "--dir", resources, "-o", compiled])
     base_apk = BUILD / "base.apk"
     base.run([
-        aapt2, "link", "-o", base_apk, "-I", android_jar, "--manifest", manifest,
+        tools.aapt2, "link", "-o", base_apk, "-I", tools.android_jar, "--manifest", manifest,
         "-R", compiled, "-A", licenses, "--java", BUILD / "gen", "--auto-add-overlay",
     ])
-    classes_jar, _ = base.compile_java(javac_exe, android_jar, BUILD)
+    classes_jar, _ = base.compile_java(tools.javac, tools.android_jar, BUILD)
     base.normalize_unsigned_apk(base_apk)
-    dex = base.make_dex(java_exe, d8_jar, android_jar, BUILD, classes_jar)
+    dex = base.make_dex(tools.java, tools.d8_jar, tools.android_jar, BUILD, classes_jar)
     unsigned = BUILD / "unsigned.apk"
     package(base_apk, dex, abi, runtime, module, probe, elf, unsigned)
     aligned = BUILD / "aligned.apk"
-    base.run([zipalign, "-p", "-f", "4", unsigned, aligned])
-    password_file = base.ensure_keystore(keytool, None)
+    base.run([tools.zipalign, "-p", "-f", "4", unsigned, aligned])
+    password_file = base.ensure_keystore(tools.keytool, None)
     signed = BUILD / f"KOn-Houkago-Live-Recompiled-{version_name}-{abi}-playable.apk"
-    signature, schemes = base.sign_apk(java_exe, apksigner_jar, aligned, signed, password_file)
+    signature, schemes = base.sign_apk(tools.java, tools.apksigner_jar, aligned, signed, password_file)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     output = out / signed.name

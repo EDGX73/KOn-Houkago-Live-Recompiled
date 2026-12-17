@@ -8,6 +8,8 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
@@ -22,6 +24,7 @@ def load(name):
 
 audit_public = load("audit_public")
 import_public = load("import_public")
+export_public = load("export_public")
 # Built at run time so that this file does not contain what the audit blocks.
 PROFILE = b"C:" + b"\\" + b"Users" + b"\\"
 UNIT = b"recomp_" + b"unit_0012"
@@ -36,6 +39,38 @@ def findings(data, path="src/sample.cpp", mode="source"):
 
 
 class AuditTests(unittest.TestCase):
+    def test_only_public_overlay_supplies_assistant_instructions(self):
+        def excluded(name):
+            return any(export_public.fnmatch.fnmatch(name, pattern) for pattern in export_public.EXCLUDE)
+
+        for name in ("AGENTS.md", ".claude/CLAUDE.md", "CLAUDE.md", "Jugar.cmd"):
+            self.assertTrue(excluded(name), name)
+        self.assertFalse(excluded("public_overlay/CLAUDE.md"))
+
+    def test_private_assistant_configuration_is_ignored(self):
+        root = Path(__file__).resolve().parents[2]
+        rules = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("/.claude/", rules)
+
+    def test_untracked_source_stops_export_before_fetch(self):
+        status = SimpleNamespace(stdout=b"?? src/new_header.hpp\0")
+        with patch.object(export_public, "git", return_value=status) as git:
+            with self.assertRaisesRegex(SystemExit, "untracked"):
+                export_public.preflight(SimpleNamespace(allow_dirty=False))
+            git.assert_called_once_with(export_public.ROOT, "status", "--porcelain", "-z", "--untracked-files=all")
+
+    def test_name_exception_uses_current_payload_and_one_digest(self):
+        audit = audit_public.Audit("source")
+        payload = b"synthetic"
+        audit.allowlist = [{"path": "test.iso", "rule": "game-extension",
+                            "reason": "synthetic input", "sha256": hashlib.sha256(payload).hexdigest()}]
+        with patch.object(audit_public.hashlib, "sha256", wraps=hashlib.sha256) as digest:
+            audit.check("test.iso", payload)
+            digest.assert_called_once_with(payload)
+        self.assertEqual(len(audit.allowed), 1)
+        audit.check("test.iso", payload + b"changed")
+        self.assertIn("game-extension", {rule for _, rule, _ in audit.findings})
+
     def test_content_pinned_exception_rejects_changed_payload(self):
         payload = (LABEL + b':\n') * 10
         audit = audit_public.Audit('source')

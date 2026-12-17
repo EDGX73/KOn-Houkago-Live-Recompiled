@@ -10,7 +10,7 @@ int main(){try {
     require(arena.block(a)->address==0x09000000u,"low aligned allocation");
     require(arena.block(b)->address==0x0900F000u,"high aligned allocation");
     auto at=arena.allocate(2,512,0x09004234u);
-    require(arena.block(at)->address==0x09004200u,"fixed address allocation");
+    require(arena.block(at)->address==0x09004200u && arena.block(at)->address+arena.block(at)->size>=0x09004234u+512u,"fixed address allocation covers requested unaligned span");
     require(arena.allocate(2,512,0x09004200u)==GuestArena::AllocationFailed,"overlap allowed");
     require(arena.allocate(3,512,3072)==GuestArena::IllegalAlignment,"nonpower alignment allowed");
     require(arena.allocate(6,512)==GuestArena::IllegalType,"bad type allowed");

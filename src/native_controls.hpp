@@ -32,6 +32,7 @@ public:
 private:std::atomic<std::uint32_t> pressed_{0};
 };
 HostPad read_host_pad(bool focused);
+void acknowledge_host_pad(std::uint32_t delivered);
 class NativeControls {
 public:
     struct Sample {std::uint32_t timestamp=0;HostPad pad;std::uint64_t sampled_at=0;};
@@ -62,8 +63,9 @@ public:
     bool available() const{return !samples_.empty();}
     // Live device state for sceCtrlPeekBufferPositive: peeking must not consume
     // the buffered samples that sceCtrlReadBufferPositive hands to the game.
-    HostPad peek_pad(){
-        auto pad=timed_source_?timed_source_(next_?next_:0):source_?source_():HostPad{};
+    HostPad peek_pad(std::uint64_t now){
+        // next_ is a future sampling deadline, not the timestamp of this peek.
+        auto pad=timed_source_?timed_source_(now):source_?source_():HostPad{};
         if(!analog_)pad.x=pad.y=128;
         return pad;
     }
