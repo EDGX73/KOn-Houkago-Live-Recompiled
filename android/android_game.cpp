@@ -7,6 +7,8 @@
 // or a controller); text input is delegated back to an EditText dialog.
 #include "native_display_android.hpp"
 #include "game_module_abi.hpp"
+#include "../src/platform/scheduling.hpp"
+#include "../src/platform/display_phase.hpp"
 #include "native_gamepads.hpp"
 #include "native_video_settings.hpp"
 #include "native_logic_rate.hpp"
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -59,10 +62,21 @@ std::mutex present_mutex;
 std::condition_variable present_cv;
 std::thread present_thread;
 bool present_stop=false;
-bool present_has_frame=false;
-std::vector<std::uint32_t> pending_pixels;
-ScanoutCompose pending_compose;
-unsigned pending_w=0,pending_h=0;
+// Finished frames waiting for the window, oldest first. One late frame makes
+// the render thread deliver two almost together: both are shown, one per
+// refresh. On a screen slower than the game only the newest is kept, so
+// waiting frames never add lag.
+struct PendingFrame {std::vector<std::uint32_t> pixels;ScanoutCompose compose;unsigned w=0,h=0;std::chrono::steady_clock::time_point queued=std::chrono::steady_clock::now();};
+constexpr std::size_t kPendingFrames=2;
+kon::platform::VsyncSampler vsync_sampler;
+std::deque<PendingFrame> pending_frames;
+std::vector<std::uint32_t> spare_pixels;
+
+void queue_frame(PendingFrame frame){
+    if(pending_frames.size()>=kPendingFrames){if(spare_pixels.empty())spare_pixels=std::move(pending_frames.front().pixels);pending_frames.pop_front();}
+    pending_frames.push_back(std::move(frame));
+    present_cv.notify_one();
+}
 
 void apply_frame_rate_hint(ANativeWindow* w,unsigned fps){
     if(!w || !fps)return;
@@ -95,28 +109,29 @@ template<class Fill> void paint_surface(unsigned width,unsigned height,Fill&& fi
         fill(ScanoutTarget{static_cast<std::uint32_t*>(buffer.bits),unsigned(buffer.stride),true});
     }else window_w=window_h=0; // retry geometry after a surface transition
     if(ANativeWindow_unlockAndPost(window)!=0)window_w=window_h=0;
+    else vsync_sampler.posted();
 }
 
 void ensure_presenter_started(){
     if(present_thread.joinable())return;
     present_stop=false;
+    vsync_sampler.start();
     present_thread=std::thread([]{
+        const kon::platform::FrameThreadScope scheduling(kon::platform::FrameThread::Main);
         std::vector<std::uint32_t> work_pixels;
         for(;;){
             ScanoutCompose compose;
             unsigned w=0,h=0;
             {
                 std::unique_lock lock(present_mutex);
-                present_cv.wait(lock,[]{return present_stop || present_has_frame;});
-                if(present_stop && !present_has_frame)break;
-                present_has_frame=false;
-                w=pending_w;h=pending_h;
-                if(pending_compose){
-                    compose=std::move(pending_compose);
-                    pending_compose={};
-                }else{
-                    work_pixels.swap(pending_pixels);
-                }
+                present_cv.wait(lock,[]{return present_stop || !pending_frames.empty();});
+                if(present_stop)break;
+                if(const auto fps=target_fps_.load(std::memory_order_relaxed);pending_frames.size()>1 && fps &&
+                   std::chrono::steady_clock::now()-pending_frames.front().queued>std::chrono::microseconds(1500000u/fps))pending_frames.pop_front();
+                auto frame=std::move(pending_frames.front());pending_frames.pop_front();
+                w=frame.w;h=frame.h;compose=std::move(frame.compose);
+                vsync_sampler.arrived(frame.queued);
+                if(!compose){work_pixels.swap(frame.pixels);spare_pixels=std::move(frame.pixels);}
             }
             if(!w || !h || !focused() || closed())continue;
             if(compose){
@@ -197,21 +212,16 @@ void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsign
     if(pixels.empty() || !width || !height)return;
     std::lock_guard lock(present_mutex);
     ensure_presenter_started();
-    pending_compose={};
-    pending_pixels.swap(pixels);
-    pending_w=width;pending_h=height;
-    present_has_frame=true;
-    present_cv.notify_one();
+    PendingFrame frame{std::move(pixels),{},width,height};
+    pixels=std::move(spare_pixels);spare_pixels={}; // reuse the allocation
+    queue_frame(std::move(frame));
 }
 
 void present_async_compose(ScanoutCompose compose,unsigned width,unsigned height){
     if(!compose || !width || !height)return;
     std::lock_guard lock(present_mutex);
     ensure_presenter_started();
-    pending_compose=std::move(compose);
-    pending_w=width;pending_h=height;
-    present_has_frame=true;
-    present_cv.notify_one();
+    queue_frame({{},std::move(compose),width,height});
 }
 
 void stop_presenter(){
@@ -219,13 +229,12 @@ void stop_presenter(){
     {
         std::lock_guard lock(present_mutex);
         present_stop=true;
-        present_has_frame=false;
-        pending_compose={};
-        pending_pixels.clear();
+        pending_frames.clear();
         t=std::move(present_thread);
     }
     present_cv.notify_all();
     if(t.joinable())t.join();
+    vsync_sampler.stop();
 }
 
 void clear_surface(){
@@ -401,6 +410,7 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
     {
         std::lock_guard lock(game_mutex);
         game_thread=std::thread([]{
+            const kon::platform::FrameThreadScope scheduling(kon::platform::FrameThread::Main);
             const std::string root=g_root,language=g_language;
             KON_LOG("starting game root=%s language=%s",root.c_str(),language.c_str());
             if(chdir(root.c_str())!=0)std::fprintf(stderr,"kon: cannot chdir to %s\n",root.c_str());

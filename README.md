@@ -23,9 +23,13 @@ resulting ISO. If it still fails, report the exact error, app version and
 patch method without uploading game files.
 Updates install themselves from this repository's releases.*
 
-Versión actual **0.6.1 beta**. Notas completas en
-[docs/RELEASE_0.6.1.md](docs/RELEASE_0.6.1.md) e historial en
+Versión actual **0.7.0 beta**. Notas completas en
+[docs/RELEASE_0.7.0.md](docs/RELEASE_0.7.0.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
+La 0.7.0 mejora el rendimiento en Android a 4× y corrige la duración de
+animaciones y transiciones a 60 y 120 FPS. En Android, pulsa **Preparar juego**
+una vez después de actualizar.
 
 ## ¿Qué archivo elijo?
 
@@ -47,7 +51,7 @@ exacto. No adjuntes el juego ni los archivos extraídos.
 
 ## Descargar y jugar en Android (ARM64)
 
-1. Descarga `KOn-Houkago-Live-Recompiled-0.6.1-android.apk` desde la
+1. Descarga `KOn-Houkago-Live-Recompiled-0.7.0-android.apk` desde la
    [última release](../../releases/latest) e instálala (si ya tenías una versión anterior,
    instálala encima sin desinstalar para conservar tus datos y partidas).
 2. Pulsa **Elegir ISO…** y selecciona la imagen de PSP indicada arriba.

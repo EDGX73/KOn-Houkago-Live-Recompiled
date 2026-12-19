@@ -17,7 +17,7 @@ Outputs:
 Usage (PowerShell):
   python tools\\make_android_apk.py
 
-The versionName is read from src/kon_version.h; versionCode defaults to 601.
+The versionName is read from src/kon_version.h; versionCode defaults to 700.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "android" / "app"
 PACKAGE = "com.edgx73.konrecompiled"
 EXPECTED_REPO = "EDGX73/KOn-Houkago-Live-Recompiled"
-DEFAULT_VERSION_CODE = 601
+DEFAULT_VERSION_CODE = 700
 MIN_SDK = 26
 TARGET_SDK = 36
 DEFAULT_ABIS = ("arm64-v8a", "x86_64")
@@ -149,7 +149,7 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def read_version_header() -> tuple[str, int, int, int, str]:
+def read_version_header() -> tuple[str, int, int, int]:
     text = (ROOT / "src" / "kon_version.h").read_text(encoding="utf-8")
 
     def number(name: str) -> int:

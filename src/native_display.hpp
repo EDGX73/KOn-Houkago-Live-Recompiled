@@ -763,7 +763,7 @@ public:
         static const char* capture_dir=std::getenv("KON_PRESENT_CAPTURE_DIR"); // diagnostic: presented image once per second
         const bool capture=capture_dir && start>=next_present_capture_;
         unsigned scale=1;NativeWindow::Compose compose;
-        if(hires_source_)if(const auto view=hires_source_(buffer.address))if((compose=hires_compose(buffer,view)))scale=view.scale;
+        if(hires_source_)if(const auto view=hires_source_(buffer.address,buffer.stride))if((compose=hires_compose(buffer,view)))scale=view.scale;
         if(scale>1){
             ++hires_presents_;
             // The window thread copies the enlarged image when it paints: the
@@ -786,7 +786,7 @@ public:
     }
     std::vector<std::uint32_t> last_capture_;
     // Internal resolution: the render thread's source of enlarged buffers.
-    void set_hires_source(std::function<NativeHiresView(std::uint32_t)> source){hires_source_=std::move(source);}
+    void set_hires_source(std::function<NativeHiresView(std::uint32_t,unsigned)> source){hires_source_=std::move(source);}
     std::uint64_t hires_presents()const{return hires_presents_;}
     std::uint64_t hires_fallback_tiles()const{return hires_fallback_tiles_;}
     std::uint64_t hires_bad_presents()const{return hires_bad_presents_;}
@@ -847,9 +847,11 @@ public:
         return [=,same=std::move(same)](ScanoutTarget target){
             const unsigned wide=width*n,pitch=target.stride?target.stride:wide;
             if(!target.pixels || pitch<wide)return;
+            // Enlarged samples are BGRA on Windows and already RGBA on Android.
+            const ScanoutTarget clean{target.pixels,pitch,target.rgba!=view.rgba};
             if(!changed){
                 for(unsigned y=0;y<height*n;++y)
-                    target.copy_row(target.pixels+std::size_t(y)*pitch,samples+std::size_t(y)*source,wide);
+                    clean.copy_row(clean.pixels+std::size_t(y)*pitch,samples+std::size_t(y)*source,wide);
                 return;
             }
             for(unsigned ty=0;ty<height;ty+=16)for(unsigned tx=0;tx<width;){
@@ -862,7 +864,7 @@ public:
                 const unsigned y1=std::min(height,ty+16);
                 for(unsigned y=ty;y<y1;++y)for(unsigned dy=0;dy<n;++dy){
                     auto* out=target.pixels+(std::size_t(y)*n+dy)*pitch;
-                    if(equal)target.copy_row(out+tx*n,samples+(std::size_t(y)*n+dy)*source+tx*n,(x1-tx)*n);
+                    if(equal)clean.copy_row(out+tx*n,samples+(std::size_t(y)*n+dy)*source+tx*n,(x1-tx)*n);
                     else for(unsigned x=tx;x<x1;++x){
                         const auto c=changed[std::size_t(y)*width+x];
                         std::fill_n(out+x*n,n,target.rgba?ScanoutTarget::swap_rb(c):c);
@@ -874,7 +876,7 @@ public:
         };
     }
     std::vector<std::uint32_t> present_pixels_; // render thread only
-    std::function<NativeHiresView(std::uint32_t)> hires_source_;std::uint64_t hires_presents_=0;mutable std::uint64_t hires_fallback_tiles_=0,hires_bad_presents_=0;
+    std::function<NativeHiresView(std::uint32_t,unsigned)> hires_source_;std::uint64_t hires_presents_=0;mutable std::uint64_t hires_fallback_tiles_=0,hires_bad_presents_=0;
     std::chrono::steady_clock::time_point next_present_capture_{},capture_origin_=std::chrono::steady_clock::now();
     static void bmp_u16(std::ofstream& out,unsigned value){const char bytes[2]={char(value&0xFFu),char((value>>8)&0xFFu)};out.write(bytes,2);}
     static void bmp_u32(std::ofstream& out,std::uint32_t value){const char bytes[4]={char(value&0xFFu),char((value>>8)&0xFFu),char((value>>16)&0xFFu),char((value>>24)&0xFFu)};out.write(bytes,4);}

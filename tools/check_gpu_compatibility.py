@@ -10,12 +10,18 @@ def main():
  build=ROOT/'build/native_full';out=ROOT/('analysis/gpu_compatibility_'+suffix+'_active_20261005');out.mkdir(exist_ok=True)
  record={'checked_at':datetime.now(timezone.utc).isoformat(),'full_song_verified':False,'stable_fps_verified':False,'complete_gpu_renderer':False,'adapters':{},'failures':[]}
  sources=['src/native_gpu_selection.hpp','src/native_vulkan_clear.cpp','src/native_renderer.hpp','src/native_texture.hpp','src/native_frame_stream.hpp','src/native_render_timeline.hpp','src/native_vram_ownership.hpp','third_party/PSPRecomp/src/guest_memory.cpp','src/shaders/native_raster.comp']
+ sources.extend(['src/shaders/native_raster_fast.comp','src/native_vulkan_raster_test.cpp'])
  record['sources_sha256']={p:sha(ROOT/p) for p in sources}
+ cases=[('native_vulkan_shader_test',[build/'native_shaders/native_gpu_clear.spv']),
+        ('native_vulkan_renderer_test',[]),('native_vulkan_triangle_test',[]),
+        ('native_vulkan_raster_test',[ROOT]),('native_vulkan_raster_test_exact',[ROOT])]
  for selector in args.adapters:
   expected={'amd':'AMD Radeon 780M','nvidia':'NVIDIA GeForce RTX 5050'}[selector]
   folder=out/selector;folder.mkdir(exist_ok=True);env=os.environ.copy();env['KON_VULKAN_ADAPTER']=selector;rows=[]
-  for name,inputs in [('native_vulkan_shader_test',[build/'native_shaders/native_gpu_clear.spv']),('native_vulkan_renderer_test',[]),('native_vulkan_triangle_test',[]),('native_vulkan_raster_test',[ROOT])]:
-   exe=build/(name+'.exe');report=folder/(name+'_verification.json');log=folder/(name+'.log');digest=sha(exe)
+  for name,inputs in cases:
+   env.pop('KON_EXACT_DISPLAYED',None)
+   if name.endswith('_exact'):env['KON_EXACT_DISPLAYED']='1'
+   exe=build/(name.removesuffix('_exact')+'.exe');report=folder/(name+'_verification.json');log=folder/(name+'.log');digest=sha(exe)
    print('Running',selector,name,flush=True)
    result=subprocess.run([str(exe),*[str(i) for i in inputs],str(report)],cwd=ROOT,env=env,text=True,capture_output=True)
    log.write_text('tested_exe_sha256='+digest+'\nrequested_adapter='+selector+'\n'+result.stdout+result.stderr+'\nprocess_exit_code='+str(result.returncode)+'\n',encoding='utf-8')
@@ -29,7 +35,7 @@ def main():
    else:
     row['verified']=False;record['failures'].append({'selector':selector,'test':name,'error':result.stderr[-2000:]});print(result.stderr[-2000:],flush=True)
    rows.append(row)
-   record['adapters'][selector]={'tests':rows,'all_correctness_tests_passed':len(rows)==4 and all(x['verified'] for x in rows)}
+   record['adapters'][selector]={'tests':rows,'all_correctness_tests_passed':len(rows)==len(cases) and all(x['verified'] for x in rows)}
    record_path.write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
    print(selector,name,'PASS' if row['verified'] else 'FAIL',row.get('selected_adapter'),flush=True)
  # An explicit unavailable adapter must fail rather than run on another GPU.

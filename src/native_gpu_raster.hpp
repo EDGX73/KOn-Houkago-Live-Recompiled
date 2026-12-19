@@ -38,6 +38,8 @@ struct NativeHiresView {
     unsigned scale=1,stride=0,width=0,rows=0;
     // Held while `pixels` is read; the backend does not overwrite the plane meanwhile.
     std::atomic<int>* readers=nullptr;
+    // True when samples are already RGBA in memory (Android window order).
+    bool rgba=false;
     explicit operator bool()const{return pixels!=nullptr;}
 };
 class NativeGpuRaster {
@@ -56,6 +58,9 @@ public:
     // Optional, for the next raster() call only: its jobs already validated
     // and encoded (kFixedJobWords each) by the caller's worker threads.
     virtual void set_encoded_jobs(std::span<const std::uint32_t>){}
+    // False while draws go to the hardware rasterizer, which does not read
+    // that form (called from the worker threads).
+    virtual bool wants_encoded_jobs()const{return true;}
     // Internal resolution (1 = original only). Batches drawing to a buffer
     // recently passed to note_display_address are also shaded at `scale`.
     virtual bool set_internal_scale(unsigned){return false;}
@@ -68,7 +73,7 @@ public:
     // Optional: prepare the open batch's submission before waiting for the batch in flight.
     virtual void prepare_batch(){}
     // After the batches drawing `address` were collected (same thread).
-    virtual NativeHiresView hires_view(std::uint32_t){return {};}
+    virtual NativeHiresView hires_view(std::uint32_t,unsigned){return {};}
     virtual NativeGpuRasterStats raster(std::span<std::uint32_t> colors,
         std::span<std::uint32_t> depths,std::span<const std::uint32_t> texture,
         std::span<const NativeGpuRasterTriangle> triangles,

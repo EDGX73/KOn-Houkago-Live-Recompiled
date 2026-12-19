@@ -29,12 +29,13 @@ public:
     bool batch_ready()override;
     std::array<std::uint64_t,6> profile()const override;
     void set_encoded_jobs(std::span<const std::uint32_t> words)override;
+    bool wants_encoded_jobs()const override;
     bool set_internal_scale(unsigned scale)override;
     unsigned internal_scale()const override;
     void set_hires_texture(std::span<const std::uint32_t> texels,unsigned scale,std::uint32_t token)override;
     void note_display_address(std::uint32_t address)override;
     void prepare_batch()override;
-    NativeHiresView hires_view(std::uint32_t address)override;
+    NativeHiresView hires_view(std::uint32_t address,unsigned stride)override;
     NativeGpuRasterStats raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,
         std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,
         const std::array<std::uint32_t,32>& parameters)override;

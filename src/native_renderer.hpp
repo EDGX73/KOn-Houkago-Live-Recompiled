@@ -21,6 +21,7 @@
 #include <optional>
 #include "native_fixed_raster.hpp"
 #include "native_wait.hpp"
+#include "platform/scheduling.hpp"
 #include <chrono>
 #include <memory>
 namespace kon {
@@ -37,11 +38,24 @@ public:
         std::uint64_t projections=0,nonfinite=0;int x0=0,y0=0,x1=0,y1=0;std::exception_ptr error;
         std::vector<GeometryVertex> vertices;std::vector<unsigned char> projected; // reused scratch
         std::vector<std::uint32_t> encoded; // jobs in GPU packet form
+        // Triangles as vertex indices; `color` is the vertex that colors a
+        // flat-shaded one. Expanded to `triangles` only for the CPU path.
+        static constexpr unsigned kOwnColors=~0u;
+        struct Indexed {unsigned a,b,c,color;};
+        std::vector<Indexed> indexed;
+        void expand(){
+            triangles.reserve(indexed.size());
+            for(const auto& t:indexed){
+                triangles.push_back({vertices[t.a],vertices[t.b],vertices[t.c]});
+                if(t.color!=kOwnColors)for(auto& v:triangles.back())v.color=vertices[t.color].color;
+            }
+            indexed.clear();
+        }
         std::size_t capacity_bytes()const{
             return triangles.capacity()*sizeof(triangles[0])+jobs.capacity()*sizeof(jobs[0])+
-                   vertices.capacity()*sizeof(vertices[0])+projected.capacity()+encoded.capacity()*sizeof(encoded[0]);
+                   vertices.capacity()*sizeof(vertices[0])+projected.capacity()+encoded.capacity()*sizeof(encoded[0])+indexed.capacity()*sizeof(indexed[0]);
         }
-        void reset(){ok=jobs_ready=false;bounded_through_uv=true;vertex_stride=0;triangles.clear();jobs.clear();encoded.clear();projections=nonfinite=0;x0=y0=x1=y1=0;error=nullptr;}
+        void reset(){ok=jobs_ready=false;bounded_through_uv=true;vertex_stride=0;triangles.clear();jobs.clear();encoded.clear();indexed.clear();projections=nonfinite=0;x0=y0=x1=y1=0;error=nullptr;}
     };
     explicit NativeRenderer(psprecomp::GuestMemory& memory,unsigned lanes=4,bool texture_cache=true,bool projection_cache=true,bool persistent_texture_cache=false,bool prepared_raster=false,bool direct_vertex_reads=true,bool fast_blend=true,unsigned parallel_threshold=8192,bool balanced_rows=true):memory_(memory),raster_pool_(lanes),texture_cache_enabled_(texture_cache),projection_cache_enabled_(projection_cache),persistent_texture_cache_enabled_(persistent_texture_cache),prepared_raster_enabled_(prepared_raster),direct_vertex_reads_enabled_(direct_vertex_reads),fast_blend_enabled_(fast_blend),parallel_threshold_(parallel_threshold),balanced_rows_(balanced_rows){}
     void set_gpu_clear(NativeGpuClear* backend){gpu_clear_=backend;}
@@ -65,7 +79,7 @@ public:
         static std::mutex mutex;std::lock_guard lock(mutex);static std::vector<std::array<std::uint64_t,3>> events;static bool written=false;if(written)return;
         const auto now=std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-origin).count());if(now<start)return;
         events.push_back({now,std::uint64_t(kind),value});
-        if(events.size()>=6000){written=true;for(const auto& e:events)std::cout<<"tl "<<e[0]<<' '<<char(e[1])<<' '<<e[2]<<'\n';}
+        if(events.size()>=6000){written=true;for(const auto& e:events)std::cout<<"tl "<<e[0]+std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(origin.time_since_epoch()).count())<<' '<<char(e[1])<<' '<<e[2]<<'\n';}
     }
     void submit_gpu_batch(){
         // An open batch without draws has nothing to submit: keep it open and
@@ -232,8 +246,9 @@ private:
     }
     void start_builders(){
         if(!builders_.empty())return;
-        const unsigned count=std::clamp(std::thread::hardware_concurrency(),2u,16u)-1u;
+        const unsigned count=platform::frame_helpers();
         for(unsigned n=0;n<count;++n)builders_.emplace_back([this]{
+            const platform::FrameThreadScope scheduling(platform::FrameThread::Worker);
             for(;;){
                 std::unique_lock lock(queue_mutex_);
                 if(!builders_stop_ && claimed_>=produced_){++builders_waiting_;queue_work_.wait(lock,[this]{return builders_stop_ || claimed_<produced_;});--builders_waiting_;}
@@ -277,6 +292,7 @@ private:
     void start_render_thread(){
         if(render_thread_.joinable())return;
         render_thread_=std::thread([this]{
+            const platform::FrameThreadScope scheduling(platform::FrameThread::Main);
             auto last_fence_poll=std::chrono::steady_clock::now();
 #ifdef _WIN32
             // libc++ on Windows rounds a timed condition wait down to whole
@@ -841,7 +857,7 @@ private:
     bool direct_vertex_reads_enabled_=true;
     bool fast_blend_enabled_=true;
     bool persistent_texture_cache_enabled_=true;
-    NativeTexture::Cache decoded_texture_cache_,gpu_decoded_texture_cache_{128,64u*1024u*1024u};
+    NativeTexture::Cache decoded_texture_cache_,gpu_decoded_texture_cache_{256,128u*1024u*1024u};
     std::vector<std::uint32_t> decoded_texture_scratch_;
     static bool compare(unsigned function,unsigned value,unsigned reference){
         switch(function&7u){case 0:return false;case 1:return true;case 2:return value==reference;case 3:return value!=reference;case 4:return value<reference;case 5:return value<=reference;case 6:return value>reference;default:return value>=reference;}
@@ -891,6 +907,8 @@ private:
         const auto vertex32=[&](unsigned address)->std::uint32_t{const auto o=address-state.vertex_address;if(!bytes_in)return vertex_data->load32(o);std::uint32_t v;std::memcpy(&v,bytes_in+o,4);return v;};
         bool bounded_through_uv=true;
         using Vertex=GeometryVertex;auto& vertices=geo.vertices;vertices.clear();vertices.reserve(count);
+        std::optional<NativeGeometry::DrawTransform> matrices;if(!through)matrices.emplace(state,weight_count);
+        const double u_scale=GeState::float24(r[0x48]),u_offset=GeState::float24(r[0x4A]),v_scale=GeState::float24(r[0x49]),v_offset=GeState::float24(r[0x4B]);
         for(unsigned n=0;n<count;++n){
             const auto address=state.vertex_address+n*vertex_stride;
             auto color=color_type==7?vertex32(address+color_offset):color_type?NativeTexture::decode_color(vertex16(address+color_offset),color_type-4u):(r[0x55]&0xFFFFFFu)|((r[0x58]&255u)<<24u);
@@ -903,93 +921,103 @@ private:
                     color|=std::min(product+emission,255u)<<shift;
                 }
             }
-            Vertex vertex;for(unsigned i=0;i<4;++i)vertex.color[i]=(color>>(i*8u))&255u;
+            Vertex& vertex=vertices.emplace_back();for(unsigned i=0;i<4;++i)vertex.color[i]=(color>>(i*8u))&255u;
             if(through){vertex.x=static_cast<std::int16_t>(vertex16(address+position_offset))*16;vertex.y=static_cast<std::int16_t>(vertex16(address+position_offset+2u))*16;vertex.z=vertex16(address+position_offset+4u);}
             else {
-                std::array<double,3> position{};for(unsigned i=0;i<3;++i)position[i]=std::bit_cast<float>(vertex32(address+position_offset+i*4u));
-                if(weight_count){std::array<double,8> weights{};for(unsigned n=0;n<weight_count;++n)weights[n]=weight_type==1?vertex8(address+n)/128.0:weight_type==2?vertex16(address+n*2u)/32768.0:std::bit_cast<float>(vertex32(address+n*4u));position=NativeGeometry::skin(state,position,std::span(weights).first(weight_count));}
-                vertex.clip=NativeGeometry::transform(state,position);
+                std::array<double,4> position{};for(unsigned i=0;i<3;++i)position[i]=std::bit_cast<float>(vertex32(address+position_offset+i*4u));
+                if(weight_count){std::array<double,8> weights{};for(unsigned n=0;n<weight_count;++n)weights[n]=weight_type==1?vertex8(address+n)/128.0:weight_type==2?vertex16(address+n*2u)/32768.0:std::bit_cast<float>(vertex32(address+n*4u));position=matrices->skin(position,std::span(weights).first(weight_count));}
+                vertex.clip=matrices->transform(position);
             }
             if(uv_type==1){vertex.u=vertex8(address+uv_offset);vertex.v=vertex8(address+uv_offset+1u);}
             if(uv_type==2){vertex.u=vertex16(address+uv_offset);vertex.v=vertex16(address+uv_offset+2u);}
             if(uv_type==3){vertex.u=std::bit_cast<float>(vertex32(address+uv_offset));vertex.v=std::bit_cast<float>(vertex32(address+uv_offset+4u));}
             if(!through){
                 if(uv_type==1){vertex.u/=128.0;vertex.v/=128.0;}else if(uv_type==2){vertex.u/=32768.0;vertex.v/=32768.0;}
-                vertex.u=(vertex.u*GeState::float24(r[0x48])+GeState::float24(r[0x4A]))*(1u<<(r[0xB8]&15u));
-                vertex.v=(vertex.v*GeState::float24(r[0x49])+GeState::float24(r[0x4B]))*(1u<<((r[0xB8]>>8u)&15u));
+                vertex.u=(vertex.u*u_scale+u_offset)*(1u<<(r[0xB8]&15u));
+                vertex.v=(vertex.v*v_scale+v_offset)*(1u<<((r[0xB8]>>8u)&15u));
             }
             if(!std::isfinite(vertex.u) || !std::isfinite(vertex.v))throw std::runtime_error("Nonfinite GE texture coordinate");
             if(through)bounded_through_uv=bounded_through_uv && std::abs(vertex.u)<100000.0 && std::abs(vertex.v)<100000.0;
-            vertices.push_back(vertex);
         }
         // Complete geometry validation/clipping before any framebuffer mutation.
-        auto& raster_triangles=geo.triangles;
+        auto& indexed=geo.indexed;const bool flat_shading=!(r[0x50]&1u);
         const unsigned triangles=kind==3?count/3:count-2;
         auto& projected_status=geo.projected;if(!through && projection_cache_enabled_)projected_status.assign(count,0);
-        const auto project_original=[&](unsigned index,Vertex& target){
-            auto& status=projected_status[index];auto& source=vertices[index];
-            if(!status){++geo.projections;status=NativeGeometry::project(state,source)?1u:2u;}
-            target.x=source.x;target.y=source.y;target.z=source.z;target.q=source.q;
+        const auto project_original=[&](unsigned index){
+            auto& status=projected_status[index];
+            if(!status){++geo.projections;status=NativeGeometry::project(state,vertices[index])?1u:2u;}
             return status==1u;
         };
-        raster_triangles.reserve(triangles*(through?1u:2u));
+        indexed.reserve(triangles*(through?1u:2u));
         for(unsigned n=0;n<triangles;++n){
             unsigned ia=kind==3?n*3u:kind==5?0u:n,ib=kind==3?n*3u+1u:n+1u,ic=kind==3?n*3u+2u:n+2u;
-            auto a=vertices[ia],b=vertices[ib],c=vertices[ic];
-            if(!through && !(NativeGeometry::finite(a.clip) && NativeGeometry::finite(b.clip) && NativeGeometry::finite(c.clip))){++geo.nonfinite;continue;}
-            if(!(r[0x50]&1u))a.color=b.color=c.color;
-            if(kind==4 && (n&1u)){std::swap(a,b);std::swap(ia,ib);}
-            if(through){raster_triangles.push_back({a,b,c});continue;}
+            const unsigned color=flat_shading?ic:FlatGeometry::kOwnColors;
+            if(!through && !(NativeGeometry::finite(vertices[ia].clip) && NativeGeometry::finite(vertices[ib].clip) && NativeGeometry::finite(vertices[ic].clip))){++geo.nonfinite;continue;}
+            if(kind==4 && (n&1u))std::swap(ia,ib);
+            if(through){indexed.push_back({ia,ib,ic,color});continue;}
             // A strip/fan reuses vertices across triangles. Cache only their
             // viewport conversion for this draw, retaining the exact operation
             // order and provoking color. Near/eye crossings use full clipping.
             const auto in_front=[](const Vertex& v){return v.clip[3]>0 && v.clip[2]>=-v.clip[3];};
-            if(projection_cache_enabled_ && in_front(a) && in_front(b) && in_front(c)){
-                if(a.clip[2]>a.clip[3] && b.clip[2]>b.clip[3] && c.clip[2]>c.clip[3])continue;
-                bool inside=project_original(ia,a);inside=project_original(ib,b) && inside;inside=project_original(ic,c) && inside;
-                if(inside)raster_triangles.push_back({a,b,c});continue;
+            const auto beyond=[](const Vertex& v){return v.clip[2]>v.clip[3];};
+            if(projection_cache_enabled_ && in_front(vertices[ia]) && in_front(vertices[ib]) && in_front(vertices[ic])){
+                if(beyond(vertices[ia]) && beyond(vertices[ib]) && beyond(vertices[ic]))continue;
+                bool inside=project_original(ia);inside=project_original(ib) && inside;inside=project_original(ic) && inside;
+                if(inside)indexed.push_back({ia,ib,ic,color});continue;
             }
+            auto a=vertices[ia],b=vertices[ib],c=vertices[ic];
+            if(flat_shading)a.color=b.color=c.color;
             auto polygon=NativeGeometry::clip_triangle(state,a,b,c);bool inside=true;
             for(auto& vertex:polygon){++geo.projections;inside=NativeGeometry::project(state,vertex) && inside;}
-            if(inside)for(unsigned i=1;i+1<polygon.size();++i)raster_triangles.push_back({polygon[0],polygon[i],polygon[i+1]});
+            if(!inside || polygon.size()<3)continue;
+            const auto first=static_cast<unsigned>(vertices.size());vertices.insert(vertices.end(),polygon.begin(),polygon.end());
+            for(unsigned i=1;i+1<polygon.size();++i)indexed.push_back({first,first+i,first+i+1,FlatGeometry::kOwnColors});
         }
         geo.vertex_stride=vertex_stride;geo.bounded_through_uv=bounded_through_uv;geo.ok=true;
-        if(!gpu_jobs)return;
+        if(!gpu_jobs){geo.expand();return;}
         // GPU jobs: the same triangle setup as the CPU path's prepare_triangle,
         // without its fixed-point form (the backend derives it from each job).
         const int left=std::max(r[0xD4]&1023u,r[0x15]&1023u),top=std::max((r[0xD4]>>10u)&1023u,(r[0x15]>>10u)&1023u);
         const int right=std::min(r[0xD5]&1023u,r[0x16]&1023u)+1,bottom=std::min((r[0xD5]>>10u)&1023u,(r[0x16]>>10u)&1023u)+1;
         const auto edge=[](const Vertex& a,const Vertex& b,int x,int y){return static_cast<std::int64_t>(b.x-a.x)*(y-a.y)-static_cast<std::int64_t>(b.y-a.y)*(x-a.x);};
         const auto inclusive=[](const Vertex& a,const Vertex& b){return b.y<a.y || (b.y==a.y && b.x>a.x);};
-        auto& jobs=geo.jobs;jobs.reserve(raster_triangles.size());
+        auto& jobs=geo.jobs;jobs.reserve(indexed.size());
         int x0=right,y0=bottom,x1=left,y1=top;
-        for(const auto& triangle:raster_triangles){
-            std::array<Vertex,3> v=triangle;auto& a=v[0];auto& b=v[1];auto& c=v[2];
-            auto area=edge(a,b,c.x,c.y);if(!area)continue;
+        for(const auto& triangle:indexed){
+            const Vertex* v[3]={&vertices[triangle.a],&vertices[triangle.b],&vertices[triangle.c]};
+            auto area=edge(*v[0],*v[1],v[2]->x,v[2]->y);if(!area)continue;
             if((r[0x1D]&1u) && ((area>0)!=((r[0x9B]&1u)!=0)))continue;
-            if(area<0){std::swap(b,c);area=-area;}
-            const bool constant_color=a.color==b.color && b.color==c.color,constant_depth=a.z==b.z && b.z==c.z;
-            std::uint32_t flat_color=0;for(unsigned n=0;n<4;++n)flat_color|=static_cast<unsigned>(a.color[n])<<(n*8u);
+            if(area<0){std::swap(v[1],v[2]);area=-area;}
+            const auto& a=*v[0];const auto& b=*v[1];const auto& c=*v[2];
+            // Rounding outwards to whole pixels; coordinates have 4 fractional bits.
+            const int pl=std::max(left,std::min({a.x,b.x,c.x})>>4),pr=std::min(right,(std::max({a.x,b.x,c.x})+15)>>4);
+            const int pt=std::max(top,std::min({a.y,b.y,c.y})>>4),pb=std::min(bottom,(std::max({a.y,b.y,c.y})+15)>>4);
+            if(pl>=pr || pt>=pb)continue;
+            const bool flat=triangle.color!=FlatGeometry::kOwnColors;const auto* flat_source=flat?&vertices[triangle.color].color:nullptr;
+            const auto color_of=[&](unsigned n)->const std::array<double,4>&{return flat?*flat_source:v[n]->color;};
+            const bool constant_color=flat || (a.color==b.color && b.color==c.color),constant_depth=a.z==b.z && b.z==c.z;
+            std::uint32_t flat_color=0;for(unsigned n=0;n<4;++n)flat_color|=static_cast<unsigned>(color_of(0)[n])<<(n*8u);
             bool linear=false;
             if(textured){
-                const double determinant=area/16.0;
-                const auto dx=[&](double au,double bu,double cu){return ((bu-au)*(c.y-a.y)-(cu-au)*(b.y-a.y))/determinant;};
-                const auto dy=[&](double au,double bu,double cu){return ((b.x-a.x)*(cu-au)-(c.x-a.x)*(bu-au))/determinant;};
-                const auto scale=std::max({std::abs(dx(a.u,b.u,c.u)),std::abs(dy(a.u,b.u,c.u)),std::abs(dx(a.v,b.v,c.v)),std::abs(dy(a.v,b.v,c.v))});
-                linear=scale>1.0?(r[0xC6]&1u)!=0:(r[0xC6]&0x100u)!=0;
+                const bool minified=r[0xC6]&1u,magnified=r[0xC6]&0x100u;linear=minified;
+                if(minified!=magnified){
+                    const double determinant=area/16.0;
+                    const auto dx=[&](double au,double bu,double cu){return ((bu-au)*(c.y-a.y)-(cu-au)*(b.y-a.y))/determinant;};
+                    const auto dy=[&](double au,double bu,double cu){return ((b.x-a.x)*(cu-au)-(c.x-a.x)*(bu-au))/determinant;};
+                    const auto scale=std::max({std::abs(dx(a.u,b.u,c.u)),std::abs(dy(a.u,b.u,c.u)),std::abs(dx(a.v,b.v,c.v)),std::abs(dy(a.v,b.v,c.v))});
+                    linear=scale>1.0?minified:magnified;
+                }
             }
-            const int pl=std::max(left,static_cast<int>(std::floor(std::min({a.x,b.x,c.x})/16.0))),pr=std::min(right,static_cast<int>(std::ceil(std::max({a.x,b.x,c.x})/16.0)));
-            const int pt=std::max(top,static_cast<int>(std::floor(std::min({a.y,b.y,c.y})/16.0))),pb=std::min(bottom,static_cast<int>(std::ceil(std::max({a.y,b.y,c.y})/16.0)));
             const bool include_a=inclusive(a,b),include_b=inclusive(b,c),include_c=inclusive(c,a);
-            if(pl>=pr || pt>=pb)continue;
-            NativeGpuRasterTriangle job;job.xy={a.x,a.y,b.x,b.y,c.x,c.y};
-            for(unsigned n=0;n<3;++n){const auto& src=v[n];for(unsigned k=0;k<4;++k)job.attributes[n*8+k]=src.color[k];job.attributes[n*8+4]=src.u;job.attributes[n*8+5]=src.v;job.attributes[n*8+6]=src.q;job.attributes[n*8+7]=src.z;}
+            auto& job=jobs.emplace_back();job.xy={a.x,a.y,b.x,b.y,c.x,c.y};
+            for(unsigned n=0;n<3;++n){const auto& src=*v[n];const auto& color=color_of(n);for(unsigned k=0;k<4;++k)job.attributes[n*8+k]=color[k];job.attributes[n*8+4]=src.u;job.attributes[n*8+5]=src.v;job.attributes[n*8+6]=src.q;job.attributes[n*8+7]=src.z;}
             const unsigned flags=unsigned(linear)|(unsigned(constant_color)<<1)|(unsigned(constant_depth)<<2)|(unsigned(include_a)<<3)|(unsigned(include_b)<<4)|(unsigned(include_c)<<5);
             bool narrow=pr<=512 && pb<=512;for(auto value:job.xy)narrow=narrow && value>=-8192 && value<=8191;
-            job.state={unsigned(pl),unsigned(pt),unsigned(pr),unsigned(pb),flags,flat_color,unsigned(narrow),0};jobs.push_back(job);
+            job.state={unsigned(pl),unsigned(pt),unsigned(pr),unsigned(pb),flags,flat_color,unsigned(narrow),0};
             x0=std::min(x0,pl);y0=std::min(y0,pt);x1=std::max(x1,pr);y1=std::max(y1,pb);
         }
         geo.x0=x0;geo.y0=y0;geo.x1=x1;geo.y1=y1;geo.jobs_ready=true;
+        if(gpu_raster_ && !gpu_raster_->wants_encoded_jobs())return;
         // Validated and encoded here (worker threads), copied as is by the backend.
         geo.encoded.resize(jobs.size()*kFixedJobWords);const bool perspective=textured && !through;
         // A job the backend would reject drops the encoding: the backend then
@@ -1004,8 +1032,11 @@ private:
         if(geo.error)std::rethrow_exception(geo.error);
         if(!geo.ok)return false;
         vertex_projection_evaluations+=geo.projections;nonfinite_triangles+=geo.nonfinite;
+        // Every triangle culled or off the scissor: the CPU path applies the
+        // same tests, so nothing can be drawn.
+        if(geo.jobs_ready && geo.jobs.empty()){state.vertex_address+=count*geo.vertex_stride;++draw_primitives;return true;}
         const auto& r=state.registers;const auto type=r[0x12]&0xFFFFFFu;const bool through=type&0x800000u;
-        const bool textured=r[0x1E]&1u,blend=r[0x21]&1u,depth_test=r[0x23]&1u;
+        const bool textured=r[0x1E]&1u,blend=r[0x21]&1u,depth_test_state=r[0x23]&1u;
         const unsigned vertex_stride=geo.vertex_stride;const bool bounded_through_uv=geo.bounded_through_uv;
         using Vertex=GeometryVertex;auto& raster_triangles=geo.triangles;
         const auto alpha_test=r[0xDB]&0xFFFFFFu;
@@ -1014,13 +1045,16 @@ private:
         const auto frame=0x04000000u|(r[0x9C]&0x1FFFF0u),depth=0x04000000u|(r[0x9E]&0x1FFFF0u);
         const int left=std::max(r[0xD4]&1023u,r[0x15]&1023u),top=std::max((r[0xD4]>>10u)&1023u,(r[0x15]>>10u)&1023u);
         const int right=std::min(r[0xD5]&1023u,r[0x16]&1023u)+1,bottom=std::min((r[0xD5]>>10u)&1023u,(r[0x16]>>10u)&1023u)+1;
-        const bool zwrite=depth_test && !(r[0xE7]&1u);
+        const bool zwrite=depth_test_state && !(r[0xE7]&1u);
+        // ALWAYS without writing depth cannot reject or change anything.
+        const bool depth_test=depth_test_state && !(!zwrite && (r[0xDE]&7u)==1u);
         const bool early_depth=depth_test && !(r[0x22]&1u);
         if(!stride || right>static_cast<int>(stride) || !memory_.contains(frame,(static_cast<std::size_t>(bottom-1)*stride+right)*bytes))throw std::runtime_error("GE triangle framebuffer outside mapped memory");
         if(depth_test && (!zstride || right>static_cast<int>(zstride) || !memory_.contains(depth,(static_cast<std::size_t>(bottom-1)*zstride+right)*2u)))throw std::runtime_error("GE triangle depth outside mapped memory");
         NativeMemoryView color_buffer(memory_,frame,(static_cast<std::size_t>(bottom-1)*stride+right)*bytes,true);
         NativeMemoryView depth_buffer(memory_,depth,depth_test?(static_cast<std::size_t>(bottom-1)*zstride+right)*2u:0u,true);
         const bool parallel_safe=color_buffer.direct() && (!depth_test || depth_buffer.direct()) && !color_buffer.overlaps(depth_buffer) && (!texture || texture->parallel_safe(color_buffer,depth_buffer));
+        if(!gpu_raster_ || !parallel_safe || native_write_watch_enabled())geo.expand();
         if(gpu_batch_open_ && !parallel_safe)flush_gpu_batch(2);
         if(frame_stream_ && !parallel_safe)frame_stream_->reject(frame,"Draw requires direct VRAM feedback or alias semantics");
         const unsigned rgbmask=format==0?0xFFFFu:format==1?0x7FFFu:format==2?0x0FFFu:0xFFFFFFu;
@@ -1125,7 +1159,7 @@ private:
                 if(texture && recording_slot_ && recording_slot_->texture_ready){gpu_texels=recording_slot_->texels;texture_token=recording_slot_->token;}
                 else if(texture){gpu_texels=texture->decoded_pixels();if(gpu_texels.empty()){std::lock_guard lock(texture_mutex_);if(texture->prepare_cache(gpu_decoded_texture_cache_))++texture_cache_preparations;else ++texture_cache_hits;gpu_texels=texture->decoded_pixels();}texture_token=texture->decoded_token();}
                 std::array<std::uint32_t,32> params{};params[7]=stride;params[8]=zstride;params[9]=format;params[10]=keep;
-                params[11]=unsigned(textured)|(unsigned(through)<<1)|(unsigned(blend)<<2)|(unsigned(depth_test)<<3)|(unsigned(zwrite)<<4)|(unsigned(early_depth)<<5)|((r[0x22]&1u)<<6);
+                params[11]=unsigned(textured)|(unsigned(through)<<1)|(unsigned(blend)<<2)|(unsigned(depth_test)<<3)|(unsigned(zwrite)<<4)|(unsigned(early_depth&&depth_test)<<5)|((r[0x22]&1u)<<6);
                 params[12]=alpha_test;params[13]=r[0xDE];params[14]=r[0xDF];params[15]=r[0xE0];params[16]=r[0xE1];params[17]=r[0xC9];
                 params[18]=texture?texture->width():0;params[19]=texture?texture->height():0;params[20]=r[0xC7];params[21]=x0;params[22]=y0;params[23]=x1;params[24]=y1;params[27]=r[0xCA];params[28]=frame;params[29]=depth;params[30]=texture_token;
                 if(frame_stream_)frame_stream_->raster(params,gpu_texels,jobs);

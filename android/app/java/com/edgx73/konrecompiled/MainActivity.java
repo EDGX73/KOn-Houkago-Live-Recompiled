@@ -954,10 +954,14 @@ public final class MainActivity extends Activity {
                 final BuildStatus status = BuildStatus.read(buildStatusFile());
                 final String tail = BuildStatus.tail(buildLogFile(), 1200);
                 final boolean active = buildActive(status);
-                ui(() -> renderBuild(status, tail));
-                if (!active) {
-                    pollingBuild = false;
-                }
+                // Polling ends on the UI thread, after the last render: the
+                // final status text is only shown while still polling.
+                ui(() -> {
+                    renderBuild(status, tail);
+                    if (!active) {
+                        pollingBuild = false;
+                    }
+                });
                 try {
                     Thread.sleep(500L);
                 } catch (InterruptedException interrupted) {

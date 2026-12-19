@@ -2,6 +2,12 @@
   "about": "Accepted exceptions of tools/audit_public.py. Each entry needs a path pattern, the rule it lifts and the reason. Never add game data, personal data or secrets here.",
   "allow": [
     {
+      "path": "*KOn-Houkago-Live-Recompiled-0.7.0-android.apk",
+      "rule": "large-binary",
+      "sha256": "b1ec3a12c73706c593e8ad44b52a541917dcc955dd81256c85167fdf61c73eba",
+      "reason": "0.7.0 signed ARM64 compiler and sources container, checked recursively. Runtime relink tested."
+    },
+    {
       "path": "*KOn-Houkago-Live-Recompiled-0.6.1-android.apk",
       "rule": "large-binary",
       "sha256": "80761d9ddcaab90f658a912e2766127e24a743b3cef90009b73ce84ab5e8a07f",
@@ -130,26 +136,26 @@
     {
       "path": "tools/logic_rate_patch.cpp",
       "rule": "game-code",
-      "sha256": "e090dbd6f7abfe7d4173fd426525ecfcdce7abaeeea5262d111b0503fa536795",
-      "reason": "Reviewed project FPS transformer. Address strings locate patch sites. Android binary rebuilt byte-identically from source e090dbd6f7abfe7d."
+      "sha256": "1d33f1b0e39ecb5fdf6ec892add4e868053928e1f6a6dc3696823384cb49a01f",
+      "reason": "Reviewed project FPS transformer. Address strings locate patch sites. Android binary rebuilt from source 1d33f1b0e39ecb5f."
     },
     {
       "path": "tools/logic_rate_patch.cpp",
       "rule": "game-code",
-      "sha256": "5d2bc68807ba5d5523ec551054a677e7b83c648b2e4191d6f617ca765907f67a",
-      "reason": "C++ implementation of the existing FPS source transformer (CRLF export of the same reviewed source e090dbd6...); isolated instruction/address anchors, no game routine. Corresponding source included with Android patcher."
+      "sha256": "8c91c3e46ff06b88fa9c18368600cfc533f0378f7ed1ef649985433acdccfd2a",
+      "reason": "C++ implementation of the existing FPS source transformer (CRLF export of the same reviewed source 1d33f1b0...); isolated instruction/address anchors, no game routine. Corresponding source included with Android patcher."
     },
     {
       "path": "*KOn-Houkago-Live-Recompiled-*-android.apk!/assets/toolchain/SOURCES/kon-logic-patch/logic_rate_patch.cpp",
       "rule": "game-code",
-      "sha256": "e090dbd6f7abfe7d4173fd426525ecfcdce7abaeeea5262d111b0503fa536795",
-      "reason": "Reviewed project FPS transformer. Address strings locate patch sites. Android binary rebuilt byte-identically from source e090dbd6f7abfe7d."
+      "sha256": "1d33f1b0e39ecb5fdf6ec892add4e868053928e1f6a6dc3696823384cb49a01f",
+      "reason": "Reviewed project FPS transformer. Address strings locate patch sites. Android binary rebuilt from source 1d33f1b0e39ecb5f."
     },
     {
       "path": "*KOn-Houkago-Live-Recompiled-*-android.apk!/lib/arm64-v8a/libkon_logicpatch.so",
       "rule": "game-code",
-      "sha256": "1df3894e0a454d6156210f20d5212d86e33daff026b390347d9e713d3c98aecd",
-      "reason": "Reviewed project FPS transformer. Address strings locate patch sites. Android binary rebuilt byte-identically from source e090dbd6f7abfe7d."
+      "sha256": "0538840156a47321603d0cf11819660e4ada113581601dcae35d7b6f6ed66801",
+      "reason": "Reviewed project FPS transformer. Address strings locate patch sites. Android binary rebuilt from source 1d33f1b0e39ecb5f."
     },
     {
       "path": "*KOn-Houkago-Live-Recompiled-0.5.0-android.apk",

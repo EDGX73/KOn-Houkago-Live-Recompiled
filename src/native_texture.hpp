@@ -88,7 +88,7 @@ public:
         // One immutable draw only. The caller excludes framebuffer/depth
         // feedback before decoding; the next draw reconstructs this texture.
         cached_=nullptr;cached_token_=0;storage.resize(decoded_texel_count());
-        for(unsigned y=0;y<height_;++y)for(unsigned x=0;x<width_;++x)storage[y*width_+x]=fetch(x,y);
+        if(!decode_direct(storage.data()))for(unsigned y=0;y<height_;++y)for(unsigned x=0;x<width_;++x)storage[y*width_+x]=fetch(x,y);
         cached_=storage.data();
     }
     // Cache ownership belongs to one renderer. Each draw finishes before the
@@ -111,21 +111,28 @@ public:
             std::size_t bytes()const{return source.size()+decoded.size()*sizeof(std::uint32_t)+sizeof(palette);}
         };
         std::vector<Entry> entries_;
+        // Address and token of every entry, searched several times per draw.
+        std::vector<std::uint32_t> addresses_,tokens_;
+        void erase(std::size_t n){entries_.erase(entries_.begin()+std::ptrdiff_t(n));addresses_.erase(addresses_.begin()+std::ptrdiff_t(n));tokens_.erase(tokens_.begin()+std::ptrdiff_t(n));}
+        void add(Entry entry){addresses_.push_back(entry.key[0]);tokens_.push_back(entry.token);entries_.push_back(std::move(entry));}
+        std::size_t find(std::uint32_t token)const{return std::size_t(std::find(tokens_.begin(),tokens_.end(),token)-tokens_.begin());}
         std::uint64_t clock_=0,epoch_=0;
         unsigned limit_;
         std::size_t byte_limit_;
     public:
-        explicit Cache(unsigned entries=16,std::size_t budget=8u*1024u*1024u):limit_(std::clamp(entries,1u,256u)),byte_limit_(std::clamp<std::size_t>(budget,1024u*1024u,128u*1024u*1024u)){}
+        explicit Cache(unsigned entries=16,std::size_t budget=8u*1024u*1024u):limit_(std::clamp(entries,1u,512u)),byte_limit_(std::clamp<std::size_t>(budget,1024u*1024u,128u*1024u*1024u)){}
         std::size_t entries()const{return entries_.size();}
         // Epoch 0 (default) validates bytes on every lookup. A renderer sets a
         // new epoch whenever original code may have run; within one epoch a
         // main-RAM texture validated once cannot change (only GE work runs).
         void set_epoch(std::uint64_t epoch){epoch_=epoch;}
-        void pin(std::uint32_t token){for(auto& e:entries_)if(e.token==token){++e.pins;return;}throw std::logic_error("Pinned texture is not cached");}
+        void pin(std::uint32_t token){const auto n=find(token);if(n==entries_.size())throw std::logic_error("Pinned texture is not cached");++entries_[n].pins;}
         void unpin(std::uint32_t token){
-            for(auto it=entries_.begin();it!=entries_.end();++it)if(it->token==token){if(it->pins)--it->pins;if(!it->pins && it->stale)entries_.erase(it);return;}
+            const auto n=find(token);if(n==entries_.size())return;
+            auto& e=entries_[n];if(e.pins)--e.pins;if(!e.pins && e.stale)erase(n);
         }
         std::size_t resident_bytes()const{std::size_t bytes=0;for(const auto& entry:entries_)bytes+=entry.bytes();return bytes;}
+        std::uint64_t evictions=0; // diagnostic
     };
     bool prepare_cache(Cache& cache){
         cached_=nullptr;
@@ -140,7 +147,22 @@ public:
             prefix_size=std::min<unsigned>(state_.clut.size(),base+state_.clut_loaded_bytes);
         }
         const std::array<std::uint32_t,8> key{address_&0x1FFFFFFFu,width_,height_,stride_,format_,swizzled_?1u:0u,fmt,prefix_size};
-        for(auto it=cache.entries_.begin();it!=cache.entries_.end();++it)if(!it->stale && it->key[0]==key[0] && it->key==key){ // address first: cheap reject
+        // Only palette entries the palette register can select affect the decode:
+        // the game loads shared CLUT pages whose other entries change often.
+        // Packed replacements still hash the loaded prefix, so keep comparing
+        // the whole palette for them and retain their distinct GPU tokens.
+        const bool packed=TextureMods::instance().packed();
+        const unsigned palette_format=fmt&3u,entry_size=palette_format==3u?4u:2u,index_limit=palette_format==3u?255u:511u;
+        const unsigned palette_base=((fmt>>16u)&31u)<<4u,palette_mask=(fmt>>8u)&255u;
+        const unsigned palette_first=std::min<unsigned>(state_.clut.size(),(palette_base&index_limit)*entry_size);
+        const unsigned palette_last=std::min<unsigned>(state_.clut.size(),(((palette_base|palette_mask)&index_limit)+1u)*entry_size);
+        const auto palette_matches=[&](const Cache::Entry& entry){
+            if(!indexed)return true;
+            if(packed)return bytes_equal(entry.palette.data(),state_.clut.data(),state_.clut.size());
+            return bytes_equal(entry.palette.data()+palette_first,state_.clut.data()+palette_first,palette_last-palette_first);
+        };
+        for(std::size_t n=0;n<cache.entries_.size();++n)if(cache.addresses_[n]==key[0] && !cache.entries_[n].stale && cache.entries_[n].key==key){ // address first: cheap reject
+            auto* it=&cache.entries_[n];
             // Exact byte comparison observes direct original-program writes,
             // DMA/file copies and mods without relying on guessed dirty flags.
             const bool vram=((address_&0x1F000000u)==0x04000000u); // GE output may rewrite VRAM textures
@@ -148,10 +170,24 @@ public:
             if(!trusted)compared_bytes()+=texels_->size();
             // A texture showing button glyphs drawn for another device decodes again.
             const bool glyphs_current=it->glyph_style==no_glyphs || it->glyph_style==current_glyph_style();
-            if(glyphs_current && (!indexed || bytes_equal(it->palette.data(),state_.clut.data(),state_.clut.size())) && (trusted || texels_->matches(it->source))){
+            if(glyphs_current && palette_matches(*it) && (trusted || texels_->matches(it->source))){
                 it->last_use=++cache.clock_;it->validated_epoch=cache.epoch_;cached_=it->decoded.data();cached_token_=it->token;pack_key_=it->pack_key;return false;
             }
-            if(it->pins)it->stale=true;else cache.entries_.erase(it);break;
+            if(it->pins)it->stale=true;else cache.erase(n);break;
+        }
+        // The game copies the same texture to different main-RAM addresses.
+        // When shape, source bytes and palette match an existing entry, its
+        // decoded pixels and GPU token are reusable without decoding again.
+        for(std::size_t n=0;n<cache.entries_.size();++n){
+            auto* alt=&cache.entries_[n];
+            if(alt->stale || alt->key[0]==key[0])continue;
+            if(!std::equal(alt->key.begin()+1,alt->key.end(),key.begin()+1))continue;
+            if(alt->glyph_style!=no_glyphs && alt->glyph_style!=current_glyph_style())continue;
+            if(!palette_matches(*alt))continue;
+            compared_bytes()+=texels_->size();
+            if(!texels_->matches(alt->source))continue;
+            alt->last_use=++cache.clock_;alt->key[0]=key[0];cache.addresses_[n]=key[0];alt->validated_epoch=cache.epoch_;
+            cached_=alt->decoded.data();cached_token_=alt->token;pack_key_=alt->pack_key;return false;
         }
         const auto needed=texels_->size()+decoded_texel_count()*sizeof(std::uint32_t)+sizeof(state_.clut);
         if(needed>cache.byte_limit_)throw std::runtime_error("Decoded texture exceeds bounded cache budget");
@@ -160,7 +196,7 @@ public:
             auto oldest=cache.entries_.end();
             for(auto it=cache.entries_.begin();it!=cache.entries_.end();++it)if(!it->pins && (oldest==cache.entries_.end() || it->last_use<oldest->last_use))oldest=it;
             if(oldest==cache.entries_.end())break;
-            cache.entries_.erase(oldest);
+            cache.erase(std::size_t(oldest-cache.entries_.begin()));++cache.evictions;
         }
         typename Cache::Entry entry;entry.key=key;if(indexed)entry.palette=state_.clut;
         texels_->snapshot(entry.source);prepare_cache(entry.decoded);entry.last_use=++cache.clock_;entry.validated_epoch=cache.epoch_;
@@ -177,7 +213,7 @@ public:
         }
         entry.token=next_decoded_token();
         pack_key_=entry.pack_key;
-        cache.entries_.push_back(std::move(entry));cached_=cache.entries_.back().decoded.data();cached_token_=cache.entries_.back().token;return true;
+        cache.add(std::move(entry));cached_=cache.entries_.back().decoded.data();cached_token_=cache.entries_.back().token;return true;
     }
     bool parallel_safe(const NativeMemoryView& color,const NativeMemoryView& depth)const{
         return texels_ && texels_->direct() && !texels_->overlaps(color) && !texels_->overlaps(depth);
@@ -225,6 +261,38 @@ public:
         const unsigned alpha=!rgba || mode==1?vertex>>24u:mode==3?texture>>24u:((vertex>>24u)+1u)*(texture>>24u)/256u;
         return color|(alpha<<24u);
     }
+    // Whole image at once, same pixels as fetch(): one by one a 512x512 texture
+    // took 20 ms of the game thread on a phone, a visible stutter each time a
+    // new one appeared. False when the source is not plainly addressable.
+    bool decode_direct(std::uint32_t* out)const{
+        if(!texels_->direct())return false;
+        const auto* source=texels_->data();
+        if(format_>=8){
+            for(unsigned by=0;by<height_;by+=4)for(unsigned bx=0;bx<width_;bx+=4){
+                std::uint32_t texels[16];decode_block(source+(by/4u)*row_bytes_+(bx/4u)*(format_==8?8u:16u),texels);
+                // Textures narrower than a block use its first columns and rows.
+                for(unsigned y=by;y<std::min(by+4u,height_);++y)for(unsigned x=bx;x<std::min(bx+4u,width_);++x)out[y*width_+x]=texels[(y-by)*4u+x-bx];
+            }
+            return true;
+        }
+        const bool indexed=format_>=4;
+        std::array<std::uint32_t,256> palette;
+        if(indexed && bits_<=8u)for(unsigned raw=0;raw<(1u<<bits_);++raw)palette[raw]=indexed_color(raw);
+        // Swizzled rows are stored in pieces of 16 bytes, 128 bytes apart.
+        const unsigned piece=swizzled_?std::min(width_,128u/bits_):width_;
+        for(unsigned y=0;y<height_;++y){
+            auto* row=out+std::size_t(y)*width_;
+            for(unsigned x=0;x<width_;x+=piece){
+                const auto* in=source+texel_offset(x,y);auto* to=row+x;
+                if(bits_==4)for(unsigned n=0;n<piece;++n)to[n]=palette[(in[n/2u]>>(n&1u)*4u)&15u];
+                else if(bits_==8)for(unsigned n=0;n<piece;++n)to[n]=palette[in[n]];
+                else if(bits_==16)for(unsigned n=0;n<piece;++n){std::uint16_t raw;std::memcpy(&raw,in+n*2u,2);to[n]=indexed?indexed_color(raw):decode_color(raw,format_);}
+                else if(indexed)for(unsigned n=0;n<piece;++n){std::uint32_t raw;std::memcpy(&raw,in+n*4u,4);to[n]=indexed_color(raw);}
+                else std::memcpy(to,in,std::size_t(piece)*4u);
+            }
+        }
+        return true;
+    }
 private:
     psprecomp::GuestMemory& memory_;const GeState& state_;unsigned format_,width_,height_,stride_,bits_,row_bytes_;std::uint32_t address_;bool swizzled_;
     std::optional<NativeMemoryView> texels_;
@@ -269,6 +337,9 @@ private:
         const auto offset=texel_offset(static_cast<unsigned>(x),static_cast<unsigned>(y));
         std::uint32_t raw=bits_==4?(texels_->load8(offset)>>(static_cast<unsigned>(x)&1u)*4u)&15u:bits_==8?texels_->load8(offset):bits_==16?texels_->load16(offset):texels_->load32(offset);
         if(format_<4)return decode_color(raw,format_);
+        return indexed_color(raw);
+    }
+    std::uint32_t indexed_color(std::uint32_t raw)const{
         const auto palette=state_.registers[0xC5];const unsigned palette_format=palette&3u;
         const auto index=(((raw>>((palette>>2u)&31u))&((palette>>8u)&255u))|(((palette>>16u)&31u)<<4u))&(palette_format==3?255u:511u);
         const auto entry=index*(palette_format==3?4u:2u);
@@ -278,6 +349,30 @@ private:
         if(palette_format==3){std::memcpy(&raw,state_.clut.data()+entry,4);return raw;}
         std::uint16_t word;std::memcpy(&word,state_.clut.data()+entry,2);
         return decode_color(word,palette_format);
+    }
+    // One compressed block: the same arithmetic as fetch(), once per block.
+    void decode_block(const std::uint8_t* block,std::uint32_t* out)const{
+        const auto half=[&](unsigned at){return unsigned(block[at])|unsigned(block[at+1u])<<8u;};
+        const unsigned first=half(4),second=half(6);const bool three_colour=format_==8 && first<=second;
+        const auto unpack=[](unsigned word){return std::array<unsigned,3>{(word>>8u)&248u,(word>>3u)&252u,(word<<3u)&248u};};
+        const auto a=unpack(first),b=unpack(second);std::array<std::uint32_t,4> colors{};std::array<std::uint32_t,8> alphas{};
+        for(unsigned channel=0;channel<3;++channel){
+            const unsigned shift=channel*8u;colors[0]|=a[channel]<<shift;colors[1]|=b[channel]<<shift;
+            colors[2]|=(three_colour?(a[channel]+b[channel])/2u:(2u*a[channel]+b[channel])/3u)<<shift;
+            if(!three_colour)colors[3]|=((a[channel]+2u*b[channel])/3u)<<shift;
+        }
+        std::uint64_t indices=0;
+        if(format_==10){
+            for(unsigned n=0;n<6;++n)indices|=std::uint64_t(block[8u+n])<<(n*8u);
+            const unsigned a0=block[14],a1=block[15];
+            for(unsigned i=0;i<8;++i)alphas[i]=i==0?a0:i==1?a1:a0>a1?((8u-i)*a0+(i-1u)*a1)/7u:i==6?0u:i==7?255u:((6u-i)*a0+(i-1u)*a1)/5u;
+        }
+        for(unsigned n=0;n<16;++n){
+            const unsigned selector=(block[n/4u]>>((n&3u)*2u))&3u;
+            if(selector==3u && three_colour){out[n]=0;continue;}
+            const unsigned alpha=format_==8?255u:format_==9?((block[8u+n/2u]>>((n&1u)*4u))&15u)*17u:alphas[(indices>>(n*3u))&7u];
+            out[n]=colors[selector]|alpha<<24u;
+        }
     }
 };
 }

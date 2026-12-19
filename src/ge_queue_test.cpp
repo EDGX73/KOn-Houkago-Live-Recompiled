@@ -21,6 +21,29 @@ int main(){try {
     mem.store32(list+32u,0x5500A55Au);mem.store32(list+36u,0x0B000000u);
     ge.enqueue(list,0,-1);ge.process(draw,[](auto&,auto,auto){});
     check(ge.state.registers[0x55]==0x5500A55Au,"GE CALL/RET failed");
+    // CALL/RET restores the offset address used by relative VADDR.
+    constexpr std::uint32_t call_list=0x08811000u;
+    const std::uint32_t call_words[]={0x13000002u,0x0A810E40u,0x01012340u,0x0F000000u,0x0C000000u};
+    for(unsigned n=0;n<5;++n)mem.store32(call_list+n*4u,call_words[n]);
+    mem.store32(call_list+0x40u,0x13000005u);mem.store32(call_list+0x44u,0x0B000000u);
+    ge.state.offset=0;ge.state.vertex_address=0;
+    ge.enqueue(call_list,0,-1);ge.process(draw,[](auto&,auto,auto){});
+    check(ge.state.offset==0x200u && ge.state.vertex_address==0x08012540u,"CALL/RET did not restore GE offset address");
+    // Matrix and bone data past their arrays is ignored, never wrapping to index 0.
+    ge.state.world.fill(0.f);ge.state.bones.fill(0.f);
+    constexpr std::uint32_t wrap_list=0x08813000u;unsigned wn=0;
+    mem.store32(wrap_list+wn++*4u,0x3A000000u);
+    for(unsigned n=0;n<12;++n)mem.store32(wrap_list+wn++*4u,0x3B3F8000u);
+    for(unsigned n=0;n<5;++n)mem.store32(wrap_list+wn++*4u,n==4?0x3B404000u:0x3B400000u);
+    mem.store32(wrap_list+wn++*4u,0x0F000000u);mem.store32(wrap_list+wn++*4u,0x0C000000u);
+    ge.enqueue(wrap_list,0,-1);ge.process(draw,[](auto&,auto,auto){});
+    check(ge.state.world[0]==1.f && ge.state.world[11]==1.f,"World matrix wrapped past 12 values");
+    wn=0;mem.store32(wrap_list+wn++*4u,0x2A000000u);
+    for(unsigned n=0;n<96;++n)mem.store32(wrap_list+wn++*4u,0x2B3F8000u);
+    for(unsigned n=0;n<40;++n)mem.store32(wrap_list+wn++*4u,0x2B400000u);
+    mem.store32(wrap_list+wn++*4u,0x0F000000u);mem.store32(wrap_list+wn++*4u,0x0C000000u);
+    ge.enqueue(wrap_list,0,-1);ge.process(draw,[](auto&,auto,auto){});
+    check(ge.state.bones[0]==1.f && ge.state.bones[95]==1.f,"Bone matrices wrapped past 96 values");
     check(ge.enqueue(list+1,0,-1)==0x80000103u,"Unaligned GE list permitted");
     constexpr std::uint32_t palette=0x08812000u;
     for(unsigned n=0;n<64;++n)mem.store8(palette+n,static_cast<std::uint8_t>(n+1));

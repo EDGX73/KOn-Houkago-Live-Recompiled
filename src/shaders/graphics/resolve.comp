@@ -1,0 +1,19 @@
+#version 450
+// Words of a plane: the center sample of each original pixel (n = scale) or
+// every sample, for the compute path (n = 1).
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D uColor;
+layout(set=0,binding=1) uniform sampler2D uDepth;
+layout(set=0,binding=2,std430) writeonly buffer OutColor {uint colorWords[];};
+layout(set=0,binding=3,std430) writeonly buffer OutDepth {uint depthWords[];};
+layout(push_constant) uniform Push {uvec4 rect;uvec4 cfg;} pc; // l,t,r,b / n, color stride, depth stride, 1 color | 2 depth
+void main(){
+    uvec2 p=pc.rect.xy+gl_GlobalInvocationID.xy;
+    if(p.x>=pc.rect.z || p.y>=pc.rect.w)return;
+    ivec2 s=ivec2(p*pc.cfg.x+pc.cfg.x/2u);
+    if((pc.cfg.w&1u)!=0u){
+        uvec3 c=uvec3(texelFetch(uColor,s,0).rgb*vec3(31.0,63.0,31.0)+0.5);
+        colorWords[p.y*pc.cfg.y+p.x]=c.r|(c.g<<5u)|(c.b<<11u);
+    }
+    if((pc.cfg.w&2u)!=0u)depthWords[p.y*pc.cfg.z+p.x]=uint(texelFetch(uDepth,s,0).r*65535.0+0.5);
+}

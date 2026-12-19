@@ -1,0 +1,47 @@
+#version 450
+// Enlarged 565 plane to the presentation buffer, with the same staircase
+// smoothing as present_edges.glsl. A group loads its 64x8 samples and their
+// border once; every invocation writes four neighbouring pixels.
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0) uniform mediump sampler2D uColor;
+layout(set=0,binding=4,std430) writeonly buffer OutPresent {uvec4 presentWords[];};
+layout(push_constant) uniform Push {ivec4 dims;ivec4 opt;} pc; // width,height,0,stride / edges,rgba
+const uint kRow=66u,kTile=660u;
+shared uint tile[kTile];
+
+uint fetch565(ivec2 p){
+    mediump vec3 c=texelFetch(uColor,clamp(p,ivec2(0),pc.dims.xy-1),0).rgb;
+    c=c*vec3(31.0,63.0,31.0)+0.5;
+    highp uvec3 k=uvec3(c);
+    return k.r|(k.g<<5u)|(k.b<<11u);
+}
+uvec3 expand(uint w){
+    uint r=w&31u,g=(w>>5u)&63u,b=(w>>11u)&31u;
+    return uvec3((r<<3u)|(r>>2u),(g<<2u)|(g>>4u),(b<<3u)|(b>>2u));
+}
+uint pack(uvec3 c){return 0xFF000000u|(c.g<<8u)|(pc.opt.y!=0?c.r|(c.b<<16u):c.b|(c.r<<16u));}
+uint smoothed(ivec2 p,uint at){
+    uint mw=tile[at],nw=tile[at-kRow],sw=tile[at+kRow],ww=tile[at-1u],ew=tile[at+1u];
+    uvec3 flatColor=expand(mw);
+    // Two equal neighbours in a line mean no slope in that direction.
+    if(pc.opt.x==0 || nw==sw || ww==ew || p.x<=0 || p.y<=0 || p.x+1>=pc.dims.x || p.y+1>=pc.dims.y)return pack(flatColor);
+    vec3 m=vec3(flatColor),n=vec3(expand(nw)),s=vec3(expand(sw)),w=vec3(expand(ww)),e=vec3(expand(ew));
+    const vec3 lum=vec3(0.299,0.587,0.114);
+    float dy=dot(n-s,lum),dx=dot(w-e,lum);
+    float slope=min(abs(dx),abs(dy)),contrast=max(abs(dx),abs(dy));
+    if(slope<max(10.0,contrast*0.18))return pack(flatColor);
+    vec3 a=dx>0.0?w:e,b=dy>0.0?n:s,c=dx>0.0?e:w,d=dy>0.0?s:n;
+    float bright=dot(a-m,lum)+dot(b-m,lum),dark=dot(m-c,lum)+dot(m-d,lum);
+    vec3 pair=bright>dark?a+b:c+d;
+    float cov=0.24*smoothstep(10.0,56.0,slope)*(slope/contrast);
+    return pack(uvec3(clamp(floor(mix(m,pair*0.5,cov)+0.5),0.0,255.0)));
+}
+void main(){
+    ivec2 corner=ivec2(gl_WorkGroupID.xy)*ivec2(64,8)-1;
+    for(uint i=gl_LocalInvocationIndex;i<kTile;i+=128u)tile[i]=fetch565(corner+ivec2(i%kRow,i/kRow));
+    barrier();
+    ivec2 p=ivec2(gl_GlobalInvocationID.x*4u,gl_GlobalInvocationID.y);
+    if(p.x>=pc.dims.x || p.y>=pc.dims.y)return;
+    uint at=(gl_LocalInvocationID.y+1u)*kRow+gl_LocalInvocationID.x*4u+1u;
+    presentWords[uint(p.y*pc.dims.w+p.x)>>2u]=uvec4(smoothed(p,at),smoothed(p+ivec2(1,0),at+1u),smoothed(p+ivec2(2,0),at+2u),smoothed(p+ivec2(3,0),at+3u));
+}

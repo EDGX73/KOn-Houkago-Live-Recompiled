@@ -115,6 +115,30 @@ int main(){
     kon::bind_rate_mirror(&mirror_ticks,&mirror_step,&mirror_fps,&mirror_exact,&mirror_smooth);
     mirrored.original_frame();
     check(kon::rate_mirror_bound() && mirror_ticks==2 && mirror_step==1 && mirror_fps==30 && mirror_exact==2.0f && mirror_smooth==0.5f,"Rate mirror did not receive the published constants");
+    {
+        // In step with the screen: whole refreshes, a bounded shift, real
+        // elapsed time as the step, and no effect on rates that do not match.
+        using Phase=kon::platform::DisplayPhase;auto& phase=Phase::instance();
+        check(Phase::locked_period(1e6/120,8323.5)==8323.5 && Phase::locked_period(1e6/60,8323.5)==16647.0 && Phase::locked_period(1e6/90,8323.5)==0.0 && Phase::locked_period(1e6/120,16647.0)==0.0 && Phase::locked_period(1e6/120,0.0)==0.0,"Refresh matching");
+        check(Phase::step(1e9)==40.0 && Phase::step(-100.0)==-1.0 && Phase::wrap(8000.0,8323.5)==-323.5,"Phase correction bounds");
+        kon::NativeLogicRate locked;locked.set_target(120);phase.period_us=8323.5;phase.error_us=0.0;
+        auto t=locked.pace(30'000'000);const auto first=t;for(unsigned n=0;n<1200;++n)t=locked.pace(t+3000);
+        check(t-first>=1200u*8323.5-2 && t-first<=1200u*8323.5+2,"Frames do not follow the refresh");
+        t=locked.pace(t+50'000);const auto late=t;t=locked.pace(t+1000);t=locked.pace(t+1000);t=locked.pace(t+1000);
+        check(t>late && std::abs(std::remainder(double(t-first),8323.5))<3.0,"A long frame lost the alignment");
+        phase.error_us=-500.0;const auto before=t;t=locked.pace(t+1000);check(t-before>=8318 && t-before<=8320,"Phase shift");
+        phase.period_us=0.0;phase.error_us=0.0;
+        // One frame per refresh leaves no backlog whatever its jitter; an
+        // extra one lasts until the posts slide past a deadline.
+        kon::platform::PostBacklog backlog;double post=1'000'000.0;
+        for(unsigned n=0;n<300;++n)backlog.posted(post+=n%2?9000.0:7647.0,999'000.0,8323.5);
+        check(!backlog.lasting() && backlog.depth()<3.0,"Jitter reported as backlog");
+        backlog.reset();post=1'004'000.0;for(unsigned n=0;n<10;++n)backlog.posted(post+=8323.5,1'000'000.0,8323.5);
+        backlog.posted(post+100.0,1'000'000.0,8323.5);for(unsigned n=0;n<130;++n)backlog.posted(post+=8323.5,1'000'000.0,8323.5);
+        check(backlog.lasting() && backlog.depth()==2.0,"Lasting extra frame not noticed");
+        for(unsigned n=0;n<420;++n)backlog.posted(post+=8343.5,1'000'000.0,8323.5);
+        check(!backlog.lasting() && backlog.depth()==1.0,"Sliding one refresh did not drain the extra frame");
+    }
     mirrored.set_target(60);mirrored.pace(20'000'000);
     check(mirror_ticks==kon_logic_frame_ticks && mirror_step==kon_logic_step30 && mirror_fps==kon_logic_fps && mirror_exact==kon_logic_frame_ticks_f && mirror_smooth==kon_logic_smooth_factor,"Rate mirror diverged from the runtime globals");
     kon::bind_rate_mirror(&mirror_ticks,&mirror_step,&mirror_fps,nullptr,&mirror_smooth);

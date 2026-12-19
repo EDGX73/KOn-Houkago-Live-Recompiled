@@ -32,7 +32,8 @@ public:
         unsigned status=1,stack_limit=32;
         bool finished_command=false;
         std::uint32_t finish_argument=0;
-        std::vector<std::uint32_t> stack;
+        struct StackEntry {std::uint32_t pc,offset;};
+        std::vector<StackEntry> stack;
         std::uint64_t commands=0;
         unsigned commands_since_stall=0;
     };
@@ -85,10 +86,10 @@ public:
             case 8:list.pc=state.relative(data)&~3u;break;
             case 10:
                 if(list.stack.size()>=list.stack_limit)throw std::runtime_error("GE CALL stack overflow");
-                list.stack.push_back(list.pc);list.pc=state.relative(data)&~3u;break;
+                list.stack.push_back({list.pc,state.offset});list.pc=state.relative(data)&~3u;break;
             case 11:
                 if(list.stack.empty())throw std::runtime_error("GE RET without CALL");
-                list.pc=list.stack.back();list.stack.pop_back();break;
+                list.pc=list.stack.back().pc;state.offset=list.stack.back().offset;list.stack.pop_back();break;
             case 12:
                 if(!list.finished_command)throw std::runtime_error("GE END without FINISH requires signal semantics");
                 list.status=0;queue.pop_front();finish(list,list.finish_argument,list.pc);break;
@@ -99,8 +100,8 @@ public:
             case 0x14:state.offset=pc;break;
             case 0x2A:state.bone_index=data&127u;break;
             case 0x2B:
-                if(state.bone_index<state.bones.size())state.bones[state.bone_index]=GeState::float24(data);
-                state.bone_index=(state.bone_index+1u)&127u;break;
+                if(state.bone_index<state.bones.size()){state.bones[state.bone_index]=GeState::float24(data);++state.bone_index;}
+                break;
             case 0x3A:state.world_index=data&15u;break;
             case 0x3B:matrix_data(state.world,state.world_index,data);break;
             case 0x3C:state.view_index=data&15u;break;
@@ -130,7 +131,7 @@ public:
 private:
     psprecomp::GuestMemory& memory_;
     template<std::size_t N>static void matrix_data(std::array<float,N>& matrix,unsigned& index,std::uint32_t data) {
-        if(index<N)matrix[index]=GeState::float24(data);index=(index+1u)&15u;
+        if(index<N){matrix[index]=GeState::float24(data);++index;}
     }
     static bool state_register(unsigned op) {
         return op==0x12 || (op>=0x15 && op<=0x28) || (op>=0x2C && op<=0x33) ||

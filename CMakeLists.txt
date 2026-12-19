@@ -286,7 +286,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan_headers/Vulkan-Headers
     add_custom_command(
         OUTPUT "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_SHADER_DIR}"
-        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl third_party/glslang/bin/glslang.exe
+        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp third_party/glslang/bin/glslang.exe
         VERBATIM)
     add_custom_target(native_raster_shader DEPENDS "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json")
     add_library(kon_native_vulkan STATIC src/native_vulkan_clear.cpp src/native_vulkan_present.cpp "${KON_SHADER_DIR}/native_gpu_clear_shader.hpp")
@@ -421,7 +421,7 @@ if(ANDROID)
         add_custom_command(
             OUTPUT "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_ANDROID_SHADER_DIR}"
-            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl third_party/glslang/bin/glslang.exe
+            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp third_party/glslang/bin/glslang.exe
             VERBATIM)
         add_custom_target(native_raster_shader DEPENDS "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json")
         add_library(kon_native_vulkan_android STATIC src/native_vulkan_clear.cpp "${KON_ANDROID_SHADER_DIR}/native_gpu_clear_shader.hpp")

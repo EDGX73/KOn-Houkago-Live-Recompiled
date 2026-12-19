@@ -154,6 +154,8 @@
     <string name="settings_scale_2">2× 544p</string>
     <string name="settings_scale_3">3× 816p</string>
     <string name="settings_scale_4">4× 1088p</string>
+    <string name="settings_adaptive_scale">Resolución adaptable</string>
+    <string name="settings_adaptive_scale_note">Desactivada, mantiene la resolución elegida. Actívala para permitir que el juego la reduzca si bajan los FPS.</string>
     <string name="settings_fps_title">Fotogramas por segundo</string>
     <string name="settings_fps_30">30 (original)</string>
     <string name="settings_fps_60">60</string>

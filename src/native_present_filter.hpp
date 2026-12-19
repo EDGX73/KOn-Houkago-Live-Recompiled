@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace kon {
 // A tightly packed BGRA target by default. Android can also compose straight
@@ -43,7 +46,37 @@ inline void enlarge_scanout_2x(const std::uint32_t* src,unsigned w,unsigned h,st
         const auto* below=y+1<h?row+w:row;
         auto* top=dst+std::size_t(y)*2*pitch;
         auto* bottom=top+pitch;
-        for(unsigned x=0;x<w;++x){
+        unsigned x=0;
+#if defined(__ANDROID__) && defined(__aarch64__)
+        // Four independent pixels. Keep the two rounded-down byte averages
+        // separate so the result matches the scalar filter, including alpha.
+        const auto light=[](uint32x4_t p){
+            const auto mask=vdupq_n_u32(255);
+            return vaddq_u32(vaddq_u32(vandq_u32(p,mask),vandq_u32(vshrq_n_u32(p,16),mask)),
+                             vshlq_n_u32(vandq_u32(vshrq_n_u32(p,8),mask),1));
+        };
+        for(;x+4<w;x+=4){
+            const auto m=vld1q_u32(row+x),n=vld1q_u32(above+x),s=vld1q_u32(below+x);
+            const auto l=x?vld1q_u32(row+x-1):vextq_u32(vdupq_n_u32(row[0]),m,3);
+            const auto r=vld1q_u32(row+x+1);
+            const auto ln=light(n),ls=light(s),ll=light(l),lr=light(r);
+            const auto edge=vcgeq_u32(vminq_u32(vabdq_u32(ln,ls),vabdq_u32(ll,lr)),vdupq_n_u32(56));
+            uint32x4x2_t a={{m,m}},b={{m,m}};
+            if(vmaxvq_u32(edge)){
+                const auto lm=light(m);
+                const auto blend=[&](auto u,auto v,auto lu,auto lv){
+                    const auto d=vaddq_u32(vabdq_u32(lu,lm),vabdq_u32(lv,lm));
+                    const auto use=vandq_u32(edge,vcgeq_u32(d,vmaxq_u32(vdupq_n_u32(112),vshlq_n_u32(vabdq_u32(lu,lv),2))));
+                    const auto avg=vhaddq_u8(vreinterpretq_u8_u32(u),vreinterpretq_u8_u32(v));
+                    return vbslq_u32(use,vreinterpretq_u32_u8(vhaddq_u8(vreinterpretq_u8_u32(m),avg)),m);
+                };
+                a.val[0]=blend(n,l,ln,ll);a.val[1]=blend(n,r,ln,lr);
+                b.val[0]=blend(s,l,ls,ll);b.val[1]=blend(s,r,ls,lr);
+            }
+            vst2q_u32(top+x*2,a);vst2q_u32(bottom+x*2,b);
+        }
+#endif
+        for(;x<w;++x){
             const auto m=row[x],n=above[x],s=below[x],l=row[x?x-1:x],r=row[x+1<w?x+1:x];
             const unsigned k=x*2;
             top[k]=top[k+1]=bottom[k]=bottom[k+1]=m;

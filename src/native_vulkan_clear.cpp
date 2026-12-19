@@ -9,6 +9,7 @@
 #include "native_gpu_clear_shader.hpp"
 #include "native_gpu_triangle_shader.hpp"
 #include "native_gpu_raster_shader.hpp"
+#include "native_vulkan_graphics.hpp"
 #include <algorithm>
 #include <atomic>
 #include <optional>
@@ -78,7 +79,7 @@ struct NativeVulkanClear::Impl {
     VkCommandPool pool=nullptr;VkCommandBuffer command=nullptr;VkFence fence=nullptr;
     VkShaderModule raster_shader=nullptr,raster_fast_shader=nullptr;
     VkPipeline raster_pipeline=nullptr,raster_blocks_pipeline=nullptr,raster_samples_pipeline=nullptr,raster_blocks3_pipeline=nullptr;
-    std::array<VkPipeline,6> fast_pipelines{};
+    std::array<VkPipeline,11> fast_pipelines{};
     VkPipelineCache pipeline_cache=VK_NULL_HANDLE;
     std::uint64_t completed_raster=0;bool precise_raster=false,fast_raster=false,uma_shared=false;
     VkShaderModule triangle_shader=nullptr;VkPipeline triangle_pipeline=nullptr;std::uint64_t completed_triangles=0;
@@ -100,11 +101,22 @@ struct NativeVulkanClear::Impl {
     // one in flight may still read (or whose upload is still pending).
     struct TextureEntry {unsigned offset=0,size=0;std::uint64_t used=0;};
     std::unordered_map<std::uint32_t,TextureEntry> texture_cache;unsigned texture_head=0;
+    struct TextureUse {std::uint32_t token=0,offset=0;std::uint64_t previous=0;};
+    std::vector<TextureUse> texture_uses; // cache hits of the draw being recorded
+    void rollback_texture_uses(){
+        for(auto it=texture_uses.rbegin();it!=texture_uses.rend();++it){
+            if(const auto found=texture_cache.find(it->token);found!=texture_cache.end() && found->second.offset==it->offset && found->second.used==recording_generation)
+                found->second.used=it->previous;
+        }
+        texture_uses.clear();
+    }
     std::uint64_t batch_generation=0,recording_generation=0;std::vector<VkBufferCopy> texture_uploads;std::vector<std::uint32_t> texture_upload_tokens;
     std::uint64_t texture_cache_hits=0,texture_cache_uploads=0;
     unsigned cached_texture(std::span<const std::uint32_t> texture,std::uint32_t token){
         if(!token || texture.empty() || texture.size()>kTextureWords/4u)return 0;
-        if(const auto found=texture_cache.find(token);found!=texture_cache.end() && found->second.size==texture.size()){found->second.used=recording_generation;++texture_cache_hits;return found->second.offset;}
+        if(const auto found=texture_cache.find(token);found!=texture_cache.end() && found->second.size==texture.size()){
+            if(found->second.used!=recording_generation){texture_uses.push_back({token,found->second.offset,found->second.used});found->second.used=recording_generation;}
+            ++texture_cache_hits;return found->second.offset;}
         const auto busy=[&](const TextureEntry& e){return e.used==recording_generation || (batch_inflight && e.used==flight.generation);};
         const unsigned size=static_cast<unsigned>((texture.size()+1u)&~std::size_t(1));
         // A busy allocation at the cursor used to block every later texture
@@ -134,7 +146,7 @@ struct NativeVulkanClear::Impl {
         texture_cache[token]={first,static_cast<unsigned>(texture.size()),recording_generation};texture_upload_tokens.push_back(token);texture_head+=size;++texture_cache_uploads;
         return first;
     }
-    struct Flight {std::uint64_t generation=0;unsigned samples=1,image=0,slot=0,color=0,depth=0,colors=0,depths=0;int color_plane=-1,depth_plane=-1;std::vector<BatchPacket> packets;std::array<std::uint32_t,32> parameters{};} flight;
+    struct Flight {std::uint64_t generation=0,touched=0;unsigned samples=1,scale=1,image=0,slot=0,color=0,depth=0,colors=0,depths=0;int color_plane=-1,depth_plane=-1;std::vector<BatchPacket> packets;std::array<std::uint32_t,32> parameters{};} flight;
     struct BatchTexture {unsigned offset,size;std::uintptr_t source;std::uint32_t token;};std::vector<BatchTexture> batch_textures;
     std::vector<unsigned> bin_fill,bin_bounds,bin_indices; // reused per-draw tile lists
     // Whole-batch tile entries: absolute tile, draw header, job word offset.
@@ -142,10 +154,49 @@ struct NativeVulkanClear::Impl {
     // Before each batch's tile table (4x): original color base and stride,
     // depth base and stride, then one bit per absolute 16x16 tile (up to 64
     // tile rows) for color and for depth that the guest or the CPU changed.
-    static constexpr unsigned kDirtyBits=kBatchColumns*64u/32u,kDirtyWords=4u+2u*kDirtyBits;std::vector<std::array<unsigned,3>> batch_entries;unsigned batch_left=0,batch_top=0,batch_right=0,batch_bottom=0;
+    static constexpr unsigned kDirtyBits=kBatchColumns*64u/32u,kDirtyWords=4u+2u*kDirtyBits;
+    static constexpr unsigned kMaxSegments=16u,kTableWordsMax=2u*kBatchColumns*64u;
+    struct BatchEntry {unsigned tile,header,job,segment;};
+    std::vector<BatchEntry> batch_entries;std::size_t batch_entry_count=0;
+    // Draws given to the hardware rasterizer: their packets and tile entries
+    // are made only if the batch ends up in the compute path (bin_batch).
+    struct DeferredDraw {unsigned header,segment;std::size_t first,count;};
+    std::vector<DeferredDraw> deferred_draws;std::vector<NativeGpuRasterTriangle> deferred_jobs;std::atomic<bool> hardware_draws{false};
+    std::array<unsigned,kMaxSegments> segment_class{};std::array<std::array<unsigned,4>,kMaxSegments> segment_rect{};
+    unsigned batch_segments=0,current_segment=0,batch_jobs_total=0;bool batch_segments_capped=false;
+    unsigned batch_left=0,batch_top=0,batch_right=0,batch_bottom=0;
+    // Draw classes for the fast 4x pass: 0 = through 2D, 1 = projected 3D,
+    // 2 = projected 3D with late depth test + alpha test + depth write and a
+    // hires texture (blend 0x32), 3 = generic fallback, 4 = like 2 with blend
+    // 0xA2 (the additive 3D layers in songs), 5 = like 0 with blend 0xA2.
+    static unsigned classify_raster(const std::array<std::uint32_t,32>& in){
+        const unsigned rf=in[11],blend=in[14]&0xFFFFFFu;
+        if(in[9]!=0u || in[10]!=0u || (in[17]&0x1FFFFu)!=0x100u)return 3u;
+        if((rf&(1u|4u))!=(1u|4u))return 3u;
+        if(in[26]==0u)return 3u; // optimized kernels require the enlarged/supplied texture path
+        const bool depth_enabled=(rf&8u)!=0u;
+        const bool depth_always=!depth_enabled || ((in[13]&7u)==1u);
+        if(blend==0xA2u){
+            if(rf==0x5du)return 4u;
+            if((rf&2u)!=0u && depth_always)return 5u; // 2D through additive
+            return 3u;
+        }
+        if(blend!=0x32u)return 3u;
+        if(rf==0x5du)return 2u;
+        if((rf&2u)!=0u && depth_always)return 0u; // 2D through (depth ALWAYS or disabled)
+        if((rf&2u)==0u)return 1u; // projected 3D
+        return 3u;
+    }
     std::uint64_t raster_dispatches=0,raster_barriers=0;bool batch_inflight=false;
     // Per-batch GPU timestamps: upload, shading and readback (nanoseconds).
     std::array<std::uint64_t,3> split_ns{};std::uint64_t split_batches=0;
+    // Optional profiling of individual enlarged dispatches. Only read stamps
+    // actually written: clipped segments do not emit a dispatch or a query.
+    const bool profile_modes=std::getenv("KON_GPU_MODES")!=nullptr;
+    unsigned query_stride()const{return 6u+(profile_modes?kMaxSegments:0u);}
+    std::array<unsigned,kMaxSegments> flight_modes{};
+    unsigned flight_mode_count=0,mode_batches=0;
+    std::array<std::uint64_t,12> mode_ns{},mode_calls{};
     VkQueryPool raster_queries=nullptr;std::uint64_t tile_job_pixels=0,raster_upload_ns=0,raster_shade_ns=0,raster_readback_ns=0;
     std::array<std::uint32_t,32> batch_parameters{};
     std::vector<std::uint32_t> cached_raster_colors,cached_raster_depths,cached_raster_texture;
@@ -170,6 +221,7 @@ struct NativeVulkanClear::Impl {
     ~Impl(){
         if(device){
             if(vkDeviceWaitIdle)vkDeviceWaitIdle(device);
+            graphics.reset();
             if(query_pool && vkDestroyQueryPool)vkDestroyQueryPool(device,query_pool,nullptr);
             if(raster_queries && vkDestroyQueryPool)vkDestroyQueryPool(device,raster_queries,nullptr);
             if(mapped && vkUnmapMemory)vkUnmapMemory(device,memory);
@@ -274,7 +326,7 @@ struct NativeVulkanClear::Impl {
     VkPipeline ensure_raster_fast_pipeline(unsigned mode){
         if(fast_pipelines[mode])return fast_pipelines[mode];
         if(!raster_fast_shader){VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=sizeof(native_raster_fast_shader);info.pCode=native_raster_fast_shader;checked(vkCreateShaderModule(device,&info,nullptr,&raster_fast_shader),"Create embedded fast raster shader");}
-        static constexpr const char* kNames[6]={"fast_1x","fast_hires","fast_blocks4","fast_blocks3","fast_util","fast_blocks2"};
+        static constexpr const char* kNames[11]={"fast_1x","fast_hires","fast_blocks4","fast_blocks3","fast_util","fast_blocks2","fast_blocks4_2d","fast_blocks4_3d","fast_blocks4_3d_late","fast_blocks4_3d_late_a2","fast_blocks4_2d_a2"};
         const std::uint32_t v=mode;
         fast_pipelines[mode]=create_compute(raster_fast_shader,&v,kNames[mode]);
         return fast_pipelines[mode];
@@ -301,7 +353,7 @@ struct NativeVulkanClear::Impl {
         unsigned count=0;checked(enumerate(instance,&count,nullptr),"Enumerate clear adapters");
         std::vector<VkPhysicalDevice> physical(count);if(!count)throw std::runtime_error("No Vulkan adapter");
         checked(enumerate(instance,&count,physical.data()),"Read clear adapters");
-        unsigned selected=~0u,queue_family=~0u;VkPhysicalDeviceProperties selected_properties{};
+        bool graphics_queue=false;unsigned selected=~0u,queue_family=~0u;VkPhysicalDeviceProperties selected_properties{};
         for(unsigned n=0;n<count;++n){
             VkPhysicalDeviceProperties props{};properties(physical[n],&props);
             if(!native_gpu_matches(n,props.vendorID,props.deviceType,props.deviceName,selector))continue;
@@ -309,7 +361,7 @@ struct NativeVulkanClear::Impl {
             std::vector<VkQueueFamilyProperties> queues(queue_count);families(physical[n],&queue_count,queues.data());
             for(unsigned q=0;q<queue_count;++q)if(queues[q].queueCount && (queues[q].queueFlags&VK_QUEUE_COMPUTE_BIT)){
                 if(selected==~0u || (props.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && selected_properties.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)){
-                    selected=n;queue_family=q;selected_properties=props;timestamp_bits=queues[q].timestampValidBits;
+                    selected=n;queue_family=q;selected_properties=props;timestamp_bits=queues[q].timestampValidBits;graphics_queue=(queues[q].queueFlags&VK_QUEUE_GRAPHICS_BIT)!=0;
                 }
                 break;
             }
@@ -445,6 +497,11 @@ struct NativeVulkanClear::Impl {
             uma_shared?1:0,memory_type,allocation_flags,chosen_gpu_type,
             chosen_gpu_type<memory_properties.memoryTypeCount?memory_properties.memoryTypes[chosen_gpu_type].propertyFlags:0u);
 #endif
+        graphics_context.physical=physical[selected];graphics_context.device=device;graphics_context.host=buffer;graphics_context.planes=raster_buffer;
+        graphics_context.memory=memory_properties;graphics_context.limits=limits;graphics_context.plane_base=kPlaneBase;graphics_context.scanout_base=kBgraBase;graphics_context.get_device=get_device;
+        graphics_context.format_properties=reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(entry("vkGetPhysicalDeviceFormatProperties"));
+        graphics_unsupported=NativeVulkanGraphics::unsupported(graphics_context,graphics_queue);
+        if(graphics_unsupported)std::cout<<"native_vulkan_graphics unsupported="<<graphics_unsupported<<'\n';
         std::cout<<"native_vulkan_storage host_bytes="<<VkDeviceSize(capacity)*4u
                  <<" device_bytes="<<(uma_shared?0:VkDeviceSize(layout.raster_words)*4u)<<" images="<<kImages<<'\n';
         std::array<VkDescriptorSetLayoutBinding,kBindings> bindings{};for(unsigned n=0;n<kBindings;++n){bindings[n].binding=n;bindings[n].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;bindings[n].descriptorCount=1;bindings[n].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
@@ -496,7 +553,7 @@ struct NativeVulkanClear::Impl {
             checked(vkCreateQueryPool(device,&query_info,nullptr,&query_pool),"Create diagnostic GPU timestamps");
         }
         if(timestamp_bits){
-            VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};query_info.queryType=VK_QUERY_TYPE_TIMESTAMP;query_info.queryCount=12; // six per batch slot
+            VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};query_info.queryType=VK_QUERY_TYPE_TIMESTAMP;query_info.queryCount=2*query_stride();
             checked(vkCreateQueryPool(device,&query_info,nullptr,&raster_queries),"Create raster batch GPU timestamps");
         }
     }
@@ -541,7 +598,42 @@ struct NativeVulkanClear::Impl {
 
     void begin_batch(){if(batch_active || batch_recording)throw std::runtime_error("Nested GPU raster batch");use_slot(batch_inflight?1u-flight.slot:0u);recording_generation=++batch_generation;
         // Uploads of a batch that was never submitted did not happen.
-        for(const auto token:texture_upload_tokens)texture_cache.erase(token);texture_uploads.clear();texture_upload_tokens.clear();batch_active=true;batch_cursor=batch_start;batch_colors=batch_depths=0;batch_packets.clear();batch_textures.clear();}
+        for(const auto token:texture_upload_tokens)texture_cache.erase(token);texture_uploads.clear();texture_upload_tokens.clear();texture_uses.clear();batch_active=true;batch_entry_count=0;deferred_draws.clear();deferred_jobs.clear();batch_cursor=batch_start;batch_colors=batch_depths=0;batch_jobs_total=0;batch_packets.clear();batch_textures.clear();batch_entries.clear();batch_segments=0;current_segment=0;batch_segments_capped=false;segment_class.fill(3u);for(auto& r:segment_rect)r={1024u,1024u,0u,0u};if(auto* g=graphics_backend())g->begin(batch_slot);else if(graphics)graphics->reject("switching");}
+    void add_tile_entries(std::span<const NativeGpuRasterTriangle> jobs,unsigned header,unsigned first_job,unsigned segment){
+        static const bool clip_tiles=std::getenv("KON_CLIP_TILES")!=nullptr;
+        for(unsigned n=0;n<jobs.size();++n){
+            const auto& b=jobs[n].state;const unsigned job=first_job+n*kFixedJobWords;
+            const auto& xy=jobs[n].xy;
+            const auto first=batch_entries.size();
+            for(unsigned ty=b[1]/16;ty<=(b[3]-1)/16;++ty)for(unsigned tx=b[0]/16;tx<=(b[2]-1)/16;++tx){
+                // The maximum of a linear edge equation is at a corner.
+                // Expand by a pixel for floating-point edge setup and keep
+                // one entry even for clipped triangles (dirty-plane setup).
+                if(clip_tiles && scale==4 && batch_entries.size()!=first){
+                    bool outside=false;
+                    for(unsigned i=0;i<6;i+=2){
+                        const unsigned j=(i+2)%6;
+                        const std::int64_t dx=xy[j]-xy[i],dy=xy[j+1]-xy[i+1];
+                        const int x=int(tx)*256+(dy<0?272:-16);
+                        const int y=int(ty)*256+(dx>0?272:-16);
+                        if(dx*(y-xy[i+1])<dy*(x-xy[i])){outside=true;break;}
+                    }
+                    if(outside)continue;
+                }
+                batch_entries.push_back({ty*kBatchColumns+tx,header,job,segment});
+            }
+        }
+    }
+    void materialize_deferred(){
+        auto* words=static_cast<std::uint32_t*>(mapped);
+        for(const auto& draw:deferred_draws){
+            const auto* p=words+draw.header;const bool textured=p[11]&1u,perspective=textured && !(p[11]&2u);
+            const std::span<const NativeGpuRasterTriangle> jobs(deferred_jobs.data()+draw.first,draw.count);
+            for(std::size_t n=0;n<jobs.size();++n){validate_raster_job(jobs[n],textured,p[21],p[22],p[23],p[24]);write_fixed_job(words+p[3]+n*kFixedJobWords,jobs[n],perspective);}
+            add_tile_entries(jobs,draw.header,p[3],draw.segment);
+        }
+        deferred_draws.clear();deferred_jobs.clear();
+    }
     NativeGpuRasterStats record_raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,
         std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,
         const std::array<std::uint32_t,32>& input,const std::vector<unsigned>& bounds,const std::vector<unsigned>& indices,unsigned tiles,std::span<const std::uint32_t> encoded,unsigned hires_offset=0,unsigned hires_factor=0){
@@ -578,13 +670,39 @@ struct NativeVulkanClear::Impl {
         static const bool full_samples=!std::getenv("KON_COARSE_TEXTURES");
         if(full_samples && scale>1 && !p[26] && (p[11]&1u) && !texture.empty())p[26]=p[2];
         std::size_t added=0;for(const auto& job:jobs){const auto& b=job.state;added+=std::size_t((b[2]-1)/16-b[0]/16+1)*((b[3]-1)/16-b[1]/16+1);}
-        if(input[23]>kBatchColumns*16 || cursor+2*(batch_entries.size()+added)+2*std::size_t(kBatchColumns)*64+kDirtyWords>batch_end)throw NativeGpuBatchFull();
-        if(!batch_recording){batch_recording=true;batch_parameters=input;colors_valid=depths_valid=texture_valid=false;batch_entries.clear();}
+        if(input[23]>kBatchColumns*16 || cursor+2*(batch_entry_count+added)+std::size_t(kMaxSegments)*kTableWordsMax+kDirtyWords>batch_end)throw NativeGpuBatchFull();
+        if(!batch_recording){batch_recording=true;batch_parameters=input;colors_valid=depths_valid=texture_valid=false;batch_entries.clear();batch_entry_count=0;deferred_draws.clear();deferred_jobs.clear();}
+        batch_entry_count+=added;
+        static const bool no_segments=std::getenv("KON_NO_SEGMENTS")!=nullptr;
+        const unsigned cls=(scale==4 && fast_raster && !no_segments)?classify_raster(p):3u;
+        static const bool class_trace=std::getenv("KON_CLASS_TRACE")!=nullptr;
+        if(class_trace){
+            static std::vector<std::uint64_t> seen;
+            const std::uint64_t sig=(std::uint64_t(input[9])<<56)|(std::uint64_t(input[10])<<48)|(std::uint64_t(input[11]&127u)<<40)|(std::uint64_t(input[13]&7u)<<36)|(std::uint64_t(input[14]&0xFFFu)<<24)|(std::uint64_t(input[17]&0x1FFFFu)<<4)|(std::uint64_t(input[20]&15u));
+            if(std::find(seen.begin(),seen.end(),sig)==seen.end() && seen.size()<128){
+                seen.push_back(sig);
+                std::cout<<"class_trace cls="<<cls<<" fmt="<<input[9]<<" mask="<<input[10]<<" rf="<<(input[11]&127u)<<" df="<<(input[13]&7u)<<" blend="<<std::hex<<(input[14]&0xFFFFFFu)<<std::dec<<" texfunc="<<std::hex<<(input[17]&0x1FFFFu)<<std::dec<<" wrap="<<input[20]<<" tex="<<(p[26]!=0)<<" tw="<<input[18]<<" th="<<input[19]<<'\n';
+            }
+        }
+        batch_jobs_total+=static_cast<unsigned>(jobs.size());
+        if(batch_packets.empty()){
+            batch_segments=1;current_segment=0;segment_class[0]=cls;segment_rect[0]={p[21],p[22],p[23],p[24]};
+        }else{
+            if(cls!=segment_class[current_segment] && !batch_segments_capped){
+                if(current_segment+1u<kMaxSegments){++current_segment;segment_class[current_segment]=cls;segment_rect[current_segment]={p[21],p[22],p[23],p[24]};batch_segments=current_segment+1u;}
+                else{segment_class[current_segment]=3u;batch_segments_capped=true;}
+            }
+            auto& sr=segment_rect[current_segment];
+            if(sr[0]>=sr[2])sr={p[21],p[22],p[23],p[24]};
+            else{sr[0]=std::min(sr[0],p[21]);sr[1]=std::min(sr[1],p[22]);sr[2]=std::max(sr[2],p[23]);sr[3]=std::max(sr[3],p[24]);}
+        }
         std::memcpy(words+header,p.data(),sizeof(p));
         if(colors.size()>batch_colors)std::memcpy(words+batch_color+batch_colors,colors.data()+batch_colors,(colors.size()-batch_colors)*4);
         if(depths.size()>batch_depths)std::memcpy(words+batch_depth+batch_depths,depths.data()+batch_depths,(depths.size()-batch_depths)*4);
         if(!texture.empty() && !shared_texture){std::memcpy(words+p[2],texture.data(),texture.size_bytes());batch_textures.push_back({p[2],unsigned(texture.size()),reinterpret_cast<std::uintptr_t>(texture.data()),input[30]});}
-        if(!encoded.empty())std::memcpy(words+p[3],encoded.data(),encoded.size_bytes());
+        const bool defer=graphics && graphics->scale()==scale;hardware_draws.store(defer,std::memory_order_relaxed);
+        if(defer){deferred_draws.push_back({header,current_segment,deferred_jobs.size(),jobs.size()});deferred_jobs.insert(deferred_jobs.end(),jobs.begin(),jobs.end());}
+        else if(!encoded.empty())std::memcpy(words+p[3],encoded.data(),encoded.size_bytes());
         else for(std::size_t n=0;n<jobs.size();++n)write_fixed_job(words+p[3]+n*kFixedJobWords,jobs[n],(input[11]&1) && !(input[11]&2));
         std::memset(words+p[4],0,32);
         std::memcpy(words+p[5],bounds.data(),bounds.size()*4);std::memcpy(words+p[6],indices.data(),indices.size()*4);
@@ -596,8 +714,7 @@ struct NativeVulkanClear::Impl {
         // Commands are recorded at end_batch: fresh packets and extended
         // destination tails are disjoint from every prior dispatch, so one
         // upload precedes all shading. Guest accesses flush before mutation.
-        for(unsigned n=0;n<jobs.size();++n){const auto& b=jobs[n].state;const unsigned job=p[3]+n*kFixedJobWords;
-            for(unsigned ty=b[1]/16;ty<=(b[3]-1)/16;++ty)for(unsigned tx=b[0]/16;tx<=(b[2]-1)/16;++tx)batch_entries.push_back({ty*kBatchColumns+tx,header,job});}
+        if(!defer)add_tile_entries(jobs,header,p[3],current_segment);
         if(batch_packets.empty()){batch_left=p[21];batch_top=p[22];batch_right=p[23];batch_bottom=p[24];}
         else{batch_left=std::min(batch_left,p[21]);batch_top=std::min(batch_top,p[22]);batch_right=std::max(batch_right,p[23]);batch_bottom=std::max(batch_bottom,p[24]);}
         batch_cursor=static_cast<unsigned>((cursor+1)&~std::size_t(1));batch_colors=std::max(batch_colors,unsigned(colors.size()));batch_depths=std::max(batch_depths,unsigned(depths.size()));batch_packets.push_back({header,p[4]});
@@ -606,6 +723,40 @@ struct NativeVulkanClear::Impl {
     // Internal resolution: planes this batch shades at `scale` and the
     // original rectangles whose words changed since the plane's last batch
     // (written by the guest or the CPU renderer). The GPU expands them first.
+    // Hardware rasterization of enlarged batches (native_vulkan_graphics.hpp).
+    // Created on first use; any failure leaves the compute path in charge.
+    NativeVulkanGraphics::Context graphics_context;std::unique_ptr<NativeVulkanGraphics> graphics;
+    const char* graphics_unsupported="unavailable";bool graphics_failed=false;
+    std::unordered_map<std::string,std::uint64_t> graphics_rejections;std::uint64_t graphics_batches=0,compute_batches=0;
+    static bool graphics_wanted(){
+#ifdef __ANDROID__
+        static const bool wanted=!std::getenv("KON_COMPUTE_RASTER");
+#else
+        static const bool wanted=std::getenv("KON_GRAPHICS_RASTER")!=nullptr;
+#endif
+        return wanted;
+    }
+    NativeVulkanGraphics* graphics_backend(){
+        if(scale<2 || graphics_unsupported || graphics_failed || !graphics_wanted())return nullptr;
+        if(graphics && graphics->scale()==scale)return graphics.get();
+        // The batch in flight still uses the old images; its results are in staging.
+        if(batch_inflight)checked(vkWaitForFences(device,1,&batch_fences[flight.slot],VK_TRUE,5000000000ull),"Wait before changing the graphics scale");
+        graphics.reset();graphics_context.scale=scale;graphics_context.cache=pipeline_cache;
+        try{
+            graphics=std::make_unique<NativeVulkanGraphics>(graphics_context);save_pipeline_cache();
+            std::cout<<"native_vulkan_graphics scale="<<scale<<std::endl;
+        }catch(const std::exception& e){graphics_failed=true;std::cout<<"native_vulkan_graphics unavailable: "<<e.what()<<std::endl;}
+        return graphics.get();
+    }
+    void note_graphics(bool used,const char* why){
+        static const bool trace=std::getenv("KON_GRAPHICS_TRACE")!=nullptr;
+        if(!trace)return;
+        if(used)++graphics_batches;else{++compute_batches;++graphics_rejections[why];}
+        if((graphics_batches+compute_batches)%600)return;
+        std::cout<<"graphics_trace hardware="<<graphics_batches<<" compute="<<compute_batches<<" uploads="<<graphics->upload_count<<" upload_MB="<<graphics->upload_bytes/1000000u;
+        for(const auto& [reason,count]:graphics_rejections)std::cout<<' '<<reason<<'='<<count;
+        std::cout<<std::endl;
+    }
     struct HiresPlan {int color=-1,depth=-1;unsigned rows=0,image=kImages;std::vector<std::array<unsigned,4>> color_rects,depth_rects;};
     void sync_plane(unsigned index,const std::uint32_t* original,unsigned count,std::vector<std::array<unsigned,4>>& rects){
         auto& plane=planes[index];const unsigned stride=plane.stride;if(!count || !stride)return;
@@ -654,7 +805,8 @@ struct NativeVulkanClear::Impl {
     // Batch preparation that needs no GPU result (command buffer start, tile
     // binning and, when independent of the batch in flight, the plane plan)
     // runs before waiting for the batch in flight, while the GPU still works.
-    struct Prepared {bool ready=false,planned=false;VkCommandPool pool=nullptr;VkCommandBuffer command=nullptr;VkFence fence=nullptr;unsigned q=0,tiles=0,dirty=0,table=0,entries=0,end=0,total=0;HiresPlan plan;} prepared;
+    struct SegmentPlan {unsigned cls=2,left=0,top=0,right=0,bottom=0,dirty=0,table=0,entries=0,total=0;};
+    struct Prepared {bool ready=false,planned=false,binned=false;VkCommandPool pool=nullptr;VkCommandBuffer command=nullptr;VkFence fence=nullptr;unsigned q=0,tiles=0,end=0,total=0,segment_count=0,jobs=0;std::array<SegmentPlan,kMaxSegments> segments{};HiresPlan plan;} prepared;
     bool plan_independent_of_flight(){
         const auto& bp=batch_parameters;
         if(flight.color_plane<0 && flight.depth_plane<0)return true;
@@ -664,29 +816,60 @@ struct NativeVulkanClear::Impl {
         if(flight.depth_plane>=0 && (planes[unsigned(flight.depth_plane)].key==color_key || (planes[unsigned(flight.depth_plane)].key==depth_key && planes[unsigned(flight.depth_plane)].stride!=zstride)))return false; // depth changes are planned after the collect
         return true;
     }
+    void bin_batch(Prepared& next){
+        // Stable counting sort of (tile, header, job) entries into the
+        // absolute 16x16 tile grid, with one table per draw-class segment so
+        // adjacent 2D/3D draws can use specialized kernels in original order.
+        materialize_deferred();
+        auto* words=static_cast<std::uint32_t*>(mapped);
+        const unsigned rows=(batch_bottom+15)/16,tiles=rows*kBatchColumns,seg_count=std::max(1u,batch_segments);
+        std::array<unsigned,kMaxSegments> seg_entries{};
+        for(const auto& entry:batch_entries)++seg_entries[entry.segment];
+        auto& fill=bin_fill;fill.assign(std::size_t(tiles)*seg_count,0);
+        for(const auto& entry:batch_entries)++fill[std::size_t(entry.segment)*tiles+entry.tile];
+        next.tiles=tiles;next.segment_count=seg_count;next.jobs=batch_jobs_total;next.binned=true;
+        unsigned cursor=batch_cursor,total=0;
+        for(unsigned s=0;s<seg_count;++s){
+            auto& sp=next.segments[s];sp.cls=segment_class[s];
+            const auto& r=segment_rect[s];sp.left=r[0];sp.top=r[1];sp.right=r[2];sp.bottom=r[3];
+            if(sp.left>=sp.right || sp.top>=sp.bottom){sp.left=sp.top=sp.right=sp.bottom=0;}
+            if(s==0){sp.dirty=cursor;cursor+=kDirtyWords;}else sp.dirty=0;
+            sp.table=cursor;cursor+=tiles*2u;
+            sp.entries=cursor;sp.total=seg_entries[s];cursor+=sp.total*2u;
+            total+=sp.total;
+            unsigned run=0;for(unsigned tile=0;tile<tiles;++tile){const unsigned count=fill[std::size_t(s)*tiles+tile];words[sp.table+tile*2u]=run;words[sp.table+tile*2u+1u]=count;fill[std::size_t(s)*tiles+tile]=run;run+=count;}
+            if(run!=sp.total)throw std::runtime_error("GPU batch segment entry count mismatch");
+        }
+        // One segment covers the whole batch rectangle so dirty tiles between
+        // disjoint draw bounds are still expanded before the derived pass.
+        if(next.segments[0].total){
+            next.segments[0].left=batch_left;next.segments[0].top=batch_top;
+            next.segments[0].right=batch_right;next.segments[0].bottom=batch_bottom;
+        }
+        if(cursor>batch_end)throw std::runtime_error("GPU batch staging overflow");
+        for(const auto& entry:batch_entries){auto& pos=fill[std::size_t(entry.segment)*tiles+entry.tile];const auto at=next.segments[entry.segment].entries+2u*pos++;words[at]=entry.header;words[at+1]=entry.job;}
+        next.end=cursor;next.total=total;
+    }
     void prepare_batch_now(){
         static const bool submit_split=std::getenv("KON_SUBMIT_SPLIT")!=nullptr;
         auto mark=std::chrono::steady_clock::now();
         const auto stage=[&](unsigned n){if(!submit_split)return;const auto now=std::chrono::steady_clock::now();submit_split_ns[n]+=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now-mark).count());mark=now;};
         if(!batch_recording || prepared.ready)return;
-        const auto pool=batch_pools[batch_slot];const auto command=batch_commands[batch_slot];const auto fence=batch_fences[batch_slot];const unsigned q=batch_slot*6u;
+        const auto pool=batch_pools[batch_slot];const auto command=batch_commands[batch_slot];const auto fence=batch_fences[batch_slot];const unsigned q=batch_slot*query_stride();
         checked(vkResetCommandPool(device,pool,0),"Reset raster batch");checked(vkResetFences(device,1,&fence),"Reset raster batch fence");
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;checked(vkBeginCommandBuffer(command,&begin),"Begin raster batch");
         // All coherent staging writes finished before this submit; no mapped
         // byte changes while the GPU owns it.
         VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
         host.dstAccessMask=uma_shared?(VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT):VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,uma_shared?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&host,0,nullptr,0,nullptr);
-        if(raster_queries){vkCmdResetQueryPool(command,raster_queries,q,6);vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,raster_queries,q);}
-        // Stable counting sort of (tile, header, job) entries into the
-        // absolute 16x16 tile grid; each tile keeps original draw/job order.
-        auto* words=static_cast<std::uint32_t*>(mapped);
-        const unsigned rows=(batch_bottom+15)/16,tiles=rows*kBatchColumns,dirty=batch_cursor,table=dirty+kDirtyWords,entries=table+tiles*2;
-        auto& fill=bin_fill;fill.assign(tiles,0);for(const auto& entry:batch_entries)++fill[entry[0]];
-        unsigned total=0;for(unsigned tile=0;tile<tiles;++tile){words[table+tile*2]=total;words[table+tile*2+1]=fill[tile];const auto count=fill[tile];fill[tile]=total;total+=count;}
-        for(const auto& entry:batch_entries){const auto at=entries+2*fill[entry[0]]++;words[at]=entry[1];words[at+1]=entry[2];}
-        const auto end=entries+2*total;
-        prepared={true,false,pool,command,fence,q,tiles,dirty,table,entries,end,total,{}};stage(0);
+        if(graphics)host.dstAccessMask|=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT,uma_shared?VkPipelineStageFlags(graphics?VK_PIPELINE_STAGE_ALL_COMMANDS_BIT:VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT):VkPipelineStageFlags(VK_PIPELINE_STAGE_TRANSFER_BIT|(graphics?VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:0)),0,1,&host,0,nullptr,0,nullptr);
+        if(raster_queries){vkCmdResetQueryPool(command,raster_queries,q,query_stride());vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,raster_queries,q);}
+        Prepared next;next.ready=true;next.pool=pool;next.command=command;next.fence=fence;next.q=q;
+        // The hardware rasterizer needs no tiles; submit_batch makes them if
+        // this batch ends up in the compute path after all.
+        if(!graphics || !graphics->ready())bin_batch(next);
+        prepared=std::move(next);stage(0);
         // The enlarged-plane plan reads plane snapshots the batch in flight
         // updates when collected; it is made now only when that batch cannot
         // change them (the color part, when the color plane is another one).
@@ -702,9 +885,54 @@ struct NativeVulkanClear::Impl {
         if(!prepared.ready)prepare_batch_now();
         batch_recording=false;
         auto* words=static_cast<std::uint32_t*>(mapped);
-        const auto command=prepared.command;const auto fence=prepared.fence;const unsigned q=prepared.q,tiles=prepared.tiles,dirty=prepared.dirty,table=prepared.table,entries=prepared.entries,end=prepared.end,total=prepared.total;(void)prepared.pool;
-        HiresPlan hires;if(prepared.planned){hires=std::move(prepared.plan);plan_depth(hires);}else hires=plan_hires();prepared=Prepared{};stage(1);
-        if(std::getenv("KON_GPU_BATCH_TRACE"))std::cout<<"gpu_batch draws="<<batch_packets.size()<<" union="<<batch_left<<","<<batch_top<<"-"<<batch_right<<","<<batch_bottom<<" tiles="<<tiles<<" entries="<<total<<" table="<<table<<" end="<<end<<" capacity="<<capacity<<" color="<<batch_color<<"+"<<batch_colors<<" depth="<<batch_depth<<"+"<<batch_depths<<" start="<<batch_start<<'\n';
+        const auto command=prepared.command;const auto fence=prepared.fence;const unsigned q=prepared.q;(void)prepared.pool;
+        HiresPlan hires;if(prepared.planned){hires=std::move(prepared.plan);plan_depth(hires);}else hires=plan_hires();stage(1);
+        const unsigned n=scale,hires_bottom=hires.color>=0?std::min(batch_bottom,hires.rows):0;
+        // Only a derived batch leaves the original words untouched until
+        // the enlarged pass. Otherwise snapshot dirty rectangles before
+        // the 1x pass can blend into them or overwrite their depth.
+        static const bool exact_displayed=std::getenv("KON_EXACT_DISPLAYED")!=nullptr;
+        const bool derived=!exact_displayed && hires.color>=0 && batch_top<hires_bottom && batch_bottom<=hires_bottom && batch_right<=planes[unsigned(hires.color)].width;
+        if(graphics && graphics->scale()==scale && hires.color>=0){
+            const auto color=unsigned(hires.color),depth=unsigned(hires.depth);
+            // A plane given to another buffer, or never drawn, holds nothing.
+            if(!planes[color].valid)graphics->invalidate(color);
+            if(!planes[depth].valid)graphics->invalidate(depth);
+            const auto& cp=planes[color];const auto& dp=planes[depth];
+            const bool hardware=derived && graphics->ready() && cp.width<=NativeVulkanGraphics::kWidth && cp.rows<=NativeVulkanGraphics::kHeight && (!batch_depths || (dp.width<=NativeVulkanGraphics::kWidth && dp.width>=batch_right && dp.rows>=batch_bottom));
+            note_graphics(hardware,graphics->ready()?"bounds":graphics->rejection());
+            if(hardware){
+                NativeVulkanGraphics::Pass pass;pass.slot=batch_slot;pass.color=color;pass.depth=depth;pass.image=hires.image;
+                pass.has_depth=batch_depths!=0;pass.present=hires.image<kImages;
+                pass.width=cp.width;pass.rows=cp.rows;pass.depth_width=dp.width;pass.depth_rows=dp.rows;pass.stride=cp.stride;pass.zstride=dp.stride;
+                pass.rect={batch_left,batch_top,batch_right,batch_bottom};pass.color_rects=&hires.color_rects;pass.depth_rects=&hires.depth_rects;
+                pass.color_in_words=cp.valid;pass.depth_in_words=dp.valid;
+                static const bool edges=std::getenv("KON_NO_EDGE_AA")==nullptr;pass.edges=edges;
+#ifdef __ANDROID__
+                pass.rgba=true;
+#endif
+                prepared=Prepared{};
+                if(!uma_shared && !texture_uploads.empty()){
+                    // Textures new to the ring: a later compute batch expects them on the device.
+                    vkCmdCopyBuffer(command,buffer,raster_buffer,texture_uploads.size(),texture_uploads.data());
+                    VkMemoryBarrier uploaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};uploaded.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;uploaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+                    vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&uploaded,0,nullptr,0,nullptr);
+                }
+                texture_uploads.clear();texture_upload_tokens.clear();flight_mode_count=0;
+                const auto stamp=[&](unsigned at){if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,raster_queries,q+at);};
+                stamp(1);stamp(4);graphics->render(command,pass);stamp(5);graphics->output(command,pass);stamp(2);raster_dispatches+=2;
+                VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};readback.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;readback.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);stamp(3);
+                finish_submission(hires,command,fence,n*n);stage(3);
+                flight.touched=std::uint64_t(batch_right-batch_left)*(batch_bottom-batch_top);
+                return;
+            }
+            graphics->discard_uploads();
+            graphics->export_planes(command,batch_slot,color,depth,cp.stride,dp.stride);
+        }else if(graphics)graphics->discard_uploads();
+        if(!prepared.binned)bin_batch(prepared);
+        const unsigned tiles=prepared.tiles,end=prepared.end,total=prepared.total,seg_count=prepared.segment_count,jobs=prepared.jobs;const auto segs=prepared.segments;prepared=Prepared{};
+        if(std::getenv("KON_GPU_BATCH_TRACE")){std::cout<<"gpu_batch draws="<<batch_packets.size()<<" jobs="<<jobs<<" segments="<<seg_count<<" union="<<batch_left<<","<<batch_top<<"-"<<batch_right<<","<<batch_bottom<<" tiles="<<tiles<<" entries="<<total<<" end="<<end<<" capacity="<<capacity<<" color="<<batch_color<<"+"<<batch_colors<<" depth="<<batch_depth<<"+"<<batch_depths<<" start="<<batch_start<<" segs=";if(std::getenv("KON_SEGMENT_TRACE"))for(unsigned s=0;s<seg_count;++s){const auto& sp=segs[s];std::cout<<(s?",":"")<<sp.cls<<":"<<sp.total<<":"<<sp.left<<","<<sp.top<<"-"<<sp.right<<","<<sp.bottom;}std::cout<<'\n';}
         if(uma_shared){
             texture_uploads.clear();texture_upload_tokens.clear();
             if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,raster_queries,q+1);
@@ -719,19 +947,22 @@ struct NativeVulkanClear::Impl {
         }
         const bool use_fast=fast_raster || !precise_raster;
         vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,1,&raster_set,0,nullptr);
-        const unsigned n=scale,hires_bottom=hires.color>=0?std::min(batch_bottom,hires.rows):0;
         // The enlarged pass reads tiles the guest or the CPU changed
         // (cleared, usually: the whole screen every frame) from the original
         // words itself; only changes outside the batch are enlarged first.
-        std::memset(words+dirty,0,kDirtyWords*4u);
+        std::array<std::uint32_t,kDirtyWords> dirty_words{};
         {const unsigned zstride=batch_parameters[8]?batch_parameters[8]:batch_parameters[7];
-         words[dirty]=batch_color;words[dirty+1]=batch_parameters[7];words[dirty+2]=batch_depth;words[dirty+3]=zstride;}
+         dirty_words[0]=batch_color;dirty_words[1]=batch_parameters[7];dirty_words[2]=batch_depth;dirty_words[3]=zstride;}
         std::array<std::vector<std::array<unsigned,4>>,2> enlarge;
         if(hires.color>=0)for(unsigned kind=0;kind<2;++kind)for(const auto& r:(kind?hires.depth_rects:hires.color_rects)){
-            if(n>1 && r[0]>=batch_left && r[1]>=batch_top && r[2]<=batch_right && r[3]<=hires_bottom && r[0]%16==0 && r[1]%16==0 && r[2]%16==0 && (r[3]%16==0 || r[3]==hires_bottom)){
-                for(unsigned ty=r[1]/16;ty<(r[3]+15)/16;++ty)for(unsigned tx=r[0]/16;tx<(r[2]+15)/16;++tx){const unsigned tile=ty*kBatchColumns+tx;words[dirty+4+kind*kDirtyBits+tile/32]|=1u<<(tile%32);}
+            if(derived && n>1 && r[0]>=batch_left && r[1]>=batch_top && r[2]<=batch_right && r[3]<=hires_bottom && r[0]%16==0 && r[1]%16==0 && r[2]%16==0 && (r[3]%16==0 || r[3]==hires_bottom)){
+                for(unsigned ty=r[1]/16;ty<(r[3]+15)/16;++ty)for(unsigned tx=r[0]/16;tx<(r[2]+15)/16;++tx){const unsigned tile=ty*kBatchColumns+tx;dirty_words[4u+kind*kDirtyBits+tile/32u]|=1u<<(tile%32u);}
             }else enlarge[kind].push_back(r);
         }
+        // Only the first (full-batch) segment expands the original pixels that
+        // changed since the last batch. Later segments have no dirty block and
+        // read the enriched plane so they preserve what earlier segments drew.
+        if(seg_count)std::memcpy(words+segs[0].dirty,dirty_words.data(),kDirtyWords*4u);
         if(hires.color>=0 && (!enlarge[0].empty() || !enlarge[1].empty())){
             // Enlarge what changed outside batches before either pass shades.
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
@@ -747,44 +978,77 @@ struct NativeVulkanClear::Impl {
         // the enlarged result (one sample each) instead of shading them again:
         // at internal resolution the shown buffer's words are no longer exact
         // (KON_EXACT_DISPLAYED keeps the exact pass, for comparisons).
-        static const bool exact_displayed=std::getenv("KON_EXACT_DISPLAYED")!=nullptr;
-        const bool derived=!exact_displayed && hires.color>=0 && batch_top<hires_bottom && batch_bottom<=hires_bottom && batch_right<=planes[unsigned(hires.color)].width;
+        const unsigned stats_index=batch_packets.front().stats;
+        const auto order_barrier=[&]{
+            VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            order.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;order.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&order,0,nullptr,0,nullptr);
+            ++raster_barriers;
+        };
         if(!derived){
-            // One dispatch shades the whole batch: each pixel walks its tile's
-            // entries in original order, so no barrier separates the draws.
+            // Shade each draw-class segment in original order; consecutive
+            // segments share the color/depth planes and need memory barriers.
             if(use_fast){
                 vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_fast_pipeline(0));
-                const std::array<unsigned,12> push{0xFFFFFFFFu,table,entries,kBatchColumns,batch_packets.front().stats,batch_left,batch_top,batch_bottom,1u,batch_right,0u,0u};
-                vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());
-                vkCmdDispatch(command,(batch_right-(batch_left&~7u)+7u)/8u,(batch_bottom-(batch_top&~7u)+7u)/8u,1);
+                bool emitted=false;
+                for(unsigned s=0;s<seg_count;++s){
+                    const auto& sp=segs[s];
+                    if(sp.left>=sp.right || sp.top>=sp.bottom || !sp.total)continue;
+                    if(emitted)order_barrier();
+                    const std::array<unsigned,12> push{0xFFFFFFFFu,sp.table,sp.entries,kBatchColumns,stats_index,sp.left,sp.top,sp.bottom,1u,sp.right,0u,0u};
+                    vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());
+                    vkCmdDispatch(command,(sp.right-(sp.left&~7u)+7u)/8u,(sp.bottom-(sp.top&~7u)+7u)/8u,1);
+                    emitted=true;++raster_dispatches;
+                }
             }else{
                 vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_exact_pipeline(0));
-                const std::array<unsigned,12> push{0xFFFFFFFFu,table,entries,kBatchColumns,batch_packets.front().stats,batch_left,batch_top,batch_bottom,1u,0u,0u,0u};
+                const auto& sp=segs[0];
+                const std::array<unsigned,12> push{0xFFFFFFFFu,sp.table,sp.entries,kBatchColumns,stats_index,batch_left,batch_top,batch_bottom,1u,0u,0u,0u};
                 vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(push),push.data());
                 vkCmdDispatch(command,(batch_right-batch_left+7)/8,(batch_bottom-batch_top+7)/8,1);
+                ++raster_dispatches;
             }
-            ++raster_dispatches;
         }
+        if(!derived)order_barrier();
+        flight_mode_count=0;
         if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,raster_queries,q+4);
         if(hires.color>=0 && batch_top<hires_bottom){
             // The same entries again on the enlarged planes (writes disjoint
             // from the original pass, which keeps the statistics).
-            const std::array<unsigned,12> high{0xFFFFFFFFu,table,entries,kBatchColumns,derived?batch_packets.front().stats:0u,batch_left,batch_top,hires_bottom,n,plane_base(unsigned(hires.color)),plane_base(unsigned(hires.depth)),hires.rows*n};
-            vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(high),high.data());
-            // The shader starts its workgroups at multiples of 8 samples (at 4x,
-            // 16: each thread then owns 2x2 samples).
-            // 4x and 3x: 2x2-sample blocks (KON_SAMPLES_3X keeps per-sample shading at 3x).
             static const bool samples3=std::getenv("KON_SAMPLES_3X")!=nullptr;
             static const bool blocks2=std::getenv("KON_BLOCKS_2X")!=nullptr;
-            if(n==4 || (n==3 && !samples3) || (use_fast && n==2 && blocks2)){
-                const unsigned fast_mode=n==4?2u:(n==3?3u:5u);
-                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(fast_mode):ensure_raster_exact_pipeline(n==4?1:3));
-                vkCmdDispatch(command,(batch_right*n-((batch_left*n)&~15u)+15)/16,(hires_bottom*n-((batch_top*n)&~15u)+15)/16,1);
-            }else{
-                vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(1):ensure_raster_exact_pipeline(2));
-                vkCmdDispatch(command,(batch_right*n-((batch_left*n)&~7u)+7)/8,(hires_bottom*n-((batch_top*n)&~7u)+7)/8,1);
+            static const bool per_sample=std::getenv("KON_PER_SAMPLE")!=nullptr;
+            const bool blocks=!per_sample && (n==4 || (n==3 && !samples3) || (use_fast && n==2 && blocks2));
+            bool emitted=false;
+            for(unsigned s=0;s<seg_count;++s){
+                const auto& sp=segs[s];
+                const unsigned sb=std::min(sp.bottom,hires_bottom);
+                if(sp.left>=sp.right || sp.top>=sb || !sp.total)continue;
+                unsigned fast_mode=11u; // exact pipeline
+                if(use_fast){
+                    fast_mode=1u;
+                    if(blocks){
+                        fast_mode=n==4?(sp.cls==0?6u:(sp.cls==1?7u:(sp.cls==2?8u:(sp.cls==4?9u:(sp.cls==5?10u:2u))))):(n==3?3u:5u);
+                    }
+                    if(per_sample)fast_mode=1u;
+                    vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_fast_pipeline(fast_mode));
+                }else{
+                    vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_exact_pipeline(blocks?(n==4?1u:3u):2u));
+                }
+                if(emitted)order_barrier();
+                const std::array<unsigned,12> high{use_fast?(sp.right|(s==0?0u:0x80000000u)):0xFFFFFFFFu,sp.table,sp.entries,kBatchColumns,derived?stats_index:0u,sp.left,sp.top,sb,n,plane_base(unsigned(hires.color)),plane_base(unsigned(hires.depth)),hires.rows*n};
+                vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(high),high.data());
+                if(blocks){
+                    vkCmdDispatch(command,(sp.right*n-((sp.left*n)&~15u)+15)/16,(sb*n-((sp.top*n)&~15u)+15)/16,1);
+                }else{
+                    vkCmdDispatch(command,(sp.right*n-((sp.left*n)&~7u)+7)/8,(sb*n-((sp.top*n)&~7u)+7)/8,1);
+                }
+                if(profile_modes && raster_queries){
+                    vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,raster_queries,q+6+flight_mode_count);
+                    flight_modes[flight_mode_count++]=fast_mode;
+                }
+                emitted=true;++raster_dispatches;
             }
-            ++raster_dispatches;
         }
         if(derived){
             VkMemoryBarrier shaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};shaded.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;shaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
@@ -805,12 +1069,19 @@ struct NativeVulkanClear::Impl {
             const auto& plane=planes[unsigned(hires.color)];grow(0,0,plane.width,plane.rows);
         }
         if(present){
-            VkMemoryBarrier shaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};shaded.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;shaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&shaded,0,nullptr,0,nullptr);++raster_barriers;
+            if(!derived){
+                VkMemoryBarrier shaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};shaded.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;shaded.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&shaded,0,nullptr,0,nullptr);++raster_barriers;
+            }
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,use_fast?ensure_raster_fast_pipeline(4):ensure_raster_exact_pipeline(0));
             const auto& r=*present;
             static const unsigned edge_aa=std::getenv("KON_NO_EDGE_AA")?0u:1u;
-            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),hires.image*kPlaneWords,batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,0u,0u};
+#ifdef __ANDROID__
+            constexpr unsigned output_rgba=1u;
+#else
+            constexpr unsigned output_rgba=0u;
+#endif
+            const std::array<unsigned,12> convert{0xFFFFFFFDu,plane_base(unsigned(hires.color)),hires.image*kPlaneWords,batch_parameters[7]*n,batch_parameters[9],r[0]*n,r[1]*n,r[2]*n,r[3]*n,edge_aa,output_rgba,0u};
             vkCmdPushConstants(command,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(convert),convert.data());
             vkCmdDispatch(command,((r[2]-r[0])*n+7)/8,((r[3]-r[1])*n+7)/8,1);++raster_dispatches;
         }
@@ -830,18 +1101,33 @@ struct NativeVulkanClear::Impl {
             vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
             if(raster_queries)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,raster_queries,q+3);
         }
-        checked(vkEndCommandBuffer(command),"Finish raster batch");stage(2);
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;checked(vkQueueSubmit(queue,1,&submit,fence),"Submit raster batch");batch_inflight=true;stage(3);
+        stage(2);finish_submission(hires,command,fence,derived?n*n:1u);stage(3);
         if(submit_split && ++submit_split_batches%500==0){std::cout<<"submit_split batches=500 bin_us="<<submit_split_ns[0]/500000<<" plan_hires_us="<<submit_split_ns[1]/500000<<" record_us="<<submit_split_ns[2]/500000<<" queue_submit_us="<<submit_split_ns[3]/500000<<" plan_wait_us="<<plan_split_ns[0]/500000<<" sync_color_us="<<plan_split_ns[1]/500000<<" sync_depth_us="<<plan_split_ns[2]/500000<<" rects_per_batch="<<plan_split_ns[3]/500<<std::endl;submit_split_ns={};plan_split_ns={};}
+    }
+    void finish_submission(const HiresPlan& hires,VkCommandBuffer command,VkFence fence,unsigned samples){
+        checked(vkEndCommandBuffer(command),"Finish raster batch");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;checked(vkQueueSubmit(queue,1,&submit,fence),"Submit raster batch");batch_inflight=true;
         flight.generation=recording_generation;flight.slot=batch_slot;flight.color=batch_color;flight.depth=batch_depth;flight.colors=batch_colors;flight.depths=batch_depths;flight.packets.swap(batch_packets);flight.parameters=batch_parameters;
-        flight.color_plane=hires.color;flight.depth_plane=hires.depth;flight.image=hires.image;flight.samples=derived?n*n:1u;
+        flight.color_plane=hires.color;flight.depth_plane=hires.depth;flight.image=hires.image;flight.samples=samples;flight.scale=scale;flight.touched=0;
     }
     NativeGpuRasterBatch collect_batch(){
         NativeGpuRasterBatch result;if(!batch_inflight)return result;
         batch_inflight=false;checked(vkWaitForFences(device,1,&batch_fences[flight.slot],VK_TRUE,5000000000ull),"Wait raster batch");
-        if(raster_queries){std::array<std::uint64_t,6> v{};checked(vkGetQueryPoolResults(device,raster_queries,flight.slot*6u,6,sizeof(v),v.data(),sizeof(std::uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT),"Read raster batch timestamps");
+        if(raster_queries){std::array<std::uint64_t,6+kMaxSegments> v{};checked(vkGetQueryPoolResults(device,raster_queries,flight.slot*query_stride(),6+flight_mode_count,sizeof(v),v.data(),sizeof(std::uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT),"Read raster batch timestamps");
             const auto wrap=timestamp_bits==64?~std::uint64_t{}:((std::uint64_t{1}<<timestamp_bits)-1u);const auto ns=[&](unsigned a,unsigned b){return static_cast<std::uint64_t>(double((v[b]-v[a])&wrap)*timestamp_period);};
             raster_upload_ns+=ns(0,1);raster_shade_ns+=ns(1,2);raster_readback_ns+=ns(2,3);
+            if(profile_modes){
+                for(unsigned i=0;i<flight_mode_count;++i){
+                    const unsigned mode=flight_modes[i];
+                    mode_ns[mode]+=ns(i?5+i:4,6+i);
+                    ++mode_calls[mode];
+                }
+                if(++mode_batches==120){
+                    for(unsigned m=0;m<mode_ns.size();++m)if(mode_calls[m])
+                        std::cout<<"gpu_mode batches=120 mode="<<m<<" calls="<<mode_calls[m]<<" total_us="<<mode_ns[m]/1000<<'\n';
+                    mode_ns={};mode_calls={};mode_batches=0;
+                }
+            }
             // Diagnostic (KON_GPU_SPLIT): original, enlarged and conversion passes.
             static const bool split=std::getenv("KON_GPU_SPLIT")!=nullptr;
             if(split){split_ns[0]+=ns(1,4);split_ns[1]+=ns(4,5);split_ns[2]+=ns(5,2);
@@ -859,7 +1145,11 @@ struct NativeVulkanClear::Impl {
             result.stats.covered+=count(0)/flight.samples;result.stats.alpha+=count(1)/flight.samples;result.stats.depth+=count(2)/flight.samples;result.stats.drawn+=count(3)/flight.samples;
         }
         result.color_words={words+flight.color,flight.colors};result.depth_words={words+flight.depth,flight.depths};result.parameters=flight.parameters;result.draws=flight.packets.size();
-        // The enlarged planes now match these original words.
+        // Hardware batches do not count samples: report the area they covered.
+        result.stats.covered+=flight.touched;result.stats.drawn+=flight.touched;
+        // The enlarged planes now match these original words, unless the
+        // internal scale changed while the batch was in flight.
+        if(flight.scale!=scale)flight.color_plane=flight.depth_plane=-1;
         if(flight.color_plane>=0){auto& plane=planes[unsigned(flight.color_plane)];plane.snapshot.assign(words+flight.color,words+flight.color+flight.colors);plane.valid=true;plane.shown=flight.image;}
         if(flight.depth_plane>=0 && flight.depths){auto& plane=planes[unsigned(flight.depth_plane)];plane.snapshot.assign(words+flight.depth,words+flight.depth+flight.depths);plane.valid=true;}
         flight.color_plane=flight.depth_plane=-1;
@@ -881,13 +1171,26 @@ struct NativeVulkanClear::Impl {
         if(colors.size()<color_need || ((p[11]&8) && (!p[8] || right>p[8] || depths.size()<std::size_t(bottom-1)*p[8]+right)))throw std::runtime_error("Vulkan raster output exceeds storage");
         if((p[11]&1) && (!p[18] || !p[19] || p[18]>512 || p[19]>512 || texture.size()!=std::size_t(p[18])*p[19]))throw std::runtime_error("Vulkan raster texture range mismatch");
         const bool prevalidated=encoded.size()==jobs.size()*kFixedJobWords;
-        if(!prevalidated)for(const auto& job:jobs)validate_raster_job(job,(p[11]&1)!=0,left,top,right,bottom);
+        const bool deferred=batch_active && graphics && graphics->scale()==scale; // validated by the hardware path or materialize_deferred
+        if(!prevalidated && !deferred)for(const auto& job:jobs)validate_raster_job(job,(p[11]&1)!=0,left,top,right,bottom);
         // A batch shades through its global tile table: per-draw bins unused.
         if(batch_active){static const std::vector<unsigned> none;
+            // Cache hits of a draw that fails capacity validation must not keep
+            // the current generation: the draw is not in this batch.
+            struct HitsGuard {Impl& impl;bool committed=false;~HitsGuard(){if(!committed)impl.rollback_texture_uses();else impl.texture_uses.clear();}} guard{*this};
+            texture_uses.clear();
             // Enlarged texture for the internal-resolution pass (texture cache ring; skipped when it cannot fit now).
             unsigned hires_offset=0;
             if((p[11]&1) && hires_factor && hires.size()==std::size_t(p[18])*p[19]*hires_factor*hires_factor)hires_offset=cached_texture(hires,hires_key);
-            return record_raster(colors,depths,texture,jobs,input,none,none,0,prevalidated?encoded:std::span<const std::uint32_t>{},hires_offset,hires_offset?hires_factor:0u);}
+            const auto stats=record_raster(colors,depths,texture,jobs,input,none,none,0,prevalidated?encoded:std::span<const std::uint32_t>{},hires_offset,hires_offset?hires_factor:0u);
+            guard.committed=true;
+            if(graphics && graphics->scale()==scale){
+                if(!displayed(input[28]))graphics->reject("offscreen");
+                // Otherwise the base texture, as staged by record_raster.
+                else if(hires_offset)graphics->append(input,jobs,hires_offset,hires_factor,hires_key,true);
+                else graphics->append(input,jobs,static_cast<const std::uint32_t*>(mapped)[batch_packets.back().header+2],1,input[30],false);
+            }
+            return stats;}
         // Counting sort into reused flat arrays: no per-tile heap allocation,
         // and each tile keeps ascending (original) job order.
         const auto tx=(right-left+15)/16,ty=(bottom-top+15)/16;auto& fill=bin_fill;fill.assign(std::size_t(tx)*ty,0);
@@ -1013,6 +1316,7 @@ std::array<std::uint64_t,6> NativeVulkanClear::profile()const{return {impl_->ras
 NativeGpuRasterBatch NativeVulkanClear::collect_batch(){return impl_->collect_batch();}
 bool NativeVulkanClear::batch_ready(){return !impl_->batch_inflight || impl_->vkGetFenceStatus(impl_->device,impl_->batch_fences[impl_->flight.slot])==VK_SUCCESS;}
 void NativeVulkanClear::set_encoded_jobs(std::span<const std::uint32_t> words){impl_->encoded_jobs=words;}
+bool NativeVulkanClear::wants_encoded_jobs()const{return !impl_->hardware_draws.load(std::memory_order_relaxed);}
 void NativeVulkanClear::set_pipeline_cache_path(const std::filesystem::path& path){vk_pipeline_cache_file()=path;}
 void NativeVulkanClear::set_fast_raster(bool enabled){impl_->fast_raster=enabled || !impl_->precise_raster;}
 bool NativeVulkanClear::fast_raster()const{return impl_->fast_raster;}
@@ -1030,11 +1334,17 @@ void NativeVulkanClear::note_display_address(std::uint32_t address){
     if(!address || d[0].load(std::memory_order_relaxed)==address || d[1].load(std::memory_order_relaxed)==address)return;
     d[impl_->display_next.fetch_add(1,std::memory_order_relaxed)&1u].store(address,std::memory_order_relaxed);
 }
-NativeHiresView NativeVulkanClear::hires_view(std::uint32_t address){
-    address&=0x1FFFFFF0u;if(impl_->scale<2)return {};
+NativeHiresView NativeVulkanClear::hires_view(std::uint32_t address,unsigned stride){
+    address&=0x1FFFFFF0u;if(impl_->scale<2 || !stride)return {};
     for(unsigned n=0;n<Impl::kPlanes;++n){const auto& plane=impl_->planes[n];
-        if(plane.key==address && plane.valid && plane.rows && plane.shown<Impl::kImages)
-            return {static_cast<const std::uint32_t*>(impl_->mapped)+Impl::kBgraBase+plane.shown*Impl::kPlaneWords,plane.snapshot,impl_->scale,plane.stride,plane.width,plane.rows,&impl_->plane_readers[plane.shown]};}
+        if(plane.key==address && plane.stride==stride && plane.valid && plane.rows && plane.shown<Impl::kImages)
+            return {static_cast<const std::uint32_t*>(impl_->mapped)+Impl::kBgraBase+plane.shown*Impl::kPlaneWords,plane.snapshot,impl_->scale,plane.stride,plane.width,plane.rows,&impl_->plane_readers[plane.shown],
+#ifdef __ANDROID__
+                    true
+#else
+                    false
+#endif
+            };}
     return {};
 }
 NativeGpuRasterStats NativeVulkanClear::raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,const std::array<std::uint32_t,32>& parameters){return impl_->raster(colors,depths,texture,jobs,parameters);}

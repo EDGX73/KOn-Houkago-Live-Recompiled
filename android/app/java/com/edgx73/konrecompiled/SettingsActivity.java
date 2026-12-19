@@ -192,11 +192,11 @@ public final class SettingsActivity extends Activity {
             setGroupEnabled(scales, !"cpu".equals(currentRenderer));
             Glass.panel(root,8,10).addView(scales);
             adaptiveScale = new CheckBox(this);
-            adaptiveScale.setText("Resolución adaptable");
-            adaptiveScale.setChecked(booleanSetting("adaptive_scale", true));
+            adaptiveScale.setText(R.string.settings_adaptive_scale);
+            adaptiveScale.setChecked(booleanSetting("adaptive_scale", false));
             adaptiveScale.setEnabled(!"cpu".equals(currentRenderer));
             root.addView(adaptiveScale);
-            addText(root, "Baja la resolución si caen los FPS y vuelve a subirla cuando se estabilizan. El valor elegido es el máximo.", 14, COLOR_MUTED);
+            addText(root, getString(R.string.settings_adaptive_scale_note), 14, COLOR_MUTED);
             rendererGroup.setOnCheckedChangeListener((group, checkedId) -> {
                 final Object tag = checkedTag(rendererGroup);
                 setGroupEnabled(scales, !"cpu".equals(tag));

@@ -43,6 +43,37 @@ public:
         // error on the PSP: its primitives are dropped (see finite()).
         return clip;
     }
+    // The matrices of one draw, converted once for all its vertices. Same
+    // operations and order as skin() and transform(), four rows at a time.
+    class DrawTransform {
+    public:
+        DrawTransform(const GeState& state,unsigned bones):world_(affine_matrix(state.world.data())),view_(affine_matrix(state.view.data())){
+            if(bones>bones_.size())throw std::runtime_error("Too many GE bone weights");
+            for(unsigned n=0;n<bones;++n)bones_[n]=affine_matrix(state.bones.data()+n*12u);
+            for(unsigned column=0;column<4;++column)for(unsigned row=0;row<4;++row)projection_[column][row]=state.projection[column*4+row];
+        }
+        std::array<double,4> skin(const std::array<double,4>& position,std::span<const double> weights)const{
+            std::array<double,4> result{};
+            for(unsigned n=0;n<weights.size();++n){
+                if(!std::isfinite(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
+                const auto transformed=multiply(bones_[n],position);
+                for(unsigned axis=0;axis<4;++axis)result[axis]+=transformed[axis]*weights[n];
+            }
+            return result;
+        }
+        std::array<double,4> transform(const std::array<double,4>& position)const{return multiply(projection_,multiply(view_,multiply(world_,position)));}
+    private:
+        using Matrix=std::array<std::array<double,4>,4>; // columns
+        static Matrix affine_matrix(const float* m){
+            Matrix out{};for(unsigned column=0;column<4;++column)for(unsigned row=0;row<3;++row)out[column][row]=m[column*3+row];return out;
+        }
+        static std::array<double,4> multiply(const Matrix& m,const std::array<double,4>& p){
+            std::array<double,4> result;
+            for(unsigned row=0;row<4;++row)result[row]=m[0][row]*p[0]+m[1][row]*p[1]+m[2][row]*p[2]+m[3][row];
+            return result;
+        }
+        std::array<Matrix,8> bones_;Matrix world_,view_,projection_;
+    };
     static bool finite(const std::array<double,4>& clip){return std::isfinite(clip[0]) && std::isfinite(clip[1]) && std::isfinite(clip[2]) && std::isfinite(clip[3]);}
     static std::array<double,3> skin(const GeState& state,const std::array<double,3>& position,std::span<const double> weights){
         if(weights.size()>8)throw std::runtime_error("Too many GE bone weights");

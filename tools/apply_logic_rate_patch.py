@@ -149,7 +149,8 @@ FRAME_TIMERS=[
     ('0037','088982CC',130,-1),('0040','088A5F64',16,-1),('0037','0889845C',74,-1),
     ('0089','0896BB4C',56,-1),('0090','0896CD08',104,-1),('0009','08828F68',16,+1),
     ('0026','0886C280',64,-1),('0026','0886C2D0',64,-1),('0024','08864048',200,-1),
-    ('0024','08866770',80,-1),
+    ('0024','08866770',80,-1),('0090','0896CBF8',104,-1),
+    ('0004','08814948',140,-1),('0008','088267C4',220,-1),
 ]
 # Revert the 2D double-buffer swap if an already-patched corpus still has the old timer patch.
 def revert_2d_buffer_swap(text):
@@ -245,6 +246,10 @@ def patch_gates(addresses):
 # exactly 1 at 30 FPS).
 SCALED_STEPS=[
     ('0060','L_088F4254','    ctx.fpr[12] = ctx.fpr[12] + ctx.fpr[13];','ctx.fpr[13]'),  # motion crossfade weight += rate
+    ('0060','L_088F44A8','    ctx.fpr[12] = ctx.fpr[12] + ctx.fpr[13];','ctx.fpr[13]'),  # material animation frame += speed
+    # Fader (0x088F246C, ~70 callers: screen fades to white/black and back).  Its step
+    # uses the 1/ticks set once by a static constructor, so it is per 30 FPS frame.
+    ('0059','L_088F25E8','    ctx.fpr[13] = ctx.fpr[13] + ctx.fpr[16];','ctx.fpr[16]'),
 ]
 SCALE_MARK='// PC FPS patch: step per 30 FPS frame'
 def patch_scaled(entries):
@@ -280,6 +285,8 @@ COUNTDOWNS=[
     ('0039','L_088A0764','    ctx.set_gpr(4, ctx.gpr[4] + static_cast<std::uint32_t>(-1));','    ctx.set_gpr(4, ctx.gpr[4] - kon_logic_step30);'),
     # Story scene element (0x088AFEA0): [+12] waits down to 0.
     ('0043','L_088B1970','    ctx.set_gpr(4, ctx.gpr[4] + static_cast<std::uint32_t>(-1));','    ctx.set_gpr(4, ctx.gpr[4] - kon_logic_step30);'),
+    # "Tension Up!"/"Down" song card (0x0881790C): [+16] holds it 52/12 frames.
+    ('0004','L_0881797C','    ctx.set_gpr(4, ctx.gpr[4] + static_cast<std::uint32_t>(-1));','    ctx.set_gpr(4, ctx.gpr[4] - kon_logic_step30);'),
 ]
 def patch_countdowns(entries):
     def change(text):

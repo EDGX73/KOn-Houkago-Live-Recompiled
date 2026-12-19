@@ -345,6 +345,8 @@ const vector<TimerSite> FRAME_TIMERS = {
     {"0009", "08828F68", 16, 1},    {"0026", "0886C280", 64, -1},
     {"0026", "0886C2D0", 64, -1},   {"0024", "08864048", 200, -1},
     {"0024", "08866770", 80, -1},
+    {"0090", "0896CBF8", 104, -1},
+    {"0004", "08814948", 140, -1},   {"0008", "088267C4", 220, -1},
 };
 string revert_2d_buffer_swap(const string &text) {
     return replace_all(
@@ -597,6 +599,9 @@ const vector<CountdownSite> COUNTDOWNS = {
     {"0043", "L_088B1970",
      "    ctx.set_gpr(4, ctx.gpr[4] + static_cast<std::uint32_t>(-1));",
      "    ctx.set_gpr(4, ctx.gpr[4] - kon_logic_step30);"},
+    {"0004", "L_0881797C",
+     "    ctx.set_gpr(4, ctx.gpr[4] + static_cast<std::uint32_t>(-1));",
+     "    ctx.set_gpr(4, ctx.gpr[4] - kon_logic_step30);"},
 };
 const string COUNTDOWN_MARK =
     "// PC FPS patch: countdown in 30 FPS frames";
@@ -635,6 +640,10 @@ struct ScaledSite {
 const vector<ScaledSite> SCALED_STEPS = {
     {"0060", "L_088F4254",
      "    ctx.fpr[12] = ctx.fpr[12] + ctx.fpr[13];", "ctx.fpr[13]"},
+    {"0060", "L_088F44A8",
+     "    ctx.fpr[12] = ctx.fpr[12] + ctx.fpr[13];", "ctx.fpr[13]"},
+    {"0059", "L_088F25E8",
+     "    ctx.fpr[13] = ctx.fpr[13] + ctx.fpr[16];", "ctx.fpr[16]"},
 };
 const string SCALE_MARK = "// PC FPS patch: step per 30 FPS frame";
 

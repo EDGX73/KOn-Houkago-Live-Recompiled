@@ -59,6 +59,12 @@ int main(){try{
     check(!controls.available(),"Old samples were replayed");controls.set_mode(0);controls.update(55555);controls.read(memory,out,1);
     check(memory.load8(out+8)==128 && memory.load8(out+9)==128,"Digital mode retained analog movement");
     controls.update(11111ull*1000);check(controls.read(memory,out,64)==63,"Unread sampling ring did not stay bounded");
+    kon::NativeControls framed([&]{return input;});framed.set_frame_interval(8333);framed.set_cycle(0,0);
+    framed.align_sample(5000);framed.update(4999);check(!framed.available(),"Frame sample arrived before its frame");
+    framed.update(5000);check(framed.read(memory,out,8)==1,"The frame had to wait for its sample");
+    framed.align_sample(13000);framed.update(13000);check(framed.read(memory,out,8)==1 && framed.next_sample()==21333,"Samples did not follow the frame timeline");
+    framed.align_sample(30000);check(framed.next_sample()==21333,"A late frame postponed its sample");
+    framed.align_sample(12000);check(framed.next_sample()==13001,"Sample times went back");
     kon::ControlReplay anchored;anchored.events={{0,{0,128,128}},{1000,{0x2000,128,128}},{2000,{0,128,128}}};
     check(!anchored.at_relative(9999,10000).buttons && !anchored.at_relative(10000,10000).buttons && !anchored.at_relative(10999,10000).buttons && anchored.at_relative(11000,10000).buttons==0x2000 && !anchored.at_relative(12000,10000).buttons,"Audio-relative input underflowed, ran early, lost its first edge or its release");
     std::cout<<"PASS: actual sampling deadlines, newest unread samples, PSP layout, analog mode and bounded history\n";return 0;

@@ -12,6 +12,12 @@ SPEC.loader.exec_module(apk)
 
 
 class AndroidBuildTest(unittest.TestCase):
+    def test_android_release_code_matches_header(self):
+        _, major, minor, patch_number = apk.read_version_header()
+        self.assertLess(minor, 100)
+        self.assertLess(patch_number, 100)
+        self.assertEqual(apk.DEFAULT_VERSION_CODE, major * 10000 + minor * 100 + patch_number)
+
     def test_build_inputs(self):
         self.assertEqual(apk.parse_abis(" arm64-v8a , x86_64 "), apk.DEFAULT_ABIS)
         for invalid in ("", " , ", "arm64-v8a,arm64-v8a", "mips"):

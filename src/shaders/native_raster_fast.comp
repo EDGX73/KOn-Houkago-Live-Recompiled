@@ -247,7 +247,7 @@ float fedge(ivec2 a,ivec2 b,ivec2 p){
 
 shared uvec2 culledEntries[64];
 shared uint keptMask[2];
-shared uvec4 reduced[64];
+shared uint statSums[272];
 
 // ---------------------------------------------------------------------------
 // Mode 0: Fast 1x Batch (workgroup-culled 8x8 inside one 16x16 tile, lean VGPRs)
@@ -287,7 +287,7 @@ uvec4 shadeBatchFast1x(uvec2 gid,uvec2 lid){
         }
         barrier();
         uint low=keptMask[0],high=keptMask[1];
-        if((low|high)==0u){barrier();continue;}
+        if((low|high)==0u){if(chunk+64u<count)barrier();continue;}
         if(entry.x!=0xFFFFFFFFu){
             uint pos=lane<32u?bitCount(low&((1u<<lane)-1u)):bitCount(low)+bitCount(high&((1u<<(lane-32u))-1u));
             culledEntries[pos]=entry;
@@ -361,7 +361,7 @@ uvec4 shadeBatchFast1x(uvec2 gid,uvec2 lid){
                 counts.w++;
             }
         }
-        barrier();
+        if(chunk+64u<count)barrier();
     }
     if(inside){
         if(loaded)w0[ds.cbase+pixel]=color;
@@ -375,6 +375,7 @@ uvec4 shadeBatchFast1x(uvec2 gid,uvec2 lid){
 // ---------------------------------------------------------------------------
 bool tileColorDirty=false,tileDepthDirty=false;uint dirtyBase=0u;
 void readDirtyTiles(uint sx,uint sy){
+    if((pc.a.x&0x80000000u)!=0u){dirtyBase=0u;tileColorDirty=false;tileDepthDirty=false;return;}
     dirtyBase=pc.a.y-(4u+2u*(pc.a.w*64u/32u));
     uint tile=(sy/16u)*pc.a.w+sx/16u;
     tileColorDirty=((w0[dirtyBase+4u+tile/32u]>>(tile%32u))&1u)!=0u;
@@ -393,7 +394,7 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
     uint gx=x0+(gid.x&~7u),gy=y0+(gid.y&~7u);
     uint ox0=gx/N,oy0=gy/N,ox1=(gx+7u)/N,oy1=(gy+7u)/N;
     uint sx=x/N,sy=y/N;
-    bool inside=sy<pc.b.w&&y<pc.c.w&&sx>=pc.b.y;
+    bool inside=sy<pc.b.w&&y<pc.c.w&&sy>=pc.b.z&&sx>=pc.b.y&&sx<(pc.a.x&0x7FFFFFFFu);
     readDirtyTiles(sx,sy);
     uint first=0u,count=0u;
     if(oy0<pc.b.w&&gy<pc.c.w){
@@ -424,7 +425,7 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
         }
         barrier();
         uint low=keptMask[0],high=keptMask[1];
-        if((low|high)==0u){barrier();continue;}
+        if((low|high)==0u){if(chunk+64u<count)barrier();continue;}
         if(entry.x!=0xFFFFFFFFu){
             uint pos=lane<32u?bitCount(low&((1u<<lane)-1u)):bitCount(low)+bitCount(high&((1u<<(lane-32u))-1u));
             culledEntries[pos]=entry;
@@ -499,7 +500,7 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
                 counts.w++;
             }
         }
-        barrier();
+        if(chunk+64u<count)barrier();
     }
     if(inside){
         if(loaded)wPlaneStore(pc.c.y+pixel,color);
@@ -511,7 +512,8 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
 }
 
 // ---------------------------------------------------------------------------
-// Modes 2 (N=4) & 3 (N=3): Fast Hires 2x2-Block
+// Modes 2 (N=4), 3 (N=3) & 5 (N=2): Fast Hires 2x2-Block
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
     uint x0=(pc.b.y*N)&~15u,y0=(pc.b.z*N)&~15u;
@@ -520,7 +522,7 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
     uint ox0=gx/N,oy0=gy/N,ox1=(gx+15u)/N,oy1=(gy+15u)/N;
     uint sx=bx/N,sy=by/N;
     uint insideMask=0u;
-    for(uint s=0u;s<4u;++s){uint x=bx+(s&1u),y=by+(s>>1u);if(y/N<pc.b.w&&y<pc.c.w&&x/N>=pc.b.y)insideMask|=1u<<s;}
+    for(uint s=0u;s<4u;++s){uint x=bx+(s&1u),y=by+(s>>1u);if(y/N<pc.b.w&&y<pc.c.w&&y/N>=pc.b.z&&x/N>=pc.b.y&&x/N<(pc.a.x&0x7FFFFFFFu))insideMask|=1u<<s;}
     bool inside=insideMask!=0u;
     readDirtyTiles(sx,sy);
     uint first=0u,count=0u;
@@ -661,12 +663,12 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                     if(hiBlock){
                         float invD=(ds.rFlags&2u)!=0u?(1.0/256.0):(1.0/((float(int(w0[j+46u]))*sa+float(int(w0[j+47u]))*sb+float(int(w0[j+48u]))*sc2)*256.0));
                         source=combineTex(base,sampleTexHi((u0*sa+u1*sb+u2*sc2)*invD*(1.0/16.0),(v0*sa+v1*sb+v2*sc2)*invD*(1.0/16.0),(flags&1u)!=0u,ds.hiReg,ds.tw,ds.th,ds.texWrap),ds.texMode,ds.texEnv);
-                        if((ds.rFlags&64u)!=0u&&!compareValue(ds.alphaReg,(source>>24u)&((ds.alphaReg>>16u)&255u),(ds.alphaReg>>8u)&255u)){counts.y++;continue;}
                         cached=false;
+                        if((ds.rFlags&64u)!=0u&&!compareValue(ds.alphaReg,(source>>24u)&((ds.alphaReg>>16u)&255u),(ds.alphaReg>>8u)&255u)){counts.y++;continue;}
                     }
-                    uint z;
+                    uint z=0u;
                     if((ds.rFlags&32u)!=0u){z=zvals[s];}
-                    else{
+                    else if((ds.rFlags&24u)!=0u){
                         z=(flags&4u)!=0u?w0[j+13u]:uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
                         if((ds.rFlags&8u)!=0u&&!compareValue(ds.depthReg,z,zold[s])){counts.z++;continue;}
                     }
@@ -681,7 +683,7 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
                 }
             }
         }
-        barrier();
+        if(chunk+64u<count)barrier();
     }
     if(inside&&draw!=~0u){
         uint strideN=ds.stride*N,zstrideN=ds.zstride*N;
@@ -692,6 +694,588 @@ uvec4 shadeBatchBlocksFast(uvec2 gid,uvec2 lid,uint N){
         uint cs=w0[dirtyBase+1u]*N,zs=w0[dirtyBase+3u]*N,cp=pc.c.y+by*cs+bx,zp=pc.c.z+by*zs+bx;
         if(tileColorDirty&&!loaded)for(uint s=0u;s<4u;++s)if(((insideMask>>s)&1u)!=0u)wPlaneStore(cp+(s>>1u)*cs+(s&1u),nativeColorAt((bx+(s&1u))/N,(by+(s>>1u))/N));
         if(tileDepthDirty&&!zdirty)for(uint s=0u;s<4u;++s)if(((insideMask>>s)&1u)!=0u)wPlaneStore(zp+(s>>1u)*zs+(s&1u),nativeDepthAt((bx+(s&1u))/N,(by+(s>>1u))/N));
+    }
+    return counts;
+}
+
+// ---------------------------------------------------------------------------
+// Optimized 4x block kernels for modes 6/7/8/9/10.
+// Preconditions enforced by classify_raster():
+//   classes 0, 1, 2, 4 and 5 require in[26] != 0 (enlarged / supplied texture);
+//   otherwise the draw falls back to class 3 (generic mode 2).
+// The arithmetic of every surviving operation keeps the original order.
+// ---------------------------------------------------------------------------
+uint combine100(uint c,uint t){
+    uvec4 a=unpackRGBA(c),b=unpackRGBA(t);
+    uvec4 v=((a+1u)*b)>>8u;
+    return v.x|(v.y<<8u)|(v.z<<16u)|(v.w<<24u);
+}
+
+uint pack565(uint c){
+    return ((c>>3u)&31u)|(((c>>10u)&63u)<<5u)|(((c>>19u)&31u)<<11u);
+}
+
+// Exact replacement for packColor(blendColor(src,decodeColor(dst,0),0x32,0,0),0)
+// for 0 < src alpha < 255. dst is the packed 565 plane word. Alpha 255 and 0
+// are handled by the callers.
+uint blend565(uint source,uint old){
+    ivec3 s=ivec3(unpackRGB(source)),v=ivec3(unpackRGB(decodeColor(old,0u)));
+    int sa=int(source>>24u);
+    ivec3 value=(((s*2+1)*(sa*2+1))>>10)+(((v*2+1)*((255-sa)*2+1))>>10);
+    uvec3 r=uvec3(min(value,ivec3(255)));
+    return pack565(r.x|(r.y<<8u)|(r.z<<16u));
+}
+
+// blend 0xA2 with destination factor fixB (RGB ignored alpha).
+uint blendA2NoDest(uint source){
+    ivec3 s=ivec3(unpackRGB(source));
+    int sa=int(source>>24u);
+    ivec3 value=((s*2+1)*(sa*2+1))>>10;
+    uvec3 r=uvec3(clamp(value,0,255));
+    return pack565(r.x|(r.y<<8u)|(r.z<<16u));
+}
+uint blendA2Full(uint source,uint old,uint fixB){
+    ivec3 s=ivec3(unpackRGB(source)),v=ivec3(unpackRGB(decodeColor(old,0u))),fb=ivec3(unpackRGB(fixB));
+    int sa=int(source>>24u);
+    ivec3 value=(((s*2+1)*(sa*2+1))>>10)+(((v*2+1)*(fb*2+1))>>10);
+    uvec3 r=uvec3(clamp(value,0,255));
+    return pack565(r.x|(r.y<<8u)|(r.z<<16u));
+}
+
+bool comparePre(uint f,uint a,uint b){
+    return f==0u?false:f==1u?true:f==2u?a==b:f==3u?a!=b:f==4u?a<b:f==5u?a<=b:f==6u?a>b:a>=b;
+}
+
+// bit0 = alpha test can never pass, bit1 = alpha test always passes.
+// Conservative over a in [0,255&mask] when b is fixed to ref.
+uint alphaStatic(uint f,uint mask,uint ref){
+    uint r=0u;
+    if(f==0u)r|=1u;
+    else if(f==1u)r|=2u;
+    else if(f==2u){if(mask==0u&&ref==0u)r|=2u;if(ref>mask)r|=1u;}
+    else if(f==3u){if(ref>mask)r|=2u;if(mask==0u&&ref==0u)r|=1u;}
+    else if(f==4u){if(mask<ref)r|=2u;if(ref==0u)r|=1u;}
+    else if(f==5u){if(mask<=ref)r|=2u;}
+    else if(f==6u){if(mask<=ref)r|=1u;}
+    else {if(ref==0u)r|=2u;if(mask<ref)r|=1u;}
+    return r;
+}
+
+// sampleTexHi with draw-invariant terms (S, fS, tw, th, base, cu, cv)
+// evaluated when the draw header changes. Same operations and rounding.
+uint sampleTexHiPre(float u,float v,bool linear,uint base,int tw,int th,float fS,bool cu,bool cv){
+    if(!linear){
+        int ix=int(floor(u*fS)),iy=int(floor(v*fS));
+        ix=cu?clamp(ix,0,tw-1):(ix&(tw-1));
+        iy=cv?clamp(iy,0,th-1):(iy&(th-1));
+        return wTex(base+uint(iy)*uint(tw)+uint(ix));
+    }
+    float x=u*fS-0.5,y=v*fS-0.5,fx=floor(x),fy=floor(y);
+    int ix=int(fx),iy=int(fy);
+    uint fu=min(uint((x-fx)*16.0+0.5),16u),fv=min(uint((y-fy)*16.0+0.5),16u);
+    if(((fu|fv)&15u)==0u){
+        int tx=ix+int(fu>>4u),ty=iy+int(fv>>4u);
+        tx=cu?clamp(tx,0,tw-1):(tx&(tw-1));
+        ty=cv?clamp(ty,0,th-1):(ty&(th-1));
+        return wTex(base+uint(ty)*uint(tw)+uint(tx));
+    }
+    int x0=cu?clamp(ix,0,tw-1):(ix&(tw-1));
+    int x1=cu?clamp(ix+1,0,tw-1):((ix+1)&(tw-1));
+    int y0=cv?clamp(iy,0,th-1):(iy&(th-1));
+    int y1=cv?clamp(iy+1,0,th-1):((iy+1)&(th-1));
+    uint r0=base+uint(y0)*uint(tw),r1=base+uint(y1)*uint(tw);
+    uvec2 t0=channelPairs(wTex(r0+uint(x0)));
+    uvec2 t1=channelPairs(wTex(r0+uint(x1)));
+    uvec2 t2=channelPairs(wTex(r1+uint(x0)));
+    uvec2 t3=channelPairs(wTex(r1+uint(x1)));
+    uvec2 res=lerpPairs(lerpPairs(t0,t1,fu),lerpPairs(t2,t3,fu),fv);
+    return res.x|(res.y<<8u);
+}
+
+// ---------------------------------------------------------------------------
+// Mode 6 optimized (N=4): Through 2D textured blend/alpha.
+// Requires hiReg != 0 (enforced by classify_raster) and N=4.
+// ---------------------------------------------------------------------------
+uvec4 shadeBatchBlocks4ThroughOpt(uvec2 gid,uvec2 lid,uint variant){
+    const uint N=4u;
+    uint x0=(pc.b.y*N)&~15u,y0=(pc.b.z*N)&~15u;
+    uint bx=x0+gid.x*2u,by=y0+gid.y*2u;
+    uint sx=bx>>2u,sy=by>>2u;
+    bool inside=sy<pc.b.w&&by<pc.c.w&&sy>=pc.b.z&&sx>=pc.b.y&&sx<(pc.a.x&0x7FFFFFFFu);
+    readDirtyTiles(sx,sy);
+    uint first=0u,count=0u;
+    if(inside){uint tile=(sy>>4u)*pc.a.w+(sx>>4u);first=w0[pc.a.y+tile*2u];count=w0[pc.a.y+tile*2u+1u];}
+    uint color[4]=uint[4](0u,0u,0u,0u),zold[4]=uint[4](0u,0u,0u,0u);
+    uint colorKnown=0u,colorWritten=0u,zKnown=0u,zWritten=0u;
+    uint nativeColor=0u,nativeDepth=0u;
+    bool nativeColorCached=false,nativeDepthCached=false;
+    uint draw=~0u,pixel=0u,zpixel=0u,strideN=0u,zstrideN=0u,fixB=0u;
+    uint rFlags=0u,alphaReg=0u;bool writeDepth=false,alphaTest=false;
+    uint alphaFn=0u,alphaMask=0u,alphaRef=0u;
+    bool alphaNever=false,alphaAlways=true;
+    int tw=0,th=0;uint texBase=0u;float fS=1.0;bool cu=false,cv=false;
+    uvec4 counts=uvec4(0u);
+    if(inside){
+        for(uint k=0u;k<count;++k){
+            uint e=pc.a.z+(first+k)*2u;
+            uint j=w0[e+1u];
+            uint jx0=w0[j+6u],jy0=w0[j+7u],jx1=w0[j+8u],jy1=w0[j+9u];
+            if(sx<jx0||sy<jy0||sx>=jx1||sy>=jy1)continue;
+            uint itemDraw=w0[e];
+            if(itemDraw!=draw){
+                draw=itemDraw;
+                uint stride=w0[draw+7u],zstride=w0[draw+8u];
+                strideN=stride*N;zstrideN=zstride*N;
+                pixel=by*strideN+bx;zpixel=by*zstrideN+bx;
+                rFlags=w0[draw+11u];alphaReg=w0[draw+12u];fixB=variant==0u?0u:w0[draw+16u];
+                writeDepth=(rFlags&16u)!=0u;alphaTest=(rFlags&64u)!=0u;
+                int tw0=int(w0[draw+18u]),th0=int(w0[draw+19u]);
+                uint texWrap=w0[draw+20u],hiReg=w0[draw+26u];
+                uint S=1u<<(hiReg>>28u);
+                texBase=hiReg&0x0FFFFFFFu;fS=float(S);
+                tw=int(uint(tw0)*S);th=int(uint(th0)*S);
+                cu=(texWrap&1u)!=0u;cv=(texWrap&256u)!=0u;
+                alphaFn=alphaReg&7u;alphaMask=(alphaReg>>16u)&255u;alphaRef=(alphaReg>>8u)&255u;
+                if(alphaTest){uint ast=alphaStatic(alphaFn,alphaMask,alphaRef);alphaNever=(ast&1u)!=0u;alphaAlways=(ast&2u)!=0u;}
+                else{alphaNever=false;alphaAlways=true;}
+            }
+            uint flags=w0[j+10u];
+            ivec2 a=ivec2(int(w0[j]),int(w0[j+1u]))*4;
+            ivec2 b=ivec2(int(w0[j+2u]),int(w0[j+3u]))*4;
+            ivec2 c=ivec2(int(w0[j+4u]),int(w0[j+5u]))*4;
+            ivec2 p0=ivec2(int(bx*16u+8u),int(by*16u+8u));
+            vec2 dab=vec2(b-a)*16.0,dbc=vec2(c-b)*16.0,dca=vec2(a-c)*16.0;
+            float fa0=fedge(a,b,p0),fb0=fedge(b,c,p0),fc0=fedge(c,a,p0);
+            float eb[4],ec[4];uint mask=0u;float ea0=0.0;
+            for(uint s=0u;s<4u;++s){
+                float dx=float(s&1u),dy=float(s>>1u);
+                float fea=fa0+dab.x*dy-dab.y*dx,feb=fb0+dbc.x*dy-dbc.y*dx,fec=fc0+dca.x*dy-dca.y*dx;
+                eb[s]=feb;ec[s]=fec;
+                if(!(fea<0.0||feb<0.0||fec<0.0||(fea==0.0&&(flags&8u)==0u)||(feb==0.0&&(flags&16u)==0u)||(fec==0.0&&(flags&32u)==0u))){mask|=1u<<s;ea0=fea+feb+fec;}
+            }
+            if(mask==0u)continue;
+            counts.x+=bitCount(mask);
+            if(alphaNever){counts.y+=bitCount(mask);continue;}
+            float invA=1.0/ea0;
+            uint f0=findLSB(mask);
+            float fa=eb[f0]*invA,fb=ec[f0]*invA,fc=1.0-fa-fb;
+            uint base=w0[j+11u];
+            if((flags&2u)==0u){
+                vec4 c0=vec4(float(int(w0[j+22u])),float(int(w0[j+23u])),float(int(w0[j+24u])),float(int(w0[j+25u])));
+                vec4 c1=vec4(float(int(w0[j+26u])),float(int(w0[j+27u])),float(int(w0[j+28u])),float(int(w0[j+29u])));
+                vec4 c2=vec4(float(int(w0[j+30u])),float(int(w0[j+31u])),float(int(w0[j+32u])),float(int(w0[j+33u])));
+                uvec4 ci=uvec4(clamp((c0*fa+c1*fb+c2*fc)*(1.0/256.0),0.0,255.0));
+                base=ci.x|(ci.y<<8u)|(ci.z<<16u)|(ci.w<<24u);
+            }
+            float u0=r64f(j+34u),u1=r64f(j+36u),u2=r64f(j+38u);
+            float v0=r64f(j+40u),v1=r64f(j+42u),v2=r64f(j+44u);
+            bool flatDepth=(flags&4u)!=0u;
+            uint flatZ=0u;bool flatZLoaded=false;
+            float z0=0.0,z1=0.0,z2=0.0;bool zLoaded=false;
+            for(uint s=0u;s<4u;++s){
+                if(((mask>>s)&1u)==0u)continue;
+                float sa=eb[s]*invA,sb=ec[s]*invA,sc2=1.0-sa-sb;
+                uint bit=1u<<s;
+                uint texel=sampleTexHiPre((u0*sa+u1*sb+u2*sc2)*(1.0/4096.0),(v0*sa+v1*sb+v2*sc2)*(1.0/4096.0),(flags&1u)!=0u,texBase,tw,th,fS,cu,cv);
+                uint source=combine100(base,texel);
+                if(!alphaAlways&&!comparePre(alphaFn,(source>>24u)&alphaMask,alphaRef)){counts.y++;continue;}
+                counts.w++;
+                if(variant==0u){
+                    uint alpha=source>>24u;
+                    if(alpha==255u){
+                        color[s]=pack565(source);colorKnown|=bit;colorWritten|=bit;
+                    }else if(alpha!=0u){
+                        if((colorKnown&bit)==0u){
+                            if(tileColorDirty){if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}color[s]=nativeColor;}
+                            else color[s]=wPlane(pc.c.y+pixel+(s>>1u)*strideN+(s&1u));
+                            colorKnown|=bit;
+                        }
+                        color[s]=blend565(source,color[s]);colorWritten|=bit;
+                    }
+                }else if((fixB&0xFFFFFFu)==0u){
+                    color[s]=blendA2NoDest(source);colorKnown|=bit;colorWritten|=bit;
+                }else{
+                    if((colorKnown&bit)==0u){
+                        if(tileColorDirty){if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}color[s]=nativeColor;}
+                        else color[s]=wPlane(pc.c.y+pixel+(s>>1u)*strideN+(s&1u));
+                        colorKnown|=bit;
+                    }
+                    color[s]=blendA2Full(source,color[s],fixB);colorWritten|=bit;
+                }
+                if(writeDepth){
+                    uint z=0u;
+                    if(flatDepth){if(!flatZLoaded){flatZ=w0[j+13u];flatZLoaded=true;}z=flatZ;}
+                    else{
+                        if(!zLoaded){z0=float(int(w0[j+16u]));z1=float(int(w0[j+18u]));z2=float(int(w0[j+20u]));zLoaded=true;}
+                        z=uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
+                    }
+                    zold[s]=z;zKnown|=bit;zWritten|=bit;
+                }
+            }
+        }
+    }
+    if(inside){
+        if(colorWritten!=0u){
+            for(uint s=0u;s<4u;++s)if(((colorWritten>>s)&1u)!=0u)wPlaneStore(pc.c.y+pixel+(s>>1u)*strideN+(s&1u),color[s]);
+        }
+        if(tileColorDirty){
+            uint cs=w0[dirtyBase+1u]*N;
+            if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}
+            for(uint s=0u;s<4u;++s)if(((colorWritten>>s)&1u)==0u)wPlaneStore(pc.c.y+by*cs+bx+(s>>1u)*cs+(s&1u),nativeColor);
+        }
+        if(zWritten!=0u){
+            for(uint s=0u;s<4u;++s)if(((zWritten>>s)&1u)!=0u)wPlaneStore(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u),zold[s]);
+        }
+        if(tileDepthDirty){
+            uint zs=w0[dirtyBase+3u]*N;
+            if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}
+            for(uint s=0u;s<4u;++s)if(((zWritten>>s)&1u)==0u)wPlaneStore(pc.c.z+by*zs+bx+(s>>1u)*zs+(s&1u),nativeDepth);
+        }
+    }
+    return counts;
+}
+
+// ---------------------------------------------------------------------------
+// Mode 7 optimized (N=4): Projected 3D textured blend/alpha.
+// Requires hiReg != 0 (enforced by classify_raster) and N=4.
+// ---------------------------------------------------------------------------
+uvec4 shadeBatchBlocks4ProjectedOpt(uvec2 gid,uvec2 lid){
+    const uint N=4u;
+    uint x0=(pc.b.y*N)&~15u,y0=(pc.b.z*N)&~15u;
+    uint bx=x0+gid.x*2u,by=y0+gid.y*2u;
+    uint sx=bx>>2u,sy=by>>2u;
+    bool inside=sy<pc.b.w&&by<pc.c.w&&sy>=pc.b.z&&sx>=pc.b.y&&sx<(pc.a.x&0x7FFFFFFFu);
+    readDirtyTiles(sx,sy);
+    uint first=0u,count=0u;
+    if(inside){uint tile=(sy>>4u)*pc.a.w+(sx>>4u);first=w0[pc.a.y+tile*2u];count=w0[pc.a.y+tile*2u+1u];}
+    uint color[4]=uint[4](0u,0u,0u,0u),zold[4]=uint[4](0u,0u,0u,0u);
+    uint colorKnown=0u,colorWritten=0u,zKnown=0u,zWritten=0u;
+    uint nativeColor=0u,nativeDepth=0u;
+    bool nativeColorCached=false,nativeDepthCached=false;
+    uint draw=~0u,pixel=0u,zpixel=0u,strideN=0u,zstrideN=0u;
+    uint rFlags=0u,alphaReg=0u,depthReg=0u;
+    bool depthTest=false,writeDepth=false,earlyDepth=false,alphaTest=false;
+    bool alphaNever=false,alphaAlways=true,depthAlways=false,depthNever=false;
+    uint alphaFn=0u,alphaMask=0u,alphaRef=0u,depthFn=0u;
+    int tw=0,th=0;uint texBase=0u;float fS=1.0;bool cu=false,cv=false;
+    uvec4 counts=uvec4(0u);
+    if(inside){
+        for(uint k=0u;k<count;++k){
+            uint e=pc.a.z+(first+k)*2u;
+            uint j=w0[e+1u];
+            uint jx0=w0[j+6u],jy0=w0[j+7u],jx1=w0[j+8u],jy1=w0[j+9u];
+            if(sx<jx0||sy<jy0||sx>=jx1||sy>=jy1)continue;
+            uint itemDraw=w0[e];
+            if(itemDraw!=draw){
+                draw=itemDraw;
+                uint stride=w0[draw+7u],zstride=w0[draw+8u];
+                strideN=stride*N;zstrideN=zstride*N;
+                pixel=by*strideN+bx;zpixel=by*zstrideN+bx;
+                rFlags=w0[draw+11u];alphaReg=w0[draw+12u];depthReg=w0[draw+13u];
+                depthTest=(rFlags&8u)!=0u;writeDepth=(rFlags&16u)!=0u;
+                earlyDepth=(rFlags&32u)!=0u;alphaTest=(rFlags&64u)!=0u;
+                alphaFn=alphaReg&7u;alphaMask=(alphaReg>>16u)&255u;alphaRef=(alphaReg>>8u)&255u;
+                if(alphaTest){uint ast=alphaStatic(alphaFn,alphaMask,alphaRef);alphaNever=(ast&1u)!=0u;alphaAlways=(ast&2u)!=0u;}
+                else{alphaNever=false;alphaAlways=true;}
+                depthFn=depthReg&7u;depthAlways=depthFn==1u;depthNever=depthFn==0u;
+                int tw0=int(w0[draw+18u]),th0=int(w0[draw+19u]);
+                uint texWrap=w0[draw+20u],hiReg=w0[draw+26u];
+                uint S=1u<<(hiReg>>28u);
+                texBase=hiReg&0x0FFFFFFFu;fS=float(S);
+                tw=int(uint(tw0)*S);th=int(uint(th0)*S);
+                cu=(texWrap&1u)!=0u;cv=(texWrap&256u)!=0u;
+            }
+            uint flags=w0[j+10u];
+            ivec2 a=ivec2(int(w0[j]),int(w0[j+1u]))*4;
+            ivec2 b=ivec2(int(w0[j+2u]),int(w0[j+3u]))*4;
+            ivec2 c=ivec2(int(w0[j+4u]),int(w0[j+5u]))*4;
+            ivec2 p0=ivec2(int(bx*16u+8u),int(by*16u+8u));
+            vec2 dab=vec2(b-a)*16.0,dbc=vec2(c-b)*16.0,dca=vec2(a-c)*16.0;
+            float fa0=fedge(a,b,p0),fb0=fedge(b,c,p0),fc0=fedge(c,a,p0);
+            float eb[4],ec[4];uint mask=0u;float ea0=0.0;
+            for(uint s=0u;s<4u;++s){
+                float dx=float(s&1u),dy=float(s>>1u);
+                float fea=fa0+dab.x*dy-dab.y*dx,feb=fb0+dbc.x*dy-dbc.y*dx,fec=fc0+dca.x*dy-dca.y*dx;
+                eb[s]=feb;ec[s]=fec;
+                if(!(fea<0.0||feb<0.0||fec<0.0||(fea==0.0&&(flags&8u)==0u)||(feb==0.0&&(flags&16u)==0u)||(fec==0.0&&(flags&32u)==0u))){mask|=1u<<s;ea0=fea+feb+fec;}
+            }
+            if(mask==0u)continue;
+            counts.x+=bitCount(mask);
+            float invA=1.0/ea0;
+            bool flatDepth=(flags&4u)!=0u;
+            uint flatZ=0u;bool flatZLoaded=false;
+            float z0=0.0,z1=0.0,z2=0.0;bool zLoaded=false;
+            if(earlyDepth){
+                if(depthNever){counts.z+=bitCount(mask);continue;}
+                if(!depthAlways){
+                    uint alive=0u;
+                    for(uint s=0u;s<4u;++s){
+                        if(((mask>>s)&1u)==0u)continue;
+                        float sa=eb[s]*invA,sb=ec[s]*invA,sc2=1.0-sa-sb;
+                        uint z=0u;
+                        if(flatDepth){if(!flatZLoaded){flatZ=w0[j+13u];flatZLoaded=true;}z=flatZ;}
+                        else{
+                            if(!zLoaded){z0=float(int(w0[j+16u]));z1=float(int(w0[j+18u]));z2=float(int(w0[j+20u]));zLoaded=true;}
+                            z=uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
+                        }
+                        uint bit=1u<<s;
+                        if((zKnown&bit)==0u){
+                            if(tileDepthDirty){if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}zold[s]=nativeDepth;}
+                            else zold[s]=wPlane(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u));
+                            zKnown|=bit;
+                        }
+                        if(!comparePre(depthFn,z,zold[s])){counts.z++;continue;}
+                        alive|=bit;
+                    }
+                    mask=alive;
+                    if(mask==0u)continue;
+                }
+            }
+            if(alphaNever){counts.y+=bitCount(mask);continue;}
+            bool lateTest=!earlyDepth&&depthTest;
+            if(alphaAlways&&lateTest&&depthNever){counts.z+=bitCount(mask);continue;}
+            uint f0=findLSB(mask);
+            float fa=eb[f0]*invA,fb=ec[f0]*invA,fc=1.0-fa-fb;
+            uint base=w0[j+11u];
+            if((flags&2u)==0u){
+                vec4 c0=vec4(float(int(w0[j+22u])),float(int(w0[j+23u])),float(int(w0[j+24u])),float(int(w0[j+25u])));
+                vec4 c1=vec4(float(int(w0[j+26u])),float(int(w0[j+27u])),float(int(w0[j+28u])),float(int(w0[j+29u])));
+                vec4 c2=vec4(float(int(w0[j+30u])),float(int(w0[j+31u])),float(int(w0[j+32u])),float(int(w0[j+33u])));
+                uvec4 ci=uvec4(clamp((c0*fa+c1*fb+c2*fc)*(1.0/256.0),0.0,255.0));
+                base=ci.x|(ci.y<<8u)|(ci.z<<16u)|(ci.w<<24u);
+            }
+            float u0=r64f(j+34u),u1=r64f(j+36u),u2=r64f(j+38u);
+            float v0=r64f(j+40u),v1=r64f(j+42u),v2=r64f(j+44u);
+            float q0=float(int(w0[j+46u])),q1=float(int(w0[j+47u])),q2=float(int(w0[j+48u]));
+            bool lateCompare=lateTest&&!depthAlways&&!depthNever;
+            bool shadingNeedsZ=earlyDepth?writeDepth:(writeDepth||lateCompare);
+            if(shadingNeedsZ&&flatDepth&&!flatZLoaded){flatZ=w0[j+13u];flatZLoaded=true;}
+            if(shadingNeedsZ&&!flatDepth&&!zLoaded){z0=float(int(w0[j+16u]));z1=float(int(w0[j+18u]));z2=float(int(w0[j+20u]));zLoaded=true;}
+            for(uint s=0u;s<4u;++s){
+                if(((mask>>s)&1u)==0u)continue;
+                float sa=eb[s]*invA,sb=ec[s]*invA,sc2=1.0-sa-sb;
+                uint bit=1u<<s;
+                uint z=0u;
+                if(shadingNeedsZ)z=flatDepth?flatZ:uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
+                if(alphaAlways&&lateCompare){
+                    if((zKnown&bit)==0u){
+                        if(tileDepthDirty){if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}zold[s]=nativeDepth;}
+                        else zold[s]=wPlane(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u));
+                        zKnown|=bit;
+                    }
+                    if(!comparePre(depthFn,z,zold[s])){counts.z++;continue;}
+                }
+                float invD=1.0/((q0*sa+q1*sb+q2*sc2)*256.0);
+                uint texel=sampleTexHiPre((u0*sa+u1*sb+u2*sc2)*invD*(1.0/16.0),(v0*sa+v1*sb+v2*sc2)*invD*(1.0/16.0),(flags&1u)!=0u,texBase,tw,th,fS,cu,cv);
+                uint source=combine100(base,texel);
+                if(!alphaAlways){
+                    if(!comparePre(alphaFn,(source>>24u)&alphaMask,alphaRef)){counts.y++;continue;}
+                    if(lateTest&&depthNever){counts.z++;continue;}
+                    if(lateCompare){
+                        if((zKnown&bit)==0u){
+                            if(tileDepthDirty){if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}zold[s]=nativeDepth;}
+                            else zold[s]=wPlane(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u));
+                            zKnown|=bit;
+                        }
+                        if(!comparePre(depthFn,z,zold[s])){counts.z++;continue;}
+                    }
+                }
+                counts.w++;
+                uint alpha=source>>24u;
+                if(alpha==255u){
+                    color[s]=pack565(source);colorKnown|=bit;colorWritten|=bit;
+                }else if(alpha!=0u){
+                    if((colorKnown&bit)==0u){
+                        if(tileColorDirty){if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}color[s]=nativeColor;}
+                        else color[s]=wPlane(pc.c.y+pixel+(s>>1u)*strideN+(s&1u));
+                        colorKnown|=bit;
+                    }
+                    color[s]=blend565(source,color[s]);colorWritten|=bit;
+                }
+                if(writeDepth){zold[s]=z;zKnown|=bit;zWritten|=bit;}
+            }
+        }
+    }
+    if(inside){
+        if(colorWritten!=0u){
+            for(uint s=0u;s<4u;++s)if(((colorWritten>>s)&1u)!=0u)wPlaneStore(pc.c.y+pixel+(s>>1u)*strideN+(s&1u),color[s]);
+        }
+        if(tileColorDirty){
+            uint cs=w0[dirtyBase+1u]*N;
+            if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}
+            for(uint s=0u;s<4u;++s)if(((colorWritten>>s)&1u)==0u)wPlaneStore(pc.c.y+by*cs+bx+(s>>1u)*cs+(s&1u),nativeColor);
+        }
+        if(zWritten!=0u){
+            for(uint s=0u;s<4u;++s)if(((zWritten>>s)&1u)!=0u)wPlaneStore(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u),zold[s]);
+        }
+        if(tileDepthDirty){
+            uint zs=w0[dirtyBase+3u]*N;
+            if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}
+            for(uint s=0u;s<4u;++s)if(((zWritten>>s)&1u)==0u)wPlaneStore(pc.c.z+by*zs+bx+(s>>1u)*zs+(s&1u),nativeDepth);
+        }
+    }
+    return counts;
+}
+
+// ---------------------------------------------------------------------------
+// Mode 8 optimized (N=4): Projected 3D, late depth test + alpha + zwrite,
+// hires texture, 565/blend 0x32/texFunc 0x100.
+// ---------------------------------------------------------------------------
+uvec4 shadeBatchBlocks4ProjLateOpt(uvec2 gid,uvec2 lid,uint variant){
+    const uint N=4u;
+    uint x0=(pc.b.y*N)&~15u,y0=(pc.b.z*N)&~15u;
+    uint bx=x0+gid.x*2u,by=y0+gid.y*2u;
+    uint sx=bx>>2u,sy=by>>2u;
+    bool inside=sy<pc.b.w&&by<pc.c.w&&sy>=pc.b.z&&sx>=pc.b.y&&sx<(pc.a.x&0x7FFFFFFFu);
+    readDirtyTiles(sx,sy);
+    uint first=0u,count=0u;
+    if(inside){uint tile=(sy>>4u)*pc.a.w+(sx>>4u);first=w0[pc.a.y+tile*2u];count=w0[pc.a.y+tile*2u+1u];}
+    uint color[4]=uint[4](0u,0u,0u,0u),zold[4]=uint[4](0u,0u,0u,0u);
+    uint colorKnown=0u,colorWritten=0u,zKnown=0u,zWritten=0u;
+    uint nativeColor=0u,nativeDepth=0u;
+    bool nativeColorCached=false,nativeDepthCached=false;
+    uint draw=~0u,pixel=0u,zpixel=0u,strideN=0u,zstrideN=0u,fixB=0u;
+    uint alphaReg=0u,depthReg=0u;
+    uint alphaFn=0u,alphaMask=0u,alphaRef=0u,depthFn=0u;
+    bool alphaNever=false,alphaAlways=false,depthAlways=false,depthNever=false;
+    int tw=0,th=0;uint texBase=0u;float fS=1.0;bool cu=false,cv=false;
+    uvec4 counts=uvec4(0u);
+    if(inside){
+        for(uint k=0u;k<count;++k){
+            uint e=pc.a.z+(first+k)*2u;
+            uint j=w0[e+1u];
+            uint jx0=w0[j+6u],jy0=w0[j+7u],jx1=w0[j+8u],jy1=w0[j+9u];
+            if(sx<jx0||sy<jy0||sx>=jx1||sy>=jy1)continue;
+            uint itemDraw=w0[e];
+            if(itemDraw!=draw){
+                draw=itemDraw;
+                uint stride=w0[draw+7u],zstride=w0[draw+8u];
+                strideN=stride*N;zstrideN=zstride*N;
+                pixel=by*strideN+bx;zpixel=by*zstrideN+bx;
+                alphaReg=w0[draw+12u];depthReg=w0[draw+13u];fixB=variant==0u?0u:w0[draw+16u];
+                int tw0=int(w0[draw+18u]),th0=int(w0[draw+19u]);
+                uint texWrap=w0[draw+20u],hiReg=w0[draw+26u];
+                uint S=1u<<(hiReg>>28u);
+                texBase=hiReg&0x0FFFFFFFu;fS=float(S);
+                tw=int(uint(tw0)*S);th=int(uint(th0)*S);
+                cu=(texWrap&1u)!=0u;cv=(texWrap&256u)!=0u;
+                alphaFn=alphaReg&7u;alphaMask=(alphaReg>>16u)&255u;alphaRef=(alphaReg>>8u)&255u;
+                uint ast=alphaStatic(alphaFn,alphaMask,alphaRef);
+                alphaNever=(ast&1u)!=0u;alphaAlways=(ast&2u)!=0u;
+                depthFn=depthReg&7u;depthAlways=depthFn==1u;depthNever=depthFn==0u;
+            }
+            uint flags=w0[j+10u];
+            ivec2 a=ivec2(int(w0[j]),int(w0[j+1u]))*4;
+            ivec2 b=ivec2(int(w0[j+2u]),int(w0[j+3u]))*4;
+            ivec2 c=ivec2(int(w0[j+4u]),int(w0[j+5u]))*4;
+            ivec2 p0=ivec2(int(bx*16u+8u),int(by*16u+8u));
+            vec2 dab=vec2(b-a)*16.0,dbc=vec2(c-b)*16.0,dca=vec2(a-c)*16.0;
+            float fa0=fedge(a,b,p0),fb0=fedge(b,c,p0),fc0=fedge(c,a,p0);
+            float eb[4],ec[4];uint mask=0u;float ea0=0.0;
+            for(uint s=0u;s<4u;++s){
+                float dx=float(s&1u),dy=float(s>>1u);
+                float fea=fa0+dab.x*dy-dab.y*dx,feb=fb0+dbc.x*dy-dbc.y*dx,fec=fc0+dca.x*dy-dca.y*dx;
+                eb[s]=feb;ec[s]=fec;
+                if(!(fea<0.0||feb<0.0||fec<0.0||(fea==0.0&&(flags&8u)==0u)||(feb==0.0&&(flags&16u)==0u)||(fec==0.0&&(flags&32u)==0u))){mask|=1u<<s;ea0=fea+feb+fec;}
+            }
+            if(mask==0u)continue;
+            counts.x+=bitCount(mask);
+            if(alphaNever){counts.y+=bitCount(mask);continue;}
+            if(alphaAlways&&depthNever){counts.z+=bitCount(mask);continue;}
+            float invA=1.0/ea0;
+            uint f0=findLSB(mask);
+            float fa=eb[f0]*invA,fb=ec[f0]*invA,fc=1.0-fa-fb;
+            uint base=w0[j+11u];
+            if((flags&2u)==0u){
+                vec4 c0=vec4(float(int(w0[j+22u])),float(int(w0[j+23u])),float(int(w0[j+24u])),float(int(w0[j+25u])));
+                vec4 c1=vec4(float(int(w0[j+26u])),float(int(w0[j+27u])),float(int(w0[j+28u])),float(int(w0[j+29u])));
+                vec4 c2=vec4(float(int(w0[j+30u])),float(int(w0[j+31u])),float(int(w0[j+32u])),float(int(w0[j+33u])));
+                uvec4 ci=uvec4(clamp((c0*fa+c1*fb+c2*fc)*(1.0/256.0),0.0,255.0));
+                base=ci.x|(ci.y<<8u)|(ci.z<<16u)|(ci.w<<24u);
+            }
+            float u0=r64f(j+34u),u1=r64f(j+36u),u2=r64f(j+38u);
+            float v0=r64f(j+40u),v1=r64f(j+42u),v2=r64f(j+44u);
+            float q0=float(int(w0[j+46u])),q1=float(int(w0[j+47u])),q2=float(int(w0[j+48u]));
+            bool flatDepth=(flags&4u)!=0u;
+            uint flatZ=0u;
+            float z0=0.0,z1=0.0,z2=0.0;
+            if(!depthNever){
+                if(flatDepth)flatZ=w0[j+13u];
+                else{z0=float(int(w0[j+16u]));z1=float(int(w0[j+18u]));z2=float(int(w0[j+20u]));}
+            }
+            for(uint s=0u;s<4u;++s){
+                if(((mask>>s)&1u)==0u)continue;
+                float sa=eb[s]*invA,sb=ec[s]*invA,sc2=1.0-sa-sb;
+                uint bit=1u<<s;
+                uint z=0u;
+                if(!depthNever)z=flatDepth?flatZ:uint(clamp((z0*sa+z1*sb+z2*sc2)*(1.0/256.0),0.0,65535.0));
+                if(alphaAlways&&!depthAlways){
+                    if((zKnown&bit)==0u){
+                        if(tileDepthDirty){if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}zold[s]=nativeDepth;}
+                        else zold[s]=wPlane(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u));
+                        zKnown|=bit;
+                    }
+                    if(!comparePre(depthFn,z,zold[s])){counts.z++;continue;}
+                }
+                float invD=1.0/((q0*sa+q1*sb+q2*sc2)*256.0);
+                uint texel=sampleTexHiPre((u0*sa+u1*sb+u2*sc2)*invD*(1.0/16.0),(v0*sa+v1*sb+v2*sc2)*invD*(1.0/16.0),(flags&1u)!=0u,texBase,tw,th,fS,cu,cv);
+                uint source=combine100(base,texel);
+                if(!alphaAlways){
+                    if(!comparePre(alphaFn,(source>>24u)&alphaMask,alphaRef)){counts.y++;continue;}
+                    if(depthNever){counts.z++;continue;}
+                    if(!depthAlways){
+                        if((zKnown&bit)==0u){
+                            if(tileDepthDirty){if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}zold[s]=nativeDepth;}
+                            else zold[s]=wPlane(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u));
+                            zKnown|=bit;
+                        }
+                        if(!comparePre(depthFn,z,zold[s])){counts.z++;continue;}
+                    }
+                }
+                counts.w++;
+                if(variant==0u){
+                    uint alpha=source>>24u;
+                    if(alpha==255u){
+                        color[s]=pack565(source);colorKnown|=bit;colorWritten|=bit;
+                    }else if(alpha!=0u){
+                        if((colorKnown&bit)==0u){
+                            if(tileColorDirty){if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}color[s]=nativeColor;}
+                            else color[s]=wPlane(pc.c.y+pixel+(s>>1u)*strideN+(s&1u));
+                            colorKnown|=bit;
+                        }
+                        color[s]=blend565(source,color[s]);colorWritten|=bit;
+                    }
+                }else if((fixB&0xFFFFFFu)==0u){
+                    color[s]=blendA2NoDest(source);colorKnown|=bit;colorWritten|=bit;
+                }else{
+                    if((colorKnown&bit)==0u){
+                        if(tileColorDirty){if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}color[s]=nativeColor;}
+                        else color[s]=wPlane(pc.c.y+pixel+(s>>1u)*strideN+(s&1u));
+                        colorKnown|=bit;
+                    }
+                    color[s]=blendA2Full(source,color[s],fixB);colorWritten|=bit;
+                }
+                zold[s]=z;zKnown|=bit;zWritten|=bit;
+            }
+        }
+    }
+    if(inside){
+        if(colorWritten!=0u){
+            for(uint s=0u;s<4u;++s)if(((colorWritten>>s)&1u)!=0u)wPlaneStore(pc.c.y+pixel+(s>>1u)*strideN+(s&1u),color[s]);
+        }
+        if(tileColorDirty){
+            uint cs=w0[dirtyBase+1u]*N;
+            if(!nativeColorCached){nativeColor=nativeColorAt(sx,sy);nativeColorCached=true;}
+            for(uint s=0u;s<4u;++s)if(((colorWritten>>s)&1u)==0u)wPlaneStore(pc.c.y+by*cs+bx+(s>>1u)*cs+(s&1u),nativeColor);
+        }
+        if(zWritten!=0u){
+            for(uint s=0u;s<4u;++s)if(((zWritten>>s)&1u)!=0u)wPlaneStore(pc.c.z+zpixel+(s>>1u)*zstrideN+(s&1u),zold[s]);
+        }
+        if(tileDepthDirty){
+            uint zs=w0[dirtyBase+3u]*N;
+            if(!nativeDepthCached){nativeDepth=nativeDepthAt(sx,sy);nativeDepthCached=true;}
+            for(uint s=0u;s<4u;++s)if(((zWritten>>s)&1u)==0u)wPlaneStore(pc.c.z+by*zs+bx+(s>>1u)*zs+(s&1u),nativeDepth);
+        }
     }
     return counts;
 }
@@ -711,7 +1295,8 @@ void runUtility(){
         uint x=pc.b.y+gl_GlobalInvocationID.x,y=pc.b.z+gl_GlobalInvocationID.y;
         if(x>=pc.b.w||y>=pc.c.x)return;
         uint c=resolveEdges(x,y);
-        host[pc.a.z+y*pc.a.w+x]=((c>>16u)&255u)|(c&0xFF00u)|((c&255u)<<16u)|0xFF000000u;
+        uint result=pc.c.z==1u?(c&0x00FFFFFFu):(((c>>16u)&255u)|(c&0xFF00u)|((c&255u)<<16u));
+        host[pc.a.z+y*pc.a.w+x]=result|0xFF000000u;
     }else if(pc.a.x==0xFFFFFFFEu){
         uint n=pc.c.x,x=pc.b.y*n+gl_GlobalInvocationID.x,y=pc.b.z*n+gl_GlobalInvocationID.y;
         uint ox=x/n,oy=y/n;
@@ -729,19 +1314,23 @@ void main(){
     else if(kMode==1u)c=shadeBatchHiresFast(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy);
     else if(kMode==2u)c=shadeBatchBlocksFast(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,4u);
     else if(kMode==3u)c=shadeBatchBlocksFast(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,3u);
+    else if(kMode==6u)c=shadeBatchBlocks4ThroughOpt(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,0u);
+    else if(kMode==10u)c=shadeBatchBlocks4ThroughOpt(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,1u);
+    else if(kMode==7u)c=shadeBatchBlocks4ProjectedOpt(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy);
+    else if(kMode==8u)c=shadeBatchBlocks4ProjLateOpt(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,0u);
+    else if(kMode==9u)c=shadeBatchBlocks4ProjLateOpt(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,1u);
     else c=shadeBatchBlocksFast(gl_GlobalInvocationID.xy,gl_LocalInvocationID.xy,2u);
     if(pc.b.x==0u)return;
-    reduced[lane]=c;
+    statSums[lane]=c.x;statSums[68u+lane]=c.y;statSums[136u+lane]=c.z;statSums[204u+lane]=c.w;
     barrier();
-    for(uint step=32u;step>0u;step>>=1u){if(lane<step)reduced[lane]+=reduced[lane+step];barrier();}
-    if(lane==0u){
-        uint stats=pc.b.x;
-        for(uint n=0u;n<4u;++n){
-            uint val=reduced[0][n];
-            if(val!=0u){
-                uint old=atomicAdd(w0[stats+n*2u],val);
-                if(old>0xFFFFFFFFu-val)atomicAdd(w0[stats+n*2u+1u],1u);
-            }
+    if(lane<4u){
+        uint base=lane*68u,s0=0u,s1=0u,s2=0u,s3=0u;
+        for(uint i=0u;i<64u;i+=4u){s0+=statSums[base+i];s1+=statSums[base+i+1u];s2+=statSums[base+i+2u];s3+=statSums[base+i+3u];}
+        uint val=(s0+s1)+(s2+s3);
+        if(val!=0u){
+            uint stats=pc.b.x;
+            uint old=atomicAdd(w0[stats+lane*2u],val);
+            if(old>0xFFFFFFFFu-val)atomicAdd(w0[stats+lane*2u+1u],1u);
         }
     }
 }

@@ -2,6 +2,7 @@
 #include "native_renderer.hpp"
 #include "test_directory.hpp"
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 void check(bool ok,const char* text){if(!ok)throw std::runtime_error(text);}
@@ -87,13 +88,16 @@ int main(){try{
         memory.store8(image,previous);
         kon::NativeTexture restored(memory,s);check(restored.prepare_cache(cache),"Restored source bytes reused a different decoded image");
         if((s.registers[0xC3]&15u)>=4u && (s.registers[0xC3]&15u)<=7u){
-            s.clut[2]^=0x11u;kon::NativeTexture palette_changed(memory,s),palette_reference(memory,s);
+            const auto saved=s.clut;
+            for(auto& byte:s.clut)byte^=0x11u;
+            kon::NativeTexture palette_changed(memory,s),palette_reference(memory,s);
             check(palette_changed.prepare_cache(cache),"Retained palette change failed to invalidate decoded texels");
             for(bool linear:{false,true})for(auto v:coordinates)for(auto u:coordinates)check(palette_changed.sample(u,v,linear)==palette_reference.sample(u,v,linear),"Palette change reused stale colors");
-            s.clut[2]^=0x11u;
+            s.clut=saved;
         }
         const auto old_address=s.registers[0xA0];
         for(unsigned offset:{0x1000u,0x2000u}){
+            memory.store32(0x08820000u+offset,0x12345678u+offset);
             s.registers[0xA0]=old_address+offset;kon::NativeTexture other(memory,s);check(other.prepare_cache(cache),"Different image address reused the old image");
         }
         s.registers[0xA0]=old_address;
@@ -177,6 +181,25 @@ int main(){try{
         check(narrow.sample(5.5,.5,false)==0xFF445566u && narrow.sample(.5,1.5,false)==0xFF778899u,"Zero texture buffer width did not use 16-byte rows");
     }
     {
+        // Decoding a whole image gives the pixels of the per-texel path for
+        // every format, size, buffer width, swizzle and palette setting.
+        std::uint32_t seed=0x2468ACE1u;const auto next=[&]{seed^=seed<<13u;seed^=seed>>17u;seed^=seed<<5u;return seed;};
+        for(unsigned n=0;n<0x40000u;n+=4)memory.store32(image+n,next());
+        unsigned images=0;
+        for(unsigned round=0;round<1200;++round){
+            kon::GeState any;auto& ar=any.registers;const unsigned format=round%11u;static constexpr unsigned bits[]={16,16,16,32,4,8,16,32,4,8,8};
+            unsigned stride=format>=8?(next()%64u)*4u:next()%256u;const bool swizzled=format<8 && (next()&1u);
+            if(swizzled)stride=std::max(1u,stride*bits[format]/128u)*128u/bits[format];
+            ar[0xA0]=0x820000u;ar[0xA8]=0x080000u|stride;ar[0xB8]=(next()%9u)|(next()%9u)<<8u;ar[0xC3]=format;ar[0xC2]=swizzled;
+            ar[0xC5]=(next()&0x1F0003u)|(next()%32u)<<2u|(next()&0xFF00u);for(auto& byte:any.clut)byte=std::uint8_t(next());
+            kon::NativeTexture texture(memory,any);std::vector<std::uint32_t> expected,decoded;
+            for(unsigned y=0;y<texture.height();++y)for(unsigned x=0;x<texture.width();++x)expected.push_back(texture.sample_fixed(int(x*16u),int(y*16u),false));
+            texture.prepare_cache(decoded);check(decoded==expected,"Whole-image decode differs from the per-texel path");++images;
+        }
+        check(images==1200,"Whole-image decode coverage");
+        memory.store32(image,0xFF102030u);
+    }
+    {
         // Full-size textures exercise byte-budget eviction independently of
         // the entry limit. Expected pixels come from real modified source RAM.
         kon::GeState large;auto& lr=large.registers;lr[0xA8]=0x080200;lr[0xB8]=0x0909;lr[0xC3]=3;
@@ -210,5 +233,35 @@ int main(){try{
     kon::NativeRenderer renderer(memory);check(renderer.draw(s,4,4) && renderer.draw_pixels==4 && s.vertex_address==vertices+48,"Textured strip did not draw actual layout");
     for(unsigned n=0;n<4;++n)check(memory.load32(0x04000000u+((n/2)*512+n%2)*4)==(colors[n]&0xFFFFFFu),"Texture coordinates, channel packing or shared edge failed in framebuffer");
     check_partial_palette(memory);
+    {
+        // Only the palette entries selectable by the palette register affect
+        // an indexed decode; identical source bytes copied to another address
+        // reuse the decoded image and its GPU token.
+        kon::GeState s;auto& r=s.registers;
+        r[0xA0]=0x820000;r[0xA8]=0x080008;r[0xB8]=0x0303;r[0xC3]=4;r[0xC5]=0xc5000f03;
+        for(unsigned n=0;n<8;++n)memory.store8(image+n,static_cast<std::uint8_t>((2*n&15)|(((2*n+1)&15)<<4)));
+        for(unsigned n=0;n<16;++n){const auto color=0xFF000000u|(n*0x00101010u);std::memcpy(s.clut.data()+n*4,&color,4);}
+        kon::NativeTexture::Cache cache(8);
+        kon::NativeTexture first(memory,s);check(first.prepare_cache(cache),"Indexed texture was not decoded");
+        const auto token=first.decoded_token(),first_pixel=first.sample(.5,.5,false);
+        s.clut[80]^=0x55u; // entry 20 is outside mask 0x0f
+        kon::NativeTexture unused(memory,s);
+        check(!unused.prepare_cache(cache),"Unused palette bytes forced a new decode");
+        check(unused.decoded_token()==token && unused.sample(.5,.5,false)==first_pixel,"Unused palette change lost decoded image");
+        s.clut[0]^=0xFFu; // entry 0 is used by the source
+        kon::NativeTexture used(memory,s),used_reference(memory,s);
+        check(used.prepare_cache(cache) && used.decoded_token()!=token,"Used palette change did not invalidate the decode");
+        for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x)check(used.sample_fixed(int(x*16+8),int(y*16+8),false)==used_reference.sample_fixed(int(x*16+8),int(y*16+8),false),"Used palette change reused stale colors");
+        const auto used_token=used.decoded_token();
+        for(unsigned n=0;n<32;++n)memory.store8(0x08830000u+n,memory.load8(0x08820000u+n));
+        s.registers[0xA0]=0x830000;
+        kon::NativeTexture copied(memory,s);
+        check(!copied.prepare_cache(cache) && copied.decoded_token()==used_token,"Identical texture copied to another address was decoded again");
+        check(copied.sample(.5,.5,false)==used.sample(.5,.5,false),"Copied texture reused different pixels");
+        memory.store8(0x08830000u,memory.load8(0x08830000u)^0xFFu);
+        kon::NativeTexture moved_changed(memory,s),moved_reference(memory,s);
+        check(moved_changed.prepare_cache(cache) && moved_changed.decoded_token()!=used_token,"Changed bytes at moved address reused the old decode");
+        check(moved_changed.sample(.5,.5,false)==moved_reference.sample(.5,.5,false),"Changed bytes at moved address reused stale pixels");
+    }
     std::cout<<"PASS: original UV16/4444 layout, swizzled/nibble/palette textures, HD pack identity, wrapping, bilinear centers and native textured pixels\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

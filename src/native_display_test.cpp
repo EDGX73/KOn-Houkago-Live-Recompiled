@@ -52,6 +52,50 @@ static void check_composition(psprecomp::GuestMemory& memory){
         mixed={};check(!readers,"Composed frame retained its reader");
     }
 }
+static void check_rgba_view_composition(psprecomp::GuestMemory& memory){
+    constexpr unsigned width=480,height=272,stride=512,base=0x04100000,scale=2;
+    constexpr std::uint32_t padding=0x12345678u;
+    kon::NativeDisplay display(memory);
+    display.set_mode(0,width,height);
+    std::atomic<int> readers{0};
+    const kon::NativeDisplay::Buffer buffer{base,stride,0};
+    std::vector<std::uint32_t> snap(stride*height,0),samples(stride*height*scale*scale);
+    for(unsigned i=0;i<samples.size();++i)samples[i]=0xff000000u|((i*0x12345u)&0xffffffu);
+    // Samples arrive already in RGBA order (Android fast path).
+    const kon::NativeHiresView view{samples.data(),snap,scale,stride,width,height,&readers,true};
+    auto* raw=memory.raw_pointer(base,stride*height*2u);
+    std::memset(raw,0,stride*height*2u);
+    auto clean=display.hires_compose(buffer,view);
+    check(clean && readers==1,"Clean RGBA view reservation lost");
+    std::vector<std::uint32_t> out(width*scale*height*scale,padding);
+    for(bool target_rgba:{false,true}){
+        clean({out.data(),width*scale,target_rgba});
+        for(unsigned y=0;y<height*scale;++y)for(unsigned x=0;x<width*scale;++x){
+            const auto v=samples[y*stride*scale+x];
+            const auto expected=target_rgba==view.rgba?v:kon::ScanoutTarget::swap_rb(v);
+            check(out[y*width*scale+x]==expected,"RGBA view scanout did not XOR-convert channels");
+        }
+    }
+    clean={};check(!readers,"Clean RGBA view retained its reader");
+    // Dirty tile arrives as BGRA from the CPU fallback table.
+    const unsigned xx=8,yy=8;
+    const std::uint16_t guest=0x2211u;std::memcpy(raw+std::size_t(yy)*stride+xx,&guest,2);
+    const auto original=display.pixels(buffer);
+    auto mixed=display.hires_compose(buffer,view);
+    check(mixed && readers==1,"Dirty RGBA view compose missing");
+    for(bool target_rgba:{false,true}){
+        mixed({out.data(),width*scale,target_rgba});
+        for(unsigned y=0;y<height*scale;++y)for(unsigned x=0;x<width*scale;++x){
+            const unsigned sx=x/scale,sy=y/scale;
+            const bool changed=sx<16&&sy<16;
+            const auto v=samples[y*stride*scale+x];
+            const auto c=original[sy*width+sx];
+            const auto expected=changed?(target_rgba?kon::ScanoutTarget::swap_rb(c):c):(target_rgba==view.rgba?v:kon::ScanoutTarget::swap_rb(v));
+            check(out[y*width*scale+x]==expected,"Mixed RGBA view scanout corrupted channels");
+        }
+    }
+    mixed={};check(!readers,"Mixed RGBA view retained its reader");
+}
 int main(){try {
     check(kon::psp_pixel_bgra(0x001Fu,0)==0xFFFF0000u,"565 red conversion incorrect");
     check(kon::psp_pixel_bgra(0x07E0u,0)==0xFF00FF00u,"565 green conversion incorrect");
@@ -90,5 +134,6 @@ int main(){try {
     check(display.set_buffer(0,512,3,0)==0 && display.pixels()[0]==0xFF000000u,"Display disable failed");
     display.update(50000);check(display.submitted_frames()==frames,"Disabled display or repeated refresh must not fabricate frames");
     check_composition(rt.memory());
+    check_rgba_view_composition(rt.memory());
     std::cout<<"PASS: native pixel conversion, padded scanout, frozen tiles and vblank-latched swaps\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

@@ -22,6 +22,7 @@
 #include "native_atrac.hpp"
 #include "native_audio.hpp"
 #include "native_wait.hpp"
+#include "platform/scheduling.hpp"
 #include "native_network.hpp"
 #include "native_controls.hpp"
 #include "native_logic_rate.hpp"
@@ -105,12 +106,13 @@ struct Thread {
 struct DiagnosticCalls : std::vector<std::string> {
     std::ostream* stream=nullptr;
     bool trace_all=false;
-    static constexpr std::array<std::string_view,15> sampled_prefixes{
+    static constexpr std::array<std::string_view,19> sampled_prefixes{
         "Schedule uid=", "Wait uid=", "AudioOutput channel=", "AtracService nid=",
         "CtrlReadBufferPositive ", "GeListFinished ", "GeFinishCallback ",
         "DisplaySetFrameBuffer ", "GeListArgs ", "GeEnqueue ",
         "DcacheWritebackRange ", "DcacheWritebackInvalidateRange ",
-        "ReferSemaStatus ", "CtrlPeekBufferPositive ", "DisplayWaitVblankStartMultiCB "};
+        "ReferSemaStatus ", "CtrlPeekBufferPositive ", "DisplayWaitVblankStartMultiCB ",
+        "CancelSema ", "SleepThread ", "WakeupThread ", "AtracDecodeOriginal "};
     std::array<std::uint64_t,sampled_prefixes.size()> seen{},omitted{};
     mutable std::mutex mutex_;
     void push_back(std::string message){
@@ -199,7 +201,7 @@ public:
         calls.summarize(std::cout);
         watch_write_summary(std::cout);kon_counter_summary(std::cout);kon_step_summary(std::cout);
         std::cout<<"native_masked_context_switches="<<masked_context_switches_<<'\n';
-        for(const auto& transition:interrupt_transitions_)std::cout<<"native_interrupt_transition "<<transition<<'\n';
+        for(const auto& t:interrupt_transitions_)std::cout<<"native_interrupt_transition "<<t.operation<<" elapsed_us="<<t.us<<" uid="<<t.uid<<" ra="<<psprecomp::hex32(t.ra)<<" arg="<<psprecomp::hex32(t.arg)<<" enabled="<<t.enabled<<" callback_depth="<<t.callback_depth<<" cri_depth="<<t.cri_depth<<" cri_saved_mask="<<t.saved_mask<<'\n';
         account_running();for(const auto& [uid,t]:threads)std::cout<<"native_task uid="<<uid<<" name="<<t.name<<" priority="<<t.priority<<" ready="<<t.ready<<" finished="<<t.finished<<" wait="<<static_cast<unsigned>(t.wait)<<" wait_id="<<t.wait_id<<" pc="<<psprecomp::hex32(t.context.pc)<<" ra="<<psprecomp::hex32(t.context.gpr[31])<<" runtime_us="<<t.running_us<<'\n';
         for(const auto& [uid,m]:mutexes_.objects)if(m.count){const auto s=mutex_lock_site_[uid];std::cout<<"native_mutex uid="<<uid<<" name="<<m.name<<" count="<<m.count<<" owner="<<m.owner<<" locked_by="<<s.thread<<" ra="<<psprecomp::hex32(s.ra)<<" pc="<<psprecomp::hex32(s.pc)<<" at_us="<<s.us<<" callback_depth="<<s.callback_depth<<" interrupts="<<s.interrupts<<'\n';}
         display_.update(clock_.system_microseconds());
@@ -643,7 +645,7 @@ public:
             const double ratio=per_long/per_short;
             if(ratio<0.8 || ratio>1.25)continue;
             const auto address=0x08800000u+std::uint32_t(i*4u);flagged.push_back(address);
-            if(flagged.size()<=400)std::cout<<"native_speed_audit_word address="<<psprecomp::hex32(address)<<" kind="<<(as_float?"float":"int")<<" per_frame="<<per_short<<" long_over_short="<<ratio<<" value="<<(as_float?double(std::bit_cast<float>(speed_audit_prev[i])):double(std::int32_t(speed_audit_prev[i])))<<'\n';
+            if(flagged.size()<=6000)std::cout<<"native_speed_audit_word address="<<psprecomp::hex32(address)<<" kind="<<(as_float?"float":"int")<<" per_frame="<<per_short<<" long_over_short="<<ratio<<" changes="<<changed<<" same="<<speed_audit_same[i]<<" step="<<std::int32_t(speed_audit_first[i])<<" bits="<<psprecomp::hex32(speed_audit_prev[i])<<" value="<<(as_float?double(std::bit_cast<float>(speed_audit_prev[i])):double(std::int32_t(speed_audit_prev[i])))<<'\n';
         }
         std::cout<<"native_speed_audit frames="<<speed_audit_frames[0]<<"+"<<speed_audit_frames[1]<<" tick_ratio="<<tick_ratio<<" per_frame_words="<<flagged.size()<<'\n';
         // Plausible floats (|x| 0.01..10000): also watch every other word holding
@@ -727,7 +729,7 @@ public:
     void set_gpu_raster(kon::NativeGpuRaster* backend){
         renderer_.set_gpu_raster(backend);gpu_raster_backend_=backend;
         // Internal resolution: presentations show the enlarged buffer when one exists.
-        display_.set_hires_source([backend](std::uint32_t address){return backend->hires_view(address);});
+        display_.set_hires_source([backend](std::uint32_t address,unsigned stride){return backend->hires_view(address,stride);});
     }
     kon::NativeGpuRaster* gpu_raster_backend_=nullptr;
     void set_sync_show(bool sync){renderer_.set_sync_show(sync);}
@@ -1166,7 +1168,8 @@ public:
             try{renderer_.wait_presents(2);}catch(const std::exception& error){rt.stop(error.what());return;}
             if(!raw_wait){
                 const auto stamp=clock_.system_microseconds();
-                pc_start=logic_rate.pace(stamp);
+                if(logic_frame_start_ && stamp>logic_frame_start_)kon::platform::report_frame(stamp-logic_frame_start_,logic_rate.target());
+                pc_start=logic_rate.pace(stamp);controls_.align_sample(pc_start);logic_frame_start_=std::max(stamp,pc_start);
                 if(adaptive_enabled){
                     if(!adaptive_proj_stamp || stamp<adaptive_proj_stamp || stamp-adaptive_proj_stamp>=1000000){
                         adaptive_in_3d=adaptive_proj_stamp && stamp>=adaptive_proj_stamp && (projected_draws_-adaptive_proj_last)>500;
@@ -1937,7 +1940,7 @@ public:
 private:
     std::vector<std::array<std::uint64_t,6>> frame_samples_;
     std::uint64_t next_frame_sample_us_=0;
-    std::uint64_t interrupt_suspend_calls_=0,interrupt_resume_calls_=0,next_progress_us_=5000000,next_capture_us_=0;
+    std::uint64_t interrupt_suspend_calls_=0,interrupt_resume_calls_=0,next_progress_us_=5000000,next_freeze_check_us_=5000000,next_capture_us_=0;
 public: std::uint64_t capture_begin_us=0; // --capture-begin-ms: periodic captures start here (diagnostics)
 private:
     std::uint64_t nonblocking_semaphore_waits_=0;
@@ -2046,7 +2049,9 @@ private:
     kon::KernelSignals signals_;
     std::uint32_t ctrl_cycle_=0,ctrl_mode_=0;
     bool interrupts_enabled_=true;
-    std::deque<std::string> interrupt_transitions_;
+    // Formatted only in the final report: thousands happen per second.
+    struct InterruptTransition {const char* operation;std::uint64_t us;std::uint32_t uid,ra,arg;bool enabled;std::size_t callback_depth;std::uint32_t cri_depth,saved_mask;};
+    std::deque<InterruptTransition> interrupt_transitions_;
     std::uint64_t masked_context_switches_=0;
     enum class InterruptObservation : unsigned {PostImport,Suspend,Resume};
     struct InterruptSnapshot {
@@ -2076,7 +2081,7 @@ private:
     }
     void record_interrupt_transition(const psprecomp::AllegrexContext& c,bool enabled,const char* operation){
         if(interrupt_transitions_.size()==32)interrupt_transitions_.pop_front();
-        interrupt_transitions_.push_back(std::string(operation)+" elapsed_us="+std::to_string(clock_.system_microseconds())+" uid="+std::to_string(psprecomp::runtime_thread_uid())+" ra="+psprecomp::hex32(c.gpr[31])+" arg="+psprecomp::hex32(c.gpr[4])+" enabled="+std::to_string(enabled)+" callback_depth="+std::to_string(callback_depth_)+" cri_depth="+std::to_string(rt.memory().load32(0x08AF4400u))+" cri_saved_mask="+std::to_string(rt.memory().load32(0x08AF443Cu)));
+        interrupt_transitions_.push_back({operation,clock_.system_microseconds(),static_cast<std::uint32_t>(psprecomp::runtime_thread_uid()),c.gpr[31],c.gpr[4],enabled,static_cast<std::size_t>(callback_depth_),rt.memory().load32(0x08AF4400u),rt.memory().load32(0x08AF443Cu)});
     }
     const psprecomp::Elf32Image& image_;
     const kon::ContentMount& content_;
@@ -2346,7 +2351,12 @@ private:
         }
         if(runtime_limit_us && now>=runtime_limit_us){rt.stop("Diagnostic runtime limit reached");return;}
         if(result_deadline_us && now>=result_deadline_us){rt.stop("Result screen reached");return;}
-        if(now>=next_progress_us_){next_progress_us_=now+5000000;const auto latency=display_.take_latency();check_freeze();
+        if(now>=next_freeze_check_us_){next_freeze_check_us_=now+5000000;check_freeze();}
+        // The report waits for the render thread and the GPU, which costs a
+        // late frame: frequent only in timed diagnostic runs.
+        if(now>=next_progress_us_){
+            static const std::uint64_t forced=[]{const char* v=std::getenv("KON_PROGRESS_SECONDS");return v?std::strtoull(v,nullptr,10):0u;}();
+            next_progress_us_=now+(forced?forced:runtime_limit_us?5u:60u)*1000000u;const auto latency=display_.take_latency();
             try{renderer_.drain();}catch(const std::exception& error){rt.stop(error.what());return;} // counters below belong to the render thread
             if(renderer_.async())std::cout<<"native_draw_storage elapsed_ms="<<now/1000u<<" retained_bytes="<<renderer_.retained_draw_bytes()<<'\n';
             std::cout<<"native_progress elapsed_ms="<<now/1000u<<" active_uid="<<psprecomp::runtime_thread_uid()<<" pc="<<psprecomp::hex32(rt.cpu().pc)<<" ra="<<psprecomp::hex32(rt.cpu().gpr[31])<<" draw_pixels="<<renderer_.draw_pixels<<" render_clear_us="<<render_time_us_[0]<<" render_2d_us="<<render_time_us_[1]<<" render_3d_us="<<render_time_us_[2]<<" projected_draws="<<projected_draws_<<" gpu_clear_primitives="<<renderer_.gpu_clear_primitives<<" gpu_clear_pixels="<<renderer_.gpu_clear_pixels<<" gpu_triangle_primitives="<<renderer_.gpu_triangle_primitives<<" gpu_triangle_pixels="<<renderer_.gpu_triangle_pixels<<" render_gpu_batch_us="<<gpu_batch_time_us<<" gpu_raster_primitives="<<renderer_.gpu_raster_primitives<<" gpu_raster_pixels="<<renderer_.gpu_raster_pixels<<" texture_cache_preparations="<<renderer_.texture_cache_preparations<<" texture_cache_hits="<<renderer_.texture_cache_hits<<" submitted_frames="<<display_.submitted_frames()<<" gpu_resident_words_reused="<<renderer_.gpu_resident_words_reused<<" gpu_collect_wait_us="<<renderer_.gpu_collect_wait_us<<" gpu_upload_us="<<renderer_.gpu_profile()[0]/1000u<<" gpu_shade_us="<<renderer_.gpu_profile()[1]/1000u<<" gpu_readback_us="<<renderer_.gpu_profile()[2]/1000u<<" gpu_dispatches="<<renderer_.gpu_profile()[3]<<" gpu_barriers="<<renderer_.gpu_profile()[4]<<" gpu_tile_job_pixels="<<renderer_.gpu_profile()[5]<<" input_latency_avg_us="<<(latency.frames?latency.total_us/latency.frames:0)<<" input_latency_max_us="<<latency.max_us<<" render_drains="<<renderer_.async_drains<<" drain_wait_us="<<renderer_.drain_wait_us<<" present_wait_us="<<renderer_.present_wait_us<<" vram_service_syncs="<<vram_service_syncs_<<" vram_hook_calls="<<vram_hook_calls_<<" vram_hook_collects="<<vram_hook_collects_<<" queued_draws="<<renderer_.pending_draws<<" queue_flushes="<<renderer_.pending_flushes<<" nonfinite_triangles="<<renderer_.nonfinite_triangles<<" overlap_waits="<<renderer_.overlap_waits[0]<<","<<renderer_.overlap_waits[1]<<","<<renderer_.overlap_waits[2]<<","<<renderer_.overlap_waits[3]<<","<<renderer_.overlap_waits[4]<<","<<renderer_.overlap_waits[5]<<" draw_covered_pixels="<<renderer_.draw_covered_pixels<<" display_present_us="<<display_.present_us()<<" presenter="<<display_.presenter()<<" hires_presents="<<display_.hires_presents()<<" hires_fallback_tiles="<<display_.hires_fallback_tiles()<<" hires_bad_presents="<<display_.hires_bad_presents()<<" idle_wait_us="<<idle_wait_us_<<" hook_collect_wait_us="<<hook_collect_wait_us<<" vblank_caught_up="<<vblank_caught_up_<<" masked_blocks="<<masked_blocks_<<" logic_ticks="<<logic_rate.published_ticks<<" logic_steps30="<<logic_rate.published_steps30<<" batch_clears="<<renderer_.batch_clear_primitives<<" flush_clear_vram="<<renderer_.flush_reasons[1]<<" flush_unsafe="<<renderer_.flush_reasons[2]<<" flush_identity="<<renderer_.flush_reasons[3]<<" flush_capacity="<<renderer_.flush_reasons[4]<<" texture_compared_bytes="<<kon::NativeTexture::compared_bytes()<<" vram_texture_flushes="<<renderer_.vram_texture_flushes<<" gpu_submits="<<renderer_.gpu_profile()[3]<<" vblank_waits="<<vblank_waits_[0]<<","<<vblank_waits_[1]<<","<<vblank_waits_[2]<<","<<vblank_waits_[3]<<" time_calls="<<time_calls_[0]<<","<<time_calls_[1]<<","<<time_calls_[2]<<","<<time_calls_[3]<<" guest_task_us="<<[&]{std::uint64_t total=0;for(const auto& [uid,t]:threads)total+=t.running_us;return total;}()<<"\n";
@@ -2415,6 +2425,7 @@ private:
             (t.priority==best->priority && t.order<best->order)))best=&t;
         return best;
     }
+    std::uint64_t logic_frame_start_=0; // when the current logic frame was due to start
     std::uint64_t idle_wait_us_=0,hook_collect_wait_us=0,vram_hook_calls_=0,vram_hook_collects_=0; // host time with every guest task waiting
     void dispatch_next(psprecomp::AllegrexContext& c) {
         // The interrupt state belongs to the thread context, as on the PSP: a
@@ -3012,7 +3023,7 @@ int main(int argc,char** argv) {
             if(!internal_scale){const auto saved=kon::read_port_setting(services.port_settings_file(),"internal_scale");try{internal_scale=saved?std::stoul(*saved):1u;}catch(const std::exception&){internal_scale=1u;}}
             if(internal_scale<1 || internal_scale>4 || !gpu_clear->set_internal_scale(internal_scale))internal_scale=1;
 #ifdef __ANDROID__
-            services.adaptive_enabled=kon::read_port_setting(services.port_settings_file(),"adaptive_scale").value_or("1")=="1";
+            services.adaptive_enabled=kon::read_port_setting(services.port_settings_file(),"adaptive_scale").value_or("0")=="1";
             services.adaptive_scale.reset(internal_scale);
 #endif
             services.set_sync_show(internal_scale>1 && std::getenv("KON_SYNC_HIRES_SHOW"));

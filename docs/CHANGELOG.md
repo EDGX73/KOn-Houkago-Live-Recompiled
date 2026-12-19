@@ -3,6 +3,71 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.7.0](RELEASE_0.7.0.md) — 19 de diciembre
+
+- **Tiempos a 60 y 120 FPS (Windows y Android):** la tarjeta «Tension Up!» /
+  «Tension Down» se cortaba (0,98 s a 120 FPS en vez de 2,33 s) y el personaje
+  aparecía cortado a mitad del giro; los fundidos de pantalla a blanco/negro
+  iban hasta 4 veces más rápidos (0,12 s en vez de ~0,45 s); también se
+  corrigen una animación secundaria de materiales y tres esperas contadas en
+  fotogramas (historia/menú, modo Cagayake de canción y pantalla de
+  resultados). Ahora duran lo mismo a cualquier FPS (medido a 120 FPS:
+  tarjeta 2,28 s y fundido ~0,45 s). A 30 FPS ya era correcto.
+- **Vulkan a 4× (Windows y Android):** los lotes se separan por clases de
+  dibujo para conservar el orden de mezcla y profundidad; se corrigen errores
+  de color entre capas, la repetición de un mismo color en muestras distintas
+  de texturas HD y el intercambio de rojo y azul en la presentación de Android.
+  En Android, las resoluciones ampliadas (2×–4×) usan por defecto rasterizado
+  por hardware Vulkan, con el camino de cómputo como reserva; en Windows sigue
+  el de cómputo por defecto.
+- **Sincronización con la pantalla (Android 13 o posterior):** el juego sigue
+  el refresco real de la pantalla (un panel «120 Hz» va a unos 120,14 Hz)
+  moviendo su reloj de fotogramas unos microsegundos; el ritmo de la música y
+  el juicio no cambian porque el juego avanza por tiempo real. La lectura del
+  mando y del táctil se alinea con el inicio de cada fotograma en vez de tener
+  su propio reloj. El presentador guarda hasta 2 fotogramas, descarta los
+  caducados y, si se queda un fotograma de más en cola, el ritmo retrocede un
+  refresco para vaciarla y no sumar retraso. Alrededor de un 18 % menos de ciclos de CPU por segundo en Sunday
+  Siesta y 39 % menos en los hilos auxiliares.
+- **Rendimiento Android:** los hilos que producen fotogramas piden prioridad y
+  núcleos rápidos, y en Android 13 o posterior usan una sesión de rendimiento
+  del sistema cuando está disponible. Las texturas se decodifican por imagen
+  completa en lugar de texel a texel y la caché de texturas decodificadas en
+  GPU sube a 256 entradas (128 MiB).
+- **Medición en Galaxy S24 Ultra (Adreno 750, binario final, 4× fija, objetivo
+  120 FPS, sin resolución adaptable, grabador apagado, tiempos reales de
+  pantalla de SurfaceFlinger, canción entre los segundos 107 y 232, teléfono
+  conectado y sin enfriar entre canciones):** Sunday Siesta, 120,02 FPS de media en
+  pantalla (peor segundo 117; 15 retrasos de un refresco entre unos 15.000;
+  máximo 16,6 ms en pantalla) y de 38,3 a 44,2 °C; Humming Bird, 120,10 FPS
+  (peor segundo 119; 4 retrasos; máximo 16,6 ms) y de 42,3 a 45,1 °C. Una
+  tanda anterior tuvo de 12 a 16 retrasos por canción y un fotograma de 25 ms
+  en cada una. El retraso mediano entre fotograma entregado y pantalla fue de
+  16,0 y 19,7 ms, parecido al de antes de la sincronización (18–19,5 ms). Antes de estos cambios, en
+  caliente: 119,4–119,6 FPS, peor segundo 106–111, 73–94 refrescos repetidos y
+  cortes de hasta 33 ms. Medido solo en un Galaxy S24 Ultra, en esas dos
+  canciones y sin jugar a mano. El ajuste de 120 FPS es un objetivo, no una
+  garantía. La incidencia de Humming Bird de 0.6.0 no se reproduce en las
+  grabaciones completas de 0.7.0, pero sigue pendiente de confirmación manual y
+  no se da por cerrada.
+- **Resolución adaptable:** desactivada por defecto en Android; se conserva la
+  preferencia guardada de instalaciones anteriores. Para resolución fija hay
+  que desmarcarla en Ajustes y reiniciar el juego si estaba activada.
+- **Listas GE:** `CALL`/`RET` restaura la dirección de offset para `VADDR`
+  relativo y los datos de matriz o huesos fuera de su array se ignoran sin
+  volver al índice 0; la prueba de profundidad `ALWAYS` sin escritura se omite.
+- **Actualización Android (comprobada en Galaxy S24 Ultra con una copia de la
+  app con otro identificador):** instalar la 0.7.0 sobre la 0.6.1 conservó la
+  partida, la ISO importada, los ajustes y la caché de compilación; pulsar
+  **Preparar juego** recompiló 5 de 137 unidades en unos 25 s y el juego
+  arrancó. Una preparación completa con la 0.6.1 tardó unos 6 min 34 s. Tras
+  instalar hay que volver a pulsar **Preparar juego**; los archivos ya
+  importados y las partidas se conservan y, si sigue la caché de la 0.6.1,
+  solo se recompilan las partes cambiadas. Siguen sin probarse: preparar desde
+  cero con la 0.7.0, jugar a mano y otros móviles.
+- **Preparación del juego (Android):** al terminar **Preparar juego**, el texto
+  «Preparando el juego…» ya no se queda en pantalla.
+
 ## [0.6.1](RELEASE_0.6.1.md) — 17 de diciembre
 
 - **Memoria y presentación Vulkan (Windows y Android):** eliminada la reserva

@@ -51,7 +51,13 @@ final class GameBuilder {
     }
 
     static final String MODULE_ABI = "kon-android-game-v1";
-    static final String LOGIC_PATCH_VERSION = "logic-rate-v2+sha256:e090dbd6f7abfe7d4173fd426525ecfcdce7abaeeea5262d111b0503fa536795";
+    static final String LOGIC_PATCH_VERSION = "logic-rate-v3+sha256:1d33f1b0e39ecb5fdf6ec892add4e868053928e1f6a6dc3696823384cb49a01f";
+    /**
+     * Part of every compile-cache key. The key already hashes each patched source, so this
+     * stays at the 0.6.1 value: a new logic patch only recompiles the units it changes.
+     */
+    private static final String COMPILE_CACHE_ID =
+            "logic-rate-v2+sha256:e090dbd6f7abfe7d4173fd426525ecfcdce7abaeeea5262d111b0503fa536795";
     /** sha256 of the decrypted pkon.elf (src/boot_probe.cpp, kElfHash). */
     static final String ELF_SHA256 = GamePack.ELF_SHA256;
 
@@ -523,7 +529,7 @@ final class GameBuilder {
         TuCache.cleanTemporary(tuCache);
 
         final File compiler = binary("libclang.so");
-        final String compilerHash = CorpusPatch.identity(TuCache.sha256(compiler), "", LOGIC_PATCH_VERSION);
+        final String compilerHash = CorpusPatch.identity(TuCache.sha256(compiler), "", COMPILE_CACHE_ID);
         final List<String> flags = compileFlags();
         final String flagsString = String.join(" ", flags);
         final int jobs = autoJobs();

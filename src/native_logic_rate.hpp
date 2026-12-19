@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/display_phase.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -81,11 +82,17 @@ public:
     std::uint64_t pace(std::uint64_t now){
         // PC rates are exact (165 FPS is 165 frames per real second); game time
         // still counts PSP ticks of 1001000/60 us from the real elapsed time.
-        double period=original()?2.0*kTickUs:1000000.0/double(target_);
+        double period=original()?2.0*kTickUs:1000000.0/double(target_),shift=0.0;
+        // In step with the screen, when its refresh matches the target rate.
+        const auto& display=platform::DisplayPhase::instance();
+        const double locked=original() || fixed_step_ || jitter_?0.0:platform::DisplayPhase::locked_period(period,display.period_us.load(std::memory_order_relaxed));
+        if(locked>0.0){period=locked;shift=platform::DisplayPhase::step(display.error_us.load(std::memory_order_relaxed));}
         if(jitter_)period*=(flip_=!flip_)?0.6:1.4;
         double start=double(now),elapsed=period;
         if(have_last_){
-            due_+=period;if(double(now)-due_>2.0*period)due_=double(now);
+            due_+=period+shift;
+            // Locked: whole refreshes are skipped, keeping the alignment.
+            if(const double late=double(now)-due_;late>2.0*period)due_=locked>0.0?due_+std::floor(late/period)*period:double(now);
             start=std::max(double(now),due_);elapsed=fixed_step_?period:start-last_start_;
         }else due_=start;
         last_start_=start;have_last_=true;realign_=false;

@@ -45,6 +45,12 @@ public:
     // PC frame-rate modes sample once per logic frame (0 = the game's cycle):
     // the game blocks on each read until a new sample exists.
     void set_frame_interval(std::uint64_t microseconds){frame_interval_=microseconds;}
+    // The next logic frame starts at `start`: its sample is due by then. With
+    // a clock of their own, samples held frames back by a varying part of a
+    // period and kept the frame timeline from following the screen.
+    void align_sample(std::uint64_t start){
+        if(frame_interval_ && next_>start)next_=std::max(start,next_>interval()?next_-interval()+1u:start);
+    }
     std::uint64_t next_sample() const{return next_;}
     void update(std::uint64_t now){
         if(!next_)next_=now;
