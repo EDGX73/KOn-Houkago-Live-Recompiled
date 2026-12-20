@@ -121,6 +121,11 @@ int main(){
         using Phase=kon::platform::DisplayPhase;auto& phase=Phase::instance();
         check(Phase::locked_period(1e6/120,8323.5)==8323.5 && Phase::locked_period(1e6/60,8323.5)==16647.0 && Phase::locked_period(1e6/90,8323.5)==0.0 && Phase::locked_period(1e6/120,16647.0)==0.0 && Phase::locked_period(1e6/120,0.0)==0.0,"Refresh matching");
         check(Phase::step(1e9)==40.0 && Phase::step(-100.0)==-1.0 && Phase::wrap(8000.0,8323.5)==-323.5,"Phase correction bounds");
+        {kon::platform::RefreshMeter meter;double shown=1e6,period=0.0;
+         for(unsigned n=0;n<200;++n){shown+=12*8467.0;period=meter.sample(shown+(n%3)*300.0,8333.3);}
+         check(std::abs(period-8467.0)<6.0 && Phase::locked_period(1e6/120,period)==period,"A 118 Hz panel announced as 120");
+         for(unsigned n=0;n<3;++n){shown+=100000.0;period=meter.sample(shown,16666.7);}
+         check(period==16666.7,"A new refresh rate starts again");}
         kon::NativeLogicRate locked;locked.set_target(120);phase.period_us=8323.5;phase.error_us=0.0;
         auto t=locked.pace(30'000'000);const auto first=t;for(unsigned n=0;n<1200;++n)t=locked.pace(t+3000);
         check(t-first>=1200u*8323.5-2 && t-first<=1200u*8323.5+2,"Frames do not follow the refresh");

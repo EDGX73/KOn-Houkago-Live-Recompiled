@@ -25,10 +25,11 @@ struct DisplayPhase {
     std::atomic<double> error_us{0.0};  // shift that would put frames where they should arrive
     static DisplayPhase& instance(){static DisplayPhase phase;return phase;}
     // Frame period in whole refreshes when `nominal` matches them, else 0.
+    // "120 Hz" panels are up to 2 % off (the AYN Thor's runs at 118.1).
     static double locked_period(double nominal,double refresh){
         if(refresh<=0.0 || nominal<=0.0)return 0.0;
         const double locked=refresh*std::max(1.0,std::round(nominal/refresh));
-        return std::abs(locked/nominal-1.0)<0.005?locked:0.0;
+        return std::abs(locked/nominal-1.0)<0.025?locked:0.0;
     }
     // Timeline correction for one frame: slow enough to be invisible.
     static double step(double error){return std::clamp(error*0.01,-40.0,40.0);}
@@ -55,6 +56,24 @@ public:
     void reset(){*this=PostBacklog{};}
 private:
     double last_=0.0,depth_=0.0,lowest_=1000.0;unsigned count_=0;bool lasting_=false;
+};
+// Real refresh period from the times the compositor gives its frames. Some
+// systems announce the nominal one: the AYN Thor says 8.333 ms and shows a
+// frame every 8.467 ms, which dropped more than one frame per second.
+class RefreshMeter {
+public:
+    double sample(double shown,double announced){
+        if(std::abs(announced/nominal_-1.0)>0.05){nominal_=announced;elapsed_=refreshes_=0.0;last_=0.0;}
+        const double passed=shown-last_,count=std::round(passed/period());
+        if(last_>0.0 && passed>0.0 && passed<400000.0){elapsed_=elapsed_*0.98+passed;refreshes_=refreshes_*0.98+count;}
+        last_=shown;return period();
+    }
+    double period()const{
+        const double measured=refreshes_>100.0?elapsed_/refreshes_:nominal_;
+        return std::abs(measured/nominal_-1.0)<0.025?measured:nominal_;
+    }
+private:
+    double nominal_=1.0,elapsed_=0.0,refreshes_=0.0,last_=0.0;
 };
 #ifdef __ANDROID__
 // Refresh period and buffer deadlines as the compositor predicts them.
@@ -83,15 +102,17 @@ public:
     void stop(){stop_=true;if(thread_.joinable())thread_.join();std::lock_guard lock(mutex_);period_us_=deadline_us_=cosine_=sine_=0.0;backlog_.reset();DisplayPhase::instance().period_us=0.0;DisplayPhase::instance().error_us=0.0;}
     // Presenter: a frame was ready at `ready`, before any wait for a window
     // buffer (that wait follows the screen and would hide the real phase).
-    void arrived(std::chrono::steady_clock::time_point ready){
+    void arrived(std::chrono::steady_clock::time_point ready,bool copied){
         double deadline,period;{std::lock_guard lock(mutex_);deadline=deadline_us_;period=period_us_;}
         auto& phase=DisplayPhase::instance();
         const double now=std::chrono::duration<double,std::micro>(ready.time_since_epoch()).count();
         if(period<=0.0 || now-deadline>1000000.0){phase.period_us=0.0;phase.error_us=0.0;cosine_=sine_=0.0;backlog_.reset();return;}
         // Wanted: almost a period before the deadline, as copying it to the
-        // window takes part of that. Late frames have that margin; early ones
+        // window takes part of that; drawn by the GPU it is handed over at
+        // once and needs room on the early side too, or any jitter puts two
+        // frames in one refresh and none in the next. Late frames have that margin; early ones
         // just wait their turn. The average is taken around the cycle.
-        const double angle=DisplayPhase::wrap(deadline-0.95*period-now,period)*kTurn/period;
+        const double angle=DisplayPhase::wrap(deadline-(copied?0.95:0.75)*period-now,period)*kTurn/period;
         cosine_+=(std::cos(angle)-cosine_)/32.0;sine_+=(std::sin(angle)-sine_)/32.0;
         phase.error_us=backlog_.lasting()?period:std::atan2(sine_,cosine_)*period/kTurn;phase.period_us=period;
     }
@@ -112,10 +133,10 @@ private:
         // arriving up to one refresh before the frame is shown still make it
         // (measured: 8.4 ms at 120 Hz, 5 ms after the announced deadline).
         const double first=std::max(self.deadline_(data,0)/1000.0,shown-period);
-        std::lock_guard lock(self.mutex_);self.deadline_us_=first;self.period_us_=period;
+        std::lock_guard lock(self.mutex_);self.deadline_us_=first;self.period_us_=self.meter_.sample(shown,period);
     }
     std::thread thread_;std::atomic<bool> stop_{false};bool sampled_=false;
-    std::mutex mutex_;double deadline_us_=0.0,period_us_=0.0;
+    std::mutex mutex_;double deadline_us_=0.0,period_us_=0.0;RefreshMeter meter_; // sampler thread only
     double cosine_=0.0,sine_=0.0;PostBacklog backlog_; // presenter thread only
     void*(*choreographer_)()=nullptr;void(*post_)(void*,void(*)(const void*,void*),void*)=nullptr;
     std::size_t(*length_)(const void*)=nullptr;std::int64_t(*deadline_)(const void*,std::size_t)=nullptr,(*shown_)(const void*,std::size_t)=nullptr;

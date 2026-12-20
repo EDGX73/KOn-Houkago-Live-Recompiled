@@ -24,6 +24,7 @@
 
 namespace kon {
 class NativeWindow;
+struct NativeVulkanShare;
 namespace android_window {
 #ifdef __ANDROID__
 void set_surface(ANativeWindow* surface);
@@ -31,12 +32,14 @@ void clear_surface();
 void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height);
 void present_async_compose(ScanoutCompose compose,unsigned width,unsigned height);
 void set_target_fps(unsigned fps);
+void set_gpu(const NativeVulkanShare& share); // finished frames go to the window through this device
 void stop_presenter();
 bool focused();
 void set_focused(bool focused);
 bool closed();
 void set_closed(bool closed);
 void request_text(std::wstring description,std::wstring initial,unsigned limit);
+void request_menu();
 void set_active_window(NativeWindow* window);
 void clear_active_window(NativeWindow* window);
 void deliver_text_result(std::wstring text,bool accepted);
@@ -110,6 +113,11 @@ public:
     std::optional<TextInput> text_input_result(){
         std::lock_guard lock(mutex_);
         auto result=std::move(text_result_);text_result_.reset();return result;
+    }
+    void request_menu(){
+#ifdef __ANDROID__
+        android_window::request_menu();
+#endif
     }
     void set_online_handler(OnlineHandler handler){std::lock_guard lock(mutex_);online_handler_=std::move(handler);}
     static std::uint64_t host_us(){

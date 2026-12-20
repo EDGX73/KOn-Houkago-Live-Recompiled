@@ -245,6 +245,9 @@ float fedge(ivec2 a,ivec2 b,ivec2 p){
     return d.x*q.y-d.y*q.x;
 }
 
+// x = draw header << 1 | "covers the whole group". The flag is in the low bit
+// because the Adreno 740 driver drops the mask when it is kept in bit 31 and
+// then reads the draw header from a wild address (black 8x8 groups at 1x).
 shared uvec2 culledEntries[64];
 shared uint keptMask[2];
 shared uint statSums[272];
@@ -280,7 +283,7 @@ uvec4 shadeBatchFast1x(uvec2 gid,uvec2 lid){
             uint j=w0[e+1u];
             uint b0=w0[j+6u],b1=w0[j+7u],b2=w0[j+8u],b3=w0[j+9u];
             if(ox1>=b0&&oy1>=b1&&gx<b2&&gy<b3){
-                uint dtag=w0[e]|((gx>=b0&&gy>=b1&&ox1<b2&&oy1<b3)?0x80000000u:0u);
+                uint dtag=(w0[e]<<1u)|((gx>=b0&&gy>=b1&&ox1<b2&&oy1<b3)?1u:0u);
                 entry=uvec2(dtag,j);
                 atomicOr(keptMask[lane>>5u],1u<<(lane&31u));
             }
@@ -298,7 +301,7 @@ uvec4 shadeBatchFast1x(uvec2 gid,uvec2 lid){
             for(uint i=0u;i<n;++i){
                 uvec2 item=culledEntries[i];
                 uint j=item.y;
-                if((item.x&0x80000000u)==0u&&(x<w0[j+6u]||y<w0[j+7u]||x>=w0[j+8u]||y>=w0[j+9u]))continue;
+                if((item.x&1u)==0u&&(x<w0[j+6u]||y<w0[j+7u]||x>=w0[j+8u]||y>=w0[j+9u]))continue;
                 uint flags=w0[j+10u];
                 ivec2 a=ivec2(int(w0[j]),int(w0[j+1u]));
                 ivec2 b=ivec2(int(w0[j+2u]),int(w0[j+3u]));
@@ -318,7 +321,7 @@ uvec4 shadeBatchFast1x(uvec2 gid,uvec2 lid){
                     fa=feb*invA;fb=fec*invA;
                 }
                 counts.x++;
-                uint itemDraw=item.x&0x7FFFFFFFu;
+                uint itemDraw=item.x>>1u;
                 if(itemDraw!=draw){
                     draw=itemDraw;
                     ds=loadDraw(draw,1u,0u,0u);
@@ -418,7 +421,7 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
             uint j=w0[e+1u];
             uint b0=w0[j+6u],b1=w0[j+7u],b2=w0[j+8u],b3=w0[j+9u];
             if(ox1>=b0&&oy1>=b1&&ox0<b2&&oy0<b3){
-                uint dtag=w0[e]|((ox0>=b0&&oy0>=b1&&ox1<b2&&oy1<b3)?0x80000000u:0u);
+                uint dtag=(w0[e]<<1u)|((ox0>=b0&&oy0>=b1&&ox1<b2&&oy1<b3)?1u:0u);
                 entry=uvec2(dtag,j);
                 atomicOr(keptMask[lane>>5u],1u<<(lane&31u));
             }
@@ -436,7 +439,7 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
             for(uint i=0u;i<n;++i){
                 uvec2 item=culledEntries[i];
                 uint j=item.y;
-                if((item.x&0x80000000u)==0u&&(sx<w0[j+6u]||sy<w0[j+7u]||sx>=w0[j+8u]||sy>=w0[j+9u]))continue;
+                if((item.x&1u)==0u&&(sx<w0[j+6u]||sy<w0[j+7u]||sx>=w0[j+8u]||sy>=w0[j+9u]))continue;
                 uint flags=w0[j+10u];
                 ivec2 a=ivec2(int(w0[j]),int(w0[j+1u]))*iN;
                 ivec2 b=ivec2(int(w0[j+2u]),int(w0[j+3u]))*iN;
@@ -453,7 +456,7 @@ uvec4 shadeBatchHiresFast(uvec2 gid,uvec2 lid){
                     if(fea<0.0||feb<0.0||fec<0.0||(fea==0.0&&(flags&8u)==0u)||(feb==0.0&&(flags&16u)==0u)||(fec==0.0&&(flags&32u)==0u))continue;
                 }
                 counts.x++;
-                uint itemDraw=item.x&0x7FFFFFFFu;
+                uint itemDraw=item.x>>1u;
                 if(itemDraw!=draw){
                     draw=itemDraw;
                     ds=loadDraw(draw,N,pc.c.y,pc.c.z);

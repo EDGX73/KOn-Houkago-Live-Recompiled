@@ -1,0 +1,2 @@
+# The "Report a bug" button of the game opens a prefilled blank issue.
+blank_issues_enabled: true

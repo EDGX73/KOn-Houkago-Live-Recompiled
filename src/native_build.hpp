@@ -4,6 +4,7 @@
 #endif
 #include "kon_version.h"
 #include "native_build_policy.hpp"
+#include "ui_text.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -35,7 +36,7 @@
 namespace kon {
 inline std::string sha256_bytes(const void* data,std::size_t size){
     BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;unsigned char digest[32]{};
-    if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)!=0)throw std::runtime_error("SHA-256 no disponible");
+    if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)!=0)throw std::runtime_error(kon::tr("SHA-256 no disponible","SHA-256 unavailable"));
     auto status=BCryptCreateHash(alg,&hash,nullptr,0,nullptr,0,0);
     const auto* p=static_cast<const unsigned char*>(data);
     while(!status && size){
@@ -46,12 +47,12 @@ inline std::string sha256_bytes(const void* data,std::size_t size){
     if(!status)status=BCryptFinishHash(hash,digest,32,0);
     if(hash)BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg,0);
-    if(status)throw std::runtime_error("No se pudo calcular SHA-256");
+    if(status)throw std::runtime_error(kon::tr("No se pudo calcular SHA-256","Could not compute SHA-256"));
     static const char* hex="0123456789abcdef";std::string out;for(const auto b:digest){out+=hex[b>>4];out+=hex[b&15];}
     return out;
 }
 inline std::string read_file(const std::filesystem::path& path){
-    std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("No se puede leer "+path.string());
+    std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error(std::string(kon::tr("No se puede leer ","Cannot read "))+path.string());
     std::ostringstream s;s<<in.rdbuf();return s.str();
 }
 inline std::string read_text_or_empty(const std::filesystem::path& path){std::ifstream in(path,std::ios::binary);std::ostringstream s;s<<in.rdbuf();return s.str();}
@@ -59,7 +60,7 @@ inline void write_text(const std::filesystem::path& path,const std::string& text
     std::ofstream out(path,std::ios::binary|std::ios::trunc);
     out<<text;
     out.close();
-    if(!out)throw std::runtime_error("No se pudo escribir "+path.string());
+    if(!out)throw std::runtime_error(std::string(kon::tr("No se pudo escribir ","Could not write "))+path.string());
 }
 
 // Keep exceptions on the launching thread, including errors from file I/O
@@ -105,20 +106,20 @@ inline std::wstring quoted(const std::filesystem::path& p){return L"\""+p.wstrin
 inline void embed_resources(const std::filesystem::path& res,const std::filesystem::path& exe){
     const auto data=read_file(res);
     auto u16=[&](std::size_t at){
-        if(at>data.size() || data.size()-at<2)throw std::runtime_error("Archivo .res truncado");
+        if(at>data.size() || data.size()-at<2)throw std::runtime_error(kon::tr("Archivo .res truncado","Truncated .res file"));
         return std::uint16_t(std::uint8_t(data[at])|(std::uint8_t(data[at+1])<<8));
     };
     auto u32=[&](std::size_t at){return std::uint32_t(u16(at))|(std::uint32_t(u16(at+2))<<16);};
     struct Id{bool number;WORD value;std::wstring name;LPCWSTR get()const{return number?MAKEINTRESOURCEW(value):name.c_str();}};
     auto read_id=[&](std::size_t& at,std::size_t limit){
         Id id{};
-        if(at>limit || limit-at<2)throw std::runtime_error("Cabecera .res truncada");
+        if(at>limit || limit-at<2)throw std::runtime_error(kon::tr("Cabecera .res truncada","Truncated .res header"));
         if(u16(at)==0xFFFF){
-            if(limit-at<4)throw std::runtime_error("Identificador .res truncado");
+            if(limit-at<4)throw std::runtime_error(kon::tr("Identificador .res truncado","Truncated .res identifier"));
             id.number=true;id.value=u16(at+2);at+=4;
         }else{
             for(;;){
-                if(at>limit || limit-at<2)throw std::runtime_error("Nombre de recurso .res sin terminador");
+                if(at>limit || limit-at<2)throw std::runtime_error(kon::tr("Nombre de recurso .res sin terminador","Unterminated .res resource name"));
                 const auto ch=u16(at);at+=2;
                 if(!ch)break;
                 id.name+=wchar_t(ch);
@@ -130,26 +131,26 @@ inline void embed_resources(const std::filesystem::path& res,const std::filesyst
         HANDLE handle=nullptr;
         ~ResourceUpdateGuard(){if(handle)EndUpdateResourceW(handle,TRUE);}
     } guard{BeginUpdateResourceW(exe.wstring().c_str(),FALSE)};
-    if(!guard.handle)throw std::runtime_error("No se pudo poner el icono al juego");
+    if(!guard.handle)throw std::runtime_error(kon::tr("No se pudo poner el icono al juego","Could not set the game icon"));
     for(std::size_t at=0;at+8<=data.size();){
         const std::size_t size=u32(at),header=u32(at+4);
         if(header<32 || header>data.size()-at || size>data.size()-at-header)
-            throw std::runtime_error("Cabecera .res inválida");
+            throw std::runtime_error(kon::tr("Cabecera .res inválida","Invalid .res header"));
         const std::size_t header_end=at+header;
         std::size_t p=at+8;
         const auto type=read_id(p,header_end),name=read_id(p,header_end);
         p=(p+3)&~std::size_t(3);
-        if(p>header_end || header_end-p<8)throw std::runtime_error("Metadatos .res truncados");
+        if(p>header_end || header_end-p<8)throw std::runtime_error(kon::tr("Metadatos .res truncados","Truncated .res metadata"));
         const WORD language=u16(p+6);
         if(!(type.number && type.value==0 && name.number && name.value==0))
             if(!UpdateResourceW(guard.handle,type.get(),name.get(),language,const_cast<char*>(data.data()+header_end),DWORD(size)))
-                throw std::runtime_error("No se pudo poner el icono al juego");
+                throw std::runtime_error(kon::tr("No se pudo poner el icono al juego","Could not set the game icon"));
         const std::size_t step=(header+size+3)&~std::size_t(3);
         if(step<header || step>data.size()-at)break;
         at+=step;
     }
     HANDLE h=guard.handle;guard.handle=nullptr;
-    if(!EndUpdateResourceW(h,FALSE))throw std::runtime_error("No se pudo poner el icono al juego");
+    if(!EndUpdateResourceW(h,FALSE))throw std::runtime_error(kon::tr("No se pudo poner el icono al juego","Could not set the game icon"));
 }
 
 struct GameBuild {
@@ -169,7 +170,7 @@ struct GameBuild {
         return std::filesystem::is_regular_file(game(),ec) && !ec && !kit_id().empty() && read_text_or_empty(cache()/"built_with.txt")==kit_id();
     }
     void build(BuildProgress progress={}){
-        if(!has_toolkit())throw std::runtime_error("Falta la carpeta recomp junto al juego (vuelve a descomprimir el paquete)");
+        if(!has_toolkit())throw std::runtime_error(kon::tr("Falta la carpeta recomp junto al juego (vuelve a descomprimir el paquete)","The recomp folder is missing next to the game (extract the package again)"));
         std::filesystem::create_directories(cache());
         write_text(log(),"K-On! Houkago Live!! Recompiled " KON_VERSION_STRING "\n");
         // zig keeps its caches inside the installation folder too.
@@ -179,7 +180,7 @@ struct GameBuild {
         const auto objects=compile(corpus,progress);
         link(objects,progress);
         write_text(cache()/"built_with.txt",kit_id());
-        if(progress)progress("Juego preparado.",100);
+        if(progress)progress(kon::tr("Juego preparado.","Game prepared."),100);
     }
 private:
     // 1. Translation: regenerated when the disc, the translator or the patch changes.
@@ -188,22 +189,22 @@ private:
         std::string identity=sha256_of_file(elf())+" "+sha256_of_file(kit()/"psp_recomp.exe");
         for(const auto& e:std::filesystem::directory_iterator(kit()/"patches"))if(e.path().extension()==".py")identity+=" "+e.path().filename().string()+"="+sha256_of_file(e.path());
         if(std::filesystem::is_regular_file(corpus/"generated_registry.cpp") && read_text_or_empty(corpus/".identity")==identity){
-            if(progress)progress("Traducción del juego: ya hecha.",25);
-            else std::cout<<"  Traducción del juego: ya hecha.\n";
+            if(progress)progress(kon::tr("Traducción del juego: ya hecha.","Game translation: already done."),25);
+            else std::cout<<kon::tr("  Traducción del juego: ya hecha.\n","  Game translation: already done.\n");
             return corpus;
         }
-        if(progress)progress("Traduciendo el código del juego a PC (1-3 minutos)...",8);
-        else std::cout<<"  Traduciendo el código del juego a PC (1-3 minutos)...\n"<<std::flush;
+        if(progress)progress(kon::tr("Traduciendo el código del juego a PC (1-3 minutos)...","Translating the game code to PC (1-3 minutes)..."),8);
+        else std::cout<<kon::tr("  Traduciendo el código del juego a PC (1-3 minutos)...\n","  Translating the game code to PC (1-3 minutes)...\n")<<std::flush;
         const auto staging=cache()/"corpus.nuevo";std::filesystem::remove_all(staging);std::filesystem::create_directories(staging);
         SetEnvironmentVariableW(L"PSPRECOMP_PLAIN_AUTO",L"1");
         if(run_hidden(quoted(kit()/"psp_recomp.exe")+L" "+quoted(elf())+L" --auto "+quoted(staging)+L" 0x08804000 16384",root,log()))
-            throw std::runtime_error("La traducción del juego ha fallado (mira recomp_cache\\compilacion.log)");
+            throw std::runtime_error(kon::tr("La traducción del juego ha fallado (mira recomp_cache\\compilacion.log)","Game translation failed (see recomp_cache\\compilacion.log)"));
         if(read_text_or_empty(staging/"auto_codegen_report.json").find("\"import_wrappers\": 238")==std::string::npos)
-            throw std::runtime_error("La traducción no es la esperada (mira recomp_cache\\compilacion.log)");
-        if(progress)progress("Aplicando el parche de FPS de PC...",22);
-        else std::cout<<"  Aplicando el parche de FPS de PC...\n"<<std::flush;
+            throw std::runtime_error(kon::tr("La traducción no es la esperada (mira recomp_cache\\compilacion.log)","Unexpected translation result (see recomp_cache\\compilacion.log)"));
+        if(progress)progress(kon::tr("Aplicando el parche de FPS de PC...","Applying the PC FPS patch..."),22);
+        else std::cout<<kon::tr("  Aplicando el parche de FPS de PC...\n","  Applying the PC FPS patch...\n")<<std::flush;
         if(run_hidden(quoted(kit()/"python"/"python.exe")+L" -I "+quoted(kit()/"patches"/"apply_logic_rate_patch.py")+L" "+quoted(staging),root,log()))
-            throw std::runtime_error("El parche de FPS ha fallado (mira recomp_cache\\compilacion.log)");
+            throw std::runtime_error(kon::tr("El parche de FPS ha fallado (mira recomp_cache\\compilacion.log)","The FPS patch failed (see recomp_cache\\compilacion.log)"));
         write_text(staging/".identity",identity);
         std::filesystem::remove_all(corpus);std::filesystem::rename(staging,corpus);
         return corpus;
@@ -228,11 +229,11 @@ private:
         }
         std::sort(all.begin(),all.end(),[](const Job& a,const Job& b){return a.object<b.object;});
         if(todo.empty()){
-            if(progress)progress("Compilación: ya hecha.",92);
-            else std::cout<<"  Compilación: ya hecha.\n";
+            if(progress)progress(kon::tr("Compilación: ya hecha.","Compilation: already done."),92);
+            else std::cout<<kon::tr("  Compilación: ya hecha.\n","  Compilation: already done.\n");
         }else{
-            if(progress)progress("Compilando el juego (0 / "+std::to_string(todo.size())+")...",26);
-            else std::cout<<"  Compilando el juego ("<<todo.size()<<" partes; la primera vez tarda varios minutos)...\n"<<std::flush;
+            if(progress)progress(std::string(kon::tr("Compilando el juego (","Compiling the game ("))+"0 / "+std::to_string(todo.size())+")...",26);
+            else std::cout<<"  "<<kon::tr("Compilando el juego (","Compiling the game (")<<todo.size()<<kon::tr(" partes; la primera vez tarda varios minutos)...\n"," parts; the first time takes several minutes)...\n")<<std::flush;
             std::atomic<std::size_t> next=0,done=0;std::atomic<bool> failed=false;std::mutex print;
             MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
             const auto available=GlobalMemoryStatusEx(&memory)?memory.ullAvailPhys:0;
@@ -246,20 +247,20 @@ private:
                     const auto n=++done;std::lock_guard lock(print);
                     if(progress){
                         const unsigned pct=26u+unsigned((n*66u)/todo.size());
-                        progress("Compilando el juego ("+std::to_string(n)+" / "+std::to_string(todo.size())+")...",pct);
+                        progress(std::string(kon::tr("Compilando el juego (","Compiling the game ("))+std::to_string(n)+" / "+std::to_string(todo.size())+")...",pct);
                     }else std::cout<<"\r  "<<n*100/todo.size()<<" %   "<<std::flush;
                 }
             });
             if(!progress)std::cout<<"\n";
-            if(failed)throw std::runtime_error("La compilación ha fallado (mira recomp_cache\\compilacion.log)");
+            if(failed)throw std::runtime_error(kon::tr("La compilación ha fallado (mira recomp_cache\\compilacion.log)","Compilation failed (see recomp_cache\\compilacion.log)"));
         }
         std::vector<std::filesystem::path> objects;for(const auto& j:all)objects.push_back(j.object);
         return objects;
     }
     // 3. Linking with the port's runtime (recomp/lib), then the icon.
     void link(const std::vector<std::filesystem::path>& objects,const BuildProgress& progress){
-        if(progress)progress("Montando el ejecutable del juego...",95);
-        else std::cout<<"  Montando el ejecutable...\n"<<std::flush;
+        if(progress)progress(kon::tr("Montando el ejecutable del juego...","Assembling the game executable..."),95);
+        else std::cout<<kon::tr("  Montando el ejecutable...\n","  Assembling the executable...\n")<<std::flush;
         std::filesystem::create_directories(game().parent_path());
         auto slash=[](const std::filesystem::path& p){
             const auto u8=p.generic_u8string();
@@ -273,11 +274,11 @@ private:
         // data; a failed link never leaves a broken game behind.
         const auto staging=cache()/game().filename();std::filesystem::remove(staging);
         if(run_hidden(quoted(kit()/"zig"/"zig.exe")+L" c++ -target x86_64-windows-gnu -O2 @"+quoted(cache()/"link.rsp")+L" -o "+quoted(staging),root,log()) || !std::filesystem::is_regular_file(staging))
-            throw std::runtime_error("No se pudo montar el ejecutable (mira recomp_cache\\compilacion.log)");
+            throw std::runtime_error(kon::tr("No se pudo montar el ejecutable (mira recomp_cache\\compilacion.log)","Could not assemble the executable (see recomp_cache\\compilacion.log)"));
         embed_resources(kit()/"app.res",staging);
         std::error_code e;
         std::filesystem::rename(staging,game(),e);
-        if(e)throw std::system_error(e,"No se pudo reemplazar el ejecutable. Cierra el juego antes de actualizarlo");
+        if(e)throw std::system_error(e,kon::tr("No se pudo reemplazar el ejecutable. Cierra el juego antes de actualizarlo","Could not replace the executable. Close the game before updating it"));
         auto pdb=staging;pdb.replace_extension(".pdb");auto lib=staging;lib.replace_extension(".lib");
         if(std::filesystem::is_regular_file(pdb)){auto to=game();to.replace_extension(".pdb");std::filesystem::rename(pdb,to,e);}
         std::filesystem::remove(lib,e);

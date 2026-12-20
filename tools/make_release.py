@@ -18,6 +18,7 @@ Package contents:
   K-On Houkago Live Recompiled.exe   the only program to open (installs, builds, plays)
   LEEME.txt / README.txt
   manifest.json                       version and toolchain identity (updater)
+  novedades.md                        release notes copied from docs/RELEASE_<version>.md
   recomp/                             toolkit to build the game from the ISO:
     psp_recomp.exe, patches/*.py, include/ (PSPRecomp, MIT), lib/*.a (the port),
     app.res (icon), zig/ (compiler, MIT), python/ (embeddable CPython, PSF),
@@ -174,7 +175,7 @@ def check_output(path: Path) -> None:
     reject_link(path, info)
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f'Not a package directory: {path}')
-    allowed = {f'{NAME}.exe', 'LEEME.txt', 'manifest.json', 'config', 'recomp', 'tools', 'third_party'}
+    allowed = {f'{NAME}.exe', 'LEEME.txt', 'novedades.md', 'manifest.json', 'config', 'recomp', 'tools', 'third_party'}
     pending = [path]
     while pending:
         folder = pending.pop()
@@ -280,6 +281,9 @@ def build_package(a, staging: Path):
     (out / 'config').mkdir()
     (out / 'LEEME.txt').write_text(README.format(version=ver, ffmpeg=FFMPEG_VERSION,
                                                  ffmpeg_source=FFMPEG_SOURCE).replace('\n', '\r\n'), encoding='utf-8')
+    # Release notes travel with the package so the installed version explains
+    # its changes offline once (and the update ZIP replaces this file too).
+    shutil.copy2(ROOT / f'docs/RELEASE_{ver}.md', out / 'novedades.md')
     manifest = {'version': ver, 'toolchain': f'zig {ZIG_VERSION}; python {PYTHON_VERSION}'}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     audited = [out]

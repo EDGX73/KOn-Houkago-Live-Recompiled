@@ -13,7 +13,7 @@ class NativeAudioMixer {
 public:
     struct Diagnostics {std::uint64_t submitted_frames=0,completed_frames=0,played_frames=0,empty_queue_submissions=0,gap_count=0,gap_microseconds=0,max_gap_microseconds=0;unsigned queued_buffers=0;};
     struct Buffer {std::vector<std::int32_t> samples;unsigned cursor=0;std::uint32_t token=0;};
-    struct Channel {bool reserved=false;unsigned frames=0,format=0;int left=0,right=0;std::uint32_t next_token=1,completed=0,generation=0;std::uint64_t last_copy_us=0;std::deque<Buffer> queue;Diagnostics diagnostics;};
+    struct Channel {bool reserved=false;unsigned frames=0,format=0;int left=0,right=0;std::uint32_t next_token=1,completed=0,generation=0;std::uint64_t last_copy_us=0;std::deque<Buffer> queue;std::vector<std::vector<std::int32_t>> pool;Diagnostics diagnostics;};
     std::array<Channel,8> channels;
     void reserve(unsigned id,unsigned frames,unsigned format){auto& c=channels.at(id);if(!c.queue.empty())throw std::runtime_error("Cannot reserve a channel with pending PCM");const auto generation=c.generation+1u;if(!generation)throw std::runtime_error("Audio channel generation exhausted");c=Channel{};c.reserved=true;c.frames=frames;c.format=format;c.generation=generation;}
     std::uint32_t submit(unsigned id,std::span<const std::int16_t> source,std::uint64_t now){
@@ -21,7 +21,10 @@ public:
         if(source.size()!=static_cast<std::size_t>(c.frames)*input_channels)throw std::invalid_argument("Native audio PCM size does not match reserved channel");
         if(c.queue.size()>=kMaxQueued)throw std::runtime_error("Native audio queue is full; additional concurrent output requires a waiting writer");
         if(!c.next_token)throw std::runtime_error("Native audio completion token exhausted");
-        Buffer b;b.token=c.next_token++;b.samples.resize(c.frames*2u);
+        std::vector<std::int32_t> samples;
+        if(!c.pool.empty()){samples=std::move(c.pool.back());c.pool.pop_back();}
+        samples.resize(c.frames*2u);
+        Buffer b;b.token=c.next_token++;b.samples=std::move(samples);
         // Retain eight fractional gain bits across channel accumulation. Signed
         // shifts round negative values down, as the original mixer does.
         for(unsigned n=0;n<c.frames;++n){b.samples[n*2u]=static_cast<std::int32_t>((static_cast<std::int64_t>(source[n*input_channels])*c.left)>>7u);b.samples[n*2u+1u]=static_cast<std::int32_t>((static_cast<std::int64_t>(source[n*input_channels+input_channels-1u])*c.right)>>7u);}
@@ -58,7 +61,12 @@ public:
                 for(unsigned n=0;n<take*2u;++n)sums[copied*2u+n]+=b.samples[b.cursor*2u+n];
                 segments_.push_back({first_device_frame+copied,static_cast<unsigned>(take),0,id,c.generation});last_source_end_=std::max(last_source_end_,first_device_frame+copied+take);
                 b.cursor+=static_cast<unsigned>(take);copied+=static_cast<unsigned>(take);c.diagnostics.completed_frames+=take;
-                if(b.cursor==b.samples.size()/2u){c.completed=b.token;c.last_copy_us=now;c.queue.pop_front();}
+                if(b.cursor==b.samples.size()/2u){
+                    c.completed=b.token;c.last_copy_us=now;
+                    // Recycled storage keeps steady-state submits allocation-free.
+                    if(c.pool.size()<kMaxQueued)c.pool.push_back(std::move(b.samples));
+                    c.queue.pop_front();
+                }
             }
         }
         for(unsigned n=0;n<output.size();++n)output[n]=static_cast<std::int16_t>(std::clamp(sums[n]>>8u,std::int64_t{-32768},std::int64_t{32767}));
@@ -76,6 +84,15 @@ public:
         while(!segments_.empty() && segments_.front().accounted==segments_.front().frames)segments_.pop_front();
     }
     std::uint32_t remaining(unsigned id)const{std::uint64_t remaining=0;for(const auto& b:channels.at(id).queue)remaining+=b.samples.size()/2u-b.cursor;return static_cast<std::uint32_t>(remaining);}
+    // Frames from the next mixer position to the earliest front-buffer completion.
+    std::uint64_t frames_to_next_completion()const{
+        std::uint64_t next=0;
+        for(const auto& c:channels)if(!c.queue.empty()){
+            const auto& b=c.queue.front();const auto remaining=std::uint64_t(b.samples.size()/2u-b.cursor);
+            if(remaining && (!next || remaining<next))next=remaining;
+        }
+        return next;
+    }
     bool pending()const{for(const auto& c:channels)if(!c.queue.empty())return true;return last_source_end_>device_played_;}
     Diagnostics diagnostics(unsigned id)const{auto d=channels.at(id).diagnostics;d.queued_buffers=static_cast<unsigned>(channels.at(id).queue.size());return d;}
     // Device positions that went backwards and were clamped (diagnostics).

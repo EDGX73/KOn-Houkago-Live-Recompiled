@@ -14,6 +14,7 @@ SPEC.loader.exec_module(assets)
 class ReleaseAssetsTest(unittest.TestCase):
     def write_apk(self, path, omit="", corrupt=""):
         entries = ["assets/NOTICE.txt", "assets/licenses/INVENTORY.md",
+                   "assets/release_notes.md",
                    "lib/arm64-v8a/libkon_runtime.so", "lib/arm64-v8a/libkon_logicpatch.so"]
         entries += ["assets/toolchain/SOURCES/" + name for name in (
             "ffmpeg-8.1.tar.xz", "libiconv-1.19.tar.gz", "pspdecrypt-source.zip",
@@ -50,6 +51,7 @@ class ReleaseAssetsTest(unittest.TestCase):
             for suffix in ("windows", "actualizacion"):
                 with zipfile.ZipFile(root / f"K-On.Houkago.Live.Recompiled-v{version}-{suffix}.zip", "w") as archive:
                     archive.writestr("port/manifest.json", json.dumps(desktop))
+                    archive.writestr("port/novedades.md", "## English\n\n- Notes\n")
             apk = root / f"KOn-Houkago-Live-Recompiled-{version}-android.apk"
             self.write_apk(apk)
             metadata = {"versionName": version, "versionCode": 300, "apk": apk.name,
@@ -63,6 +65,27 @@ class ReleaseAssetsTest(unittest.TestCase):
             self.assertEqual(len(assets.validate_assets(root, root, version)), 5)
             apk.write_bytes(b"different apk")
             with self.assertRaises(ValueError):
+                assets.validate_assets(root, root, version)
+
+    def test_release_notes_are_required_in_both_windows_zips(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            version = "0.9.0"
+            desktop = {"version": version, "toolchain": "test compiler"}
+            for suffix in ("windows", "actualizacion"):
+                with zipfile.ZipFile(root / f"K-On.Houkago.Live.Recompiled-v{version}-{suffix}.zip", "w") as archive:
+                    archive.writestr("port/manifest.json", json.dumps(desktop))
+                    if suffix == "windows":
+                        archive.writestr("port/novedades.md", "## English\n\n- Notes\n")
+            (root / "manifest.json").write_text(json.dumps(desktop))
+            with self.assertRaisesRegex(ValueError, "missing release notes"):
+                assets.validate_assets(root, root, version)
+            for suffix in ("windows", "actualizacion"):
+                with zipfile.ZipFile(root / f"K-On.Houkago.Live.Recompiled-v{version}-{suffix}.zip", "w") as archive:
+                    archive.writestr("port/manifest.json", json.dumps(desktop))
+                    archive.writestr("port/novedades.md", "## English\n\n- Notes\n" if suffix == "windows"
+                                     else "## English\n\n- Other\n")
+            with self.assertRaisesRegex(ValueError, "release notes differ"):
                 assets.validate_assets(root, root, version)
 
 

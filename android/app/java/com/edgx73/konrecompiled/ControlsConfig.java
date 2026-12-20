@@ -91,7 +91,7 @@ final class ControlsConfig {
         final File file = file(root);
         final File parent = file.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("no se pudo crear config/");
+            throw new IOException(UiText.tr("no se pudo crear config/", "could not create config/"));
         }
         final List<String> lines = new ArrayList<>();
         boolean inXbox = false;

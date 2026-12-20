@@ -1,9 +1,10 @@
 package com.edgx73.konrecompiled;
 
-import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -18,6 +19,7 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -28,16 +30,27 @@ import java.util.List;
  * selection before starting the game. The runtime accepts rates above 30 only when the generated module
  * exports the matching logic-rate symbols.
  */
-public final class SettingsActivity extends Activity {
+public final class SettingsActivity extends LocalizedActivity {
     private static final int COLOR_PRIMARY = 0xFF880E4F;
     private static final int COLOR_TEXT = 0xFF2B2B2B;
     private static final int COLOR_MUTED = 0xFF666666;
+    private static final String[] STAT_KEYS = {
+            "stat_speed", "stat_resolution", "stat_temperature", "stat_frametime",
+            "stat_cpu", "stat_memory", "stat_battery"
+    };
+    private static final int[] STAT_LABELS = {
+            R.string.settings_stat_speed, R.string.settings_stat_resolution,
+            R.string.settings_stat_temperature, R.string.settings_stat_frametime,
+            R.string.settings_stat_cpu, R.string.settings_stat_memory,
+            R.string.settings_stat_battery
+    };
     /** True when the runtime APK includes the native Vulkan compute rasterizer. */
     private boolean vulkanBuildAvailable;
     /** True when Vulkan is currently active or selected. */
     private boolean internalScaleAvailable;
 
     private File gameRoot;
+    private RadioGroup appLanguages;
     private RadioGroup languages;
     private RadioGroup rendererGroup;
     private RadioGroup scales;
@@ -50,10 +63,19 @@ public final class SettingsActivity extends Activity {
     private CheckBox showFps;
     private CheckBox adaptiveScale;
     private CheckBox fullscreen;
+    private CheckBox videoAuto;
+    private Button recalculate;
+    private LinearLayout screenLimitBox;
+    private TextView screenLimitNotice;
+    private CheckBox[] statBoxes;
     private String currentLanguage;
     private String currentRenderer;
     private int currentScale;
     private int currentFps;
+    private int screenHz;
+    private int screenHeight;
+    private boolean currentAuto;
+    private boolean manualBefore;
     private boolean currentShowFps;
     private String currentFpsPos;
     private String currentFpsSize;
@@ -75,14 +97,36 @@ public final class SettingsActivity extends Activity {
                         GameActivity.rendererNameOrNull());
         currentScale = intSetting("internal_scale", 1, 1, 4);
         final int defaultFps = internalScaleAvailable ? 60 : 30;
-        final int rawFps = intSetting("logic_fps", defaultFps, 30, 120);
-        currentFps = rawFps >= 120 ? 120 : rawFps >= 60 ? 60 : 30;
+        currentFps = intSetting("logic_fps", defaultFps, 30, 240);
+        currentAuto = VideoAuto.isAutomatic(gameRoot);
+        manualBefore = !currentAuto;
+        screenHz = VideoDisplay.maxRefreshHz(this);
+        if (screenHz <= 0) {
+            screenHz = VideoAuto.positiveInt(GameSettings.get(gameRoot, VideoAuto.SCREEN_HZ));
+        }
+        screenHeight = VideoDisplay.shortSidePx(this);
+        if (screenHeight <= 0) {
+            screenHeight = VideoAuto.positiveInt(GameSettings.get(gameRoot, VideoAuto.SCREEN_HEIGHT));
+        }
         currentShowFps = booleanSetting("show_fps", true);
         currentFpsPos = GameSettings.fpsPosition(gameRoot);
         currentFpsSize = GameSettings.fpsSize(gameRoot);
         currentFpsStyle = GameSettings.fpsStyle(gameRoot);
         currentFullscreen = booleanSetting("fullscreen", true);
         setContentView(buildUi());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        final int detected = VideoDisplay.maxRefreshHz(this);
+        if (detected > 0 && detected != screenHz) {
+            screenHz = detected;
+            if (videoAuto != null) {
+                refreshVideoControls();
+            }
+        }
+        refreshScreenLimitNotice();
     }
 
     @Override
@@ -103,6 +147,18 @@ public final class SettingsActivity extends Activity {
         title.setTextColor(COLOR_PRIMARY);
         root.addView(title);
 
+        final TextView appLanguageHeading = addText(root,
+                getString(R.string.settings_app_language_title), 18, COLOR_PRIMARY);
+        appLanguageHeading.setTypeface(Typeface.DEFAULT_BOLD);
+        appLanguageHeading.setPadding(0, dp(18), 0, 0);
+
+        appLanguages = new RadioGroup(this);
+        appLanguages.setOrientation(RadioGroup.VERTICAL);
+        appLanguages.addView(choiceRadio(getString(R.string.app_language_es), UiText.ES));
+        appLanguages.addView(choiceRadio(getString(R.string.app_language_en), UiText.EN));
+        checkTag(appLanguages, UiText.language());
+        Glass.panel(root, 8, 10).addView(appLanguages);
+        addText(root, getString(R.string.settings_app_language_description), 13, COLOR_MUTED);
 
         final TextView languageHeading = addText(root,
                 getString(R.string.settings_language_title), 18, COLOR_PRIMARY);
@@ -159,19 +215,36 @@ public final class SettingsActivity extends Activity {
         Glass.panel(root,8,10).addView(rendererGroup);
         addText(root, getString(R.string.settings_renderer_note), 12, COLOR_MUTED);
 
+        videoAuto = new CheckBox(this);
+        videoAuto.setText(R.string.settings_video_auto);
+        videoAuto.setChecked(currentAuto);
+        Glass.styleCheck(videoAuto);
+        root.addView(videoAuto);
+        addText(root, getString(R.string.settings_video_auto_note), 13, COLOR_MUTED);
+
+        recalculate = new Button(this);
+        recalculate.setText(R.string.settings_auto_recalculate);
+        Glass.style(recalculate, false);
+        recalculate.setVisibility(currentAuto ? View.VISIBLE : View.GONE);
+        recalculate.setOnClickListener(view -> recalculateAuto());
+        root.addView(recalculate, buttonLayout());
+
+        screenLimitBox = new LinearLayout(this);
+        screenLimitBox.setOrientation(LinearLayout.VERTICAL);
+        screenLimitNotice = addText(screenLimitBox, "", 12, COLOR_MUTED);
+        final Button displaySettings = new Button(this);
+        displaySettings.setText(R.string.settings_open_display_settings);
+        Glass.style(displaySettings, false);
+        displaySettings.setOnClickListener(view -> openDisplaySettings());
+        screenLimitBox.addView(displaySettings, buttonLayout());
+        screenLimitBox.setVisibility(View.GONE);
+        root.addView(screenLimitBox, buttonLayout());
+
         final TextView fpsTitle = addText(root, getString(R.string.settings_fps_title),
                 15, COLOR_TEXT);
         fpsTitle.setTypeface(Typeface.DEFAULT_BOLD);
         fpsGroup = new RadioGroup(this);
         configureSegments(fpsGroup);
-        for (int fps : new int[]{30, 60, 120}) {
-            final RadioButton button = new RadioButton(this);
-            button.setId(View.generateViewId());
-            button.setText(Integer.toString(fps));
-            button.setTag(fps);
-            addSegment(fpsGroup,button);
-        }
-        checkTag(fpsGroup, currentFps);
         Glass.panel(root,8,10).addView(fpsGroup);
         addText(root, getString(R.string.settings_fps_note), 12, COLOR_MUTED);
 
@@ -188,27 +261,30 @@ public final class SettingsActivity extends Activity {
                 button.setTag(scale);
                 addSegment(scales,button);
             }
-            checkTag(scales, currentScale);
-            setGroupEnabled(scales, !"cpu".equals(currentRenderer));
             Glass.panel(root,8,10).addView(scales);
             adaptiveScale = new CheckBox(this);
             adaptiveScale.setText(R.string.settings_adaptive_scale);
             adaptiveScale.setChecked(booleanSetting("adaptive_scale", false));
-            adaptiveScale.setEnabled(!"cpu".equals(currentRenderer));
+            Glass.styleCheck(adaptiveScale);
             root.addView(adaptiveScale);
             addText(root, getString(R.string.settings_adaptive_scale_note), 14, COLOR_MUTED);
             rendererGroup.setOnCheckedChangeListener((group, checkedId) -> {
-                final Object tag = checkedTag(rendererGroup);
-                setGroupEnabled(scales, !"cpu".equals(tag));
-                adaptiveScale.setEnabled(!"cpu".equals(tag));
+                updateScaleAvailability();
             });
         }
+
+        videoAuto.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            recalculate.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+            refreshVideoControls();
+        });
+        refreshVideoControls();
 
         showFps = new CheckBox(this);
         showFps.setText(R.string.settings_show_fps);
         showFps.setChecked(currentShowFps);
+        Glass.styleCheck(showFps);
         LinearLayout options = Glass.panel(root,14,10);
-        options.addView(showFps);
+        options.addView(showFps, new LinearLayout.LayoutParams(-1, -2));
 
         fpsCustomBox = new LinearLayout(this);
         fpsCustomBox.setOrientation(LinearLayout.VERTICAL);
@@ -252,7 +328,23 @@ public final class SettingsActivity extends Activity {
         fullscreen = new CheckBox(this);
         fullscreen.setText(R.string.settings_fullscreen);
         fullscreen.setChecked(currentFullscreen);
-        options.addView(fullscreen);
+        Glass.styleCheck(fullscreen);
+        options.addView(fullscreen, new LinearLayout.LayoutParams(-1, -2));
+
+        final TextView statsTitle = addText(root, getString(R.string.settings_stats_title),
+                15, COLOR_TEXT);
+        statsTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        statsTitle.setPadding(0, dp(14), 0, 0);
+        LinearLayout statsPanel = Glass.panel(root, 8, 10);
+        statBoxes = new CheckBox[STAT_KEYS.length];
+        for (int i = 0; i < STAT_KEYS.length; i++) {
+            final CheckBox box = new CheckBox(this);
+            box.setText(STAT_LABELS[i]);
+            box.setChecked(booleanSetting(STAT_KEYS[i], false));
+            Glass.styleCheck(box);
+            statsPanel.addView(box, new LinearLayout.LayoutParams(-1, -2));
+            statBoxes[i] = box;
+        }
 
         final Button save = new Button(this);
         save.setText(R.string.settings_save);
@@ -273,6 +365,121 @@ public final class SettingsActivity extends Activity {
         root.addView(remap,buttonLayout());
 
         return scroll;
+    }
+
+    private VideoAuto.Prediction prediction() {
+        return VideoAuto.predict(gameRoot, screenHz, screenHeight);
+    }
+
+    private int[] manualFpsChoices() {
+        final int[] base = VideoAuto.fpsChoices(screenHz);
+        return currentFps >= VideoAuto.MIN_FPS && currentFps <= VideoAuto.MAX_FPS
+                ? addChoice(base, currentFps) : base;
+    }
+
+    private static int[] addChoice(int[] values, int value) {
+        if (value <= 0) {
+            return values;
+        }
+        for (int existing : values) {
+            if (existing == value) {
+                return values;
+            }
+        }
+        final int[] result = Arrays.copyOf(values, values.length + 1);
+        result[values.length] = value;
+        Arrays.sort(result);
+        return result;
+    }
+
+    private void refreshVideoControls() {
+        if (videoAuto == null) {
+            return;
+        }
+        final boolean auto = videoAuto.isChecked();
+        populateFpsGroup();
+        if (scales != null) {
+            checkTagAny(scales, auto ? prediction().scale : currentScale);
+        }
+        updateScaleAvailability();
+    }
+
+    private void populateFpsGroup() {
+        if (fpsGroup == null) {
+            return;
+        }
+        final boolean auto = videoAuto != null && videoAuto.isChecked();
+        final VideoAuto.Prediction predicted = prediction();
+        int[] choices = manualFpsChoices();
+        if (auto) {
+            choices = addChoice(choices, predicted.fps);
+        }
+        fpsGroup.removeAllViews();
+        for (int fps : choices) {
+            final RadioButton button = new RadioButton(this);
+            button.setId(View.generateViewId());
+            button.setText(Integer.toString(fps));
+            button.setTag(fps);
+            addSegment(fpsGroup, button);
+        }
+        checkTagAny(fpsGroup, auto ? predicted.fps : currentFps);
+        setGroupEnabled(fpsGroup, !auto);
+    }
+
+    private void updateScaleAvailability() {
+        final boolean auto = videoAuto != null && videoAuto.isChecked();
+        final boolean cpu = "cpu".equals(checkedTag(rendererGroup));
+        final boolean enabled = !cpu && !auto;
+        if (scales != null) {
+            setGroupEnabled(scales, enabled);
+        }
+        if (adaptiveScale != null) {
+            adaptiveScale.setEnabled(enabled);
+        }
+    }
+
+    private void recalculateAuto() {
+        try {
+            GameSettings.setAll(gameRoot, VideoAuto.recalculateChanges());
+            refreshVideoControls();
+            Toast.makeText(this, R.string.settings_auto_recalculated, Toast.LENGTH_SHORT).show();
+        } catch (IOException error) {
+            Toast.makeText(this, getString(R.string.settings_save_error,
+                    error.getMessage() == null ? getString(R.string.settings_write_error)
+                            : error.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void refreshScreenLimitNotice() {
+        if (screenLimitBox == null || screenLimitNotice == null) {
+            return;
+        }
+        final int peakHz = VideoAuto.limitedPeakHz(screenHz,
+                VideoAuto.effectiveLimit(VideoDisplay.peakRefreshLimit(getContentResolver()),
+                        VideoAuto.positiveInt(GameSettings.get(gameRoot, VideoAuto.PANEL_HZ))));
+        if (peakHz <= 0) {
+            screenLimitBox.setVisibility(View.GONE);
+            return;
+        }
+        screenLimitNotice.setText(getString(R.string.screen_limited_notice, screenHz, peakHz));
+        screenLimitBox.setVisibility(View.VISIBLE);
+    }
+
+    private void openDisplaySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_DISPLAY_SETTINGS));
+        } catch (ActivityNotFoundException error) {
+            Toast.makeText(this, UiText.tr("No se pudieron abrir los ajustes de pantalla.",
+                    "Could not open the display settings."), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private RadioButton choiceRadio(String label, String tag) {
+        final RadioButton button = new RadioButton(this);
+        button.setId(View.generateViewId());
+        button.setText(label);
+        button.setTag(tag);
+        return button;
     }
 
     private RadioButton radio(boolean installed, String label, String language) {
@@ -314,10 +521,14 @@ public final class SettingsActivity extends Activity {
         button.setMinHeight(dp(52));
         button.setPadding(dp(2),dp(6),dp(2),dp(6));
         int checked = android.R.attr.state_checked, disabled = -android.R.attr.state_enabled;
+        int focused = android.R.attr.state_focused, pressed = android.R.attr.state_pressed;
+        button.setFocusable(true);
         android.graphics.drawable.StateListDrawable bg = new android.graphics.drawable.StateListDrawable();
         bg.addState(new int[]{disabled},new android.graphics.drawable.ColorDrawable(0x00000000));
+        bg.addState(new int[]{checked,focused},Glass.surface(button,15,true,true));
         bg.addState(new int[]{checked},Glass.surface(button,15,true));
-        bg.addState(new int[]{android.R.attr.state_pressed},Glass.surface(button,15,false));
+        bg.addState(new int[]{focused},Glass.surface(button,15,false,true));
+        bg.addState(new int[]{pressed},Glass.surface(button,15,false));
         button.setBackground(bg);
         button.setTextColor(new android.content.res.ColorStateList(
                 new int[][]{{disabled},{checked},{}},new int[]{0xff807b8a,0xffffffff,Glass.INK}));
@@ -335,12 +546,22 @@ public final class SettingsActivity extends Activity {
 
     /** Selects the enabled child whose tag equals {@code tag}; none if there is no match. */
     private static void checkTag(RadioGroup group, Object tag) {
+        checkTag(group, tag, true);
+    }
+
+    /** Same lookup including disabled children (automatic values are shown disabled). */
+    private static void checkTagAny(RadioGroup group, Object tag) {
+        checkTag(group, tag, false);
+    }
+
+    private static void checkTag(RadioGroup group, Object tag, boolean enabledOnly) {
         if (tag == null) {
             return;
         }
         for (int i = 0; i < group.getChildCount(); i++) {
             final View child = group.getChildAt(i);
-            if (child instanceof RadioButton && child.isEnabled() && tag.equals(child.getTag())) {
+            if (child instanceof RadioButton && (!enabledOnly || child.isEnabled())
+                    && tag.equals(child.getTag())) {
                 group.check(child.getId());
                 return;
             }
@@ -363,31 +584,38 @@ public final class SettingsActivity extends Activity {
     private void saveSettings() {
         final boolean hasDiscs = !GameSettings.installedLanguages(gameRoot).isEmpty();
         final Object languageTag = checkedTag(languages);
+        final Object appLanguageTag = checkedTag(appLanguages);
+        final String appLanguage = appLanguageTag == null
+                ? UiText.language() : String.valueOf(appLanguageTag);
         final Object fpsTag = checkedTag(fpsGroup);
+        final boolean automatic = videoAuto.isChecked();
         final SettingsSelection.Choice choice = SettingsSelection.choose(hasDiscs,
                 languageTag == null ? null : String.valueOf(languageTag),
                 fpsTag instanceof Integer ? (Integer) fpsTag : -1,
-                currentFps);
+                currentFps, manualFpsChoices());
         if (choice.languageMissing) {
             Toast.makeText(this, R.string.settings_no_selection, Toast.LENGTH_SHORT).show();
             return;
         }
         try {
             java.util.Map<String,String> selection = new java.util.LinkedHashMap<>();
+            selection.put(UiText.KEY, appLanguage);
             if (choice.language != null) selection.put(GameSettings.LANGUAGE,choice.language);
-            final int fps = choice.fps;
             final Object rendererTag = checkedTag(rendererGroup);
             final String rendererChoice = "cpu".equals(rendererTag) ? "cpu" : "auto";
             selection.put("renderer",rendererChoice);
-            selection.put("logic_fps",String.valueOf(fps));
-            final int scale;
-            if ((vulkanBuildAvailable || internalScaleAvailable) && !"cpu".equals(rendererChoice)
-                    && scales != null) {
-                final Object scaleTag = checkedTag(scales);
-                scale = scaleTag instanceof Integer ? (Integer) scaleTag : currentScale;
-                selection.put("internal_scale",String.valueOf(scale));
+            if (automatic) {
+                selection.putAll(VideoAuto.automaticChanges(manualBefore));
             } else {
-                scale = 0; // no change: Android CPU renderer ignores internal scale
+                selection.putAll(VideoAuto.manualChanges());
+                final int fps = choice.fps;
+                selection.put("logic_fps",String.valueOf(fps));
+                if ((vulkanBuildAvailable || internalScaleAvailable) && !"cpu".equals(rendererChoice)
+                        && scales != null) {
+                    final Object scaleTag = checkedTag(scales);
+                    final int scale = scaleTag instanceof Integer ? (Integer) scaleTag : currentScale;
+                    selection.put("internal_scale",String.valueOf(scale));
+                }
             }
             selection.put("show_fps",showFps.isChecked() ? "1" : "0");
             if (adaptiveScale != null) selection.put("adaptive_scale", adaptiveScale.isChecked() ? "1" : "0");
@@ -398,7 +626,11 @@ public final class SettingsActivity extends Activity {
             final Object styleTag = checkedTag(fpsStyleGroup);
             if (styleTag != null) selection.put(GameSettings.FPS_STYLE, String.valueOf(styleTag));
             selection.put("fullscreen",fullscreen.isChecked() ? "1" : "0");
+            for (int i = 0; i < STAT_KEYS.length; i++) {
+                selection.put(STAT_KEYS[i], statBoxes[i].isChecked() ? "1" : "0");
+            }
             GameSettings.setAll(gameRoot,selection);
+            UiText.use(appLanguage);
             Toast.makeText(this, R.string.settings_saved_next_start, Toast.LENGTH_SHORT).show();
             setResult(RESULT_OK);
             finish();

@@ -9,6 +9,7 @@
 // shared sound bank under jp/.
 #include "native_disc_integrity.hpp"
 #include "native_iso_reader.hpp"
+#include "native_port_settings.hpp"
 
 #include <jni.h>
 
@@ -84,11 +85,11 @@ std::string install(JNIEnv* env,jobject activity,int fd,const std::filesystem::p
         }
         if(env->ExceptionCheck())env->ExceptionClear();
         if(!ok || !matches_executable_file(staged_eboot)){
-            throw std::runtime_error("No se pudo verificar el programa. Usa tu ISO japonesa limpia ULJM05709 y aplica solo el parche para PSP. Se conserva la instalación anterior.");
+            throw std::runtime_error(kon::tr("No se pudo verificar el programa. Usa tu ISO japonesa limpia ULJM05709 y aplica solo el parche para PSP. Se conserva la instalación anterior.","The program could not be verified. Use your clean Japanese ULJM05709 ISO and apply only the PSP patch. The previous installation is kept."));
         }
     }
     if(const auto problem=describe_disc_problem(staging,kind);!problem.empty()){
-        throw std::runtime_error(problem+" La instalación anterior se conserva.");
+        throw std::runtime_error(problem+kon::tr(" La instalación anterior se conserva."," The previous installation is kept."));
     }
     // The target may already exist with only the shared snd.cpk (for example
     // after installing the English disc). Rename cannot replace a non-empty
@@ -108,6 +109,8 @@ Java_com_edgx73_konrecompiled_MainActivity_nativeInstallIso(JNIEnv* env,jobject 
     const char* text=env->GetStringUTFChars(destination,nullptr);
     if(!text)return env->NewStringUTF("ERROR: destino no válido");
     const std::string root(text);env->ReleaseStringUTFChars(destination,text);
+    if(const auto saved=kon::read_port_setting(std::filesystem::path(root)/"config"/"settings.ini",kon::kUiLanguageKey))
+        if(const auto language=kon::parse_ui_language(*saved))kon::ui_language()=*language;
     std::string result;
     try{
         result=install(env,activity,fd,std::filesystem::path(root));

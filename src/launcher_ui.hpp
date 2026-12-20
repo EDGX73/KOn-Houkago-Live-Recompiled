@@ -5,12 +5,20 @@
 #include "kon_version.h"
 #include "controls_dialog.hpp"
 #include "content_mount.hpp"
+#include "launcher_decisions.hpp"
+#include "launcher_video_auto.hpp"
 #include "native_build.hpp"
 #include "native_disc_integrity.hpp"
 #include "native_install.hpp"
 #include "native_port_settings.hpp"
 #include "native_update.hpp"
+#include "notes_dialog.hpp"
+#include "release_notes.hpp"
+#include "releases_dialog.hpp"
+#include "stats_dialog.hpp"
+#include "ui_text.hpp"
 #include "update_dialog.hpp"
+#include "bug_report_windows.hpp"
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -55,6 +63,29 @@ constexpr int kIdPlayBtn = 3018;
 constexpr int kIdFpsPos = 3019;
 constexpr int kIdFpsSize = 3020;
 constexpr int kIdFpsStyle = 3021;
+constexpr int kIdUiLanguage = 3022;
+constexpr int kIdStatsBtn = 3023;
+constexpr int kIdReportBtn = 3024;
+constexpr int kIdReleasesBtn = 3025;
+constexpr int kIdVideoAuto = 3026;
+
+struct MonitorVideoInfo {
+    unsigned hz = 60;
+    unsigned height = 1080;
+};
+
+// Current mode of the primary display: refresh rate and pixel height.
+inline MonitorVideoInfo primary_monitor_video_info() {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof mode;
+    MonitorVideoInfo info;
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode)) {
+        if (mode.dmDisplayFrequency > 1) info.hz = unsigned(mode.dmDisplayFrequency);
+        if (mode.dmPelsHeight > 0) info.height = unsigned(mode.dmPelsHeight);
+    }
+    if (info.height == 0) info.height = unsigned(std::max(0, GetSystemMetrics(SM_CYSCREEN)));
+    return info;
+}
 
 // Keep a custom block size intact when another control changes. The value
 // describes a single block, not the combined latency of the two queued blocks.
@@ -73,6 +104,8 @@ constexpr UINT kMsgProgress = WM_APP + 101;
 constexpr UINT kMsgWorkDone = WM_APP + 102;
 constexpr UINT kMsgUpdateFound = WM_APP + 103;
 constexpr UINT kMsgGameExited = WM_APP + 104;
+constexpr UINT kMsgRebuildUi = WM_APP + 105;
+constexpr UINT kMsgRunPending = WM_APP + 106;
 
 // Color palette matching Android's K-On! cherry/sakura theme.
 constexpr COLORREF kColPrimary = RGB(136, 14, 79);     // #880E4F
@@ -137,8 +170,8 @@ struct LangOption {
 
 inline std::wstring locale_label(const std::string& id) {
     if (id == "en") return L"English";
-    if (id == "ja") return L"\u65E5\u672C\u8A9E (Japon\u00E9s)";
-    if (id == "es") return L"Espa\u00F1ol (es)";
+    if (id == "ja") return kon::tr(L"\u65E5\u672C\u8A9E (Japon\u00E9s)", L"\u65E5\u672C\u8A9E (Japanese)");
+    if (id == "es") return kon::tr(L"Espa\u00F1ol (es)", L"Spanish (es)");
     return utf8_to_wide(id);
 }
 
@@ -251,6 +284,74 @@ inline void write_skipped_version(const std::filesystem::path& root, const std::
     write_port_setting(root / "config" / "actualizacion_omitida.txt", "version", tag);
 }
 
+// Whether settings/data from an earlier installation already exist. Only the
+// interface language written by the first-run question (or empty package
+// folders) does not count: a clean installation only marks its notes as seen
+// without showing them.
+inline bool has_previous_installation(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (const auto* name : {"controls.ini", "actualizacion_omitida.txt", "ultimo_fallo_avisado.txt"}) {
+        if (fs::is_regular_file(root / "config" / name, ec) && !ec) return true;
+    }
+    if (fs::is_regular_file(root / "ultimo_fallo.txt", ec) && !ec) return true;
+    {
+        std::ifstream input(root / "config" / "settings.ini");
+        std::string line;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const auto key = line.substr(0, eq);
+            if (key != kUiLanguageKey) return true;
+        }
+    }
+    const auto has_entry = [&](const fs::path& folder) {
+        if (!fs::is_directory(folder, ec) || ec) return false;
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            (void)it;
+            return true;
+        }
+        return false;
+    };
+    return has_entry(root / "userdata") || has_entry(root / "analysis" / "extracted")
+        || has_entry(root / "analysis" / "executables") || has_entry(root / "recomp_cache");
+}
+
+inline std::string current_report_mark(const std::filesystem::path& report_file, bool* exists = nullptr) {
+    std::error_code ec;
+    const bool present = std::filesystem::is_regular_file(report_file, ec) && !ec;
+    if (exists) *exists = present;
+    if (!present) return {};
+    std::ifstream input(report_file, std::ios::binary);
+    if (!input) return {};
+    constexpr std::size_t kLimit = 2u << 20;
+    std::string data(kLimit + 1, '\0');
+    input.read(data.data(), std::streamsize(data.size()));
+    const auto got = input.gcount();
+    if (got <= 0) { data.clear(); }
+    else data.resize(std::min<std::size_t>(data.size(), std::size_t(got)));
+    if (data.size() > kLimit) data.resize(kLimit);
+    return launcher_decisions::report_mark(data);
+}
+
+inline std::string read_notes_seen(const std::filesystem::path& root) {
+    return read_port_setting(root / "config" / "settings.ini", launcher_decisions::kNotesSeenKey).value_or("");
+}
+inline void write_notes_seen(const std::filesystem::path& root, const std::string& version) {
+    write_port_setting(root / "config" / "settings.ini", launcher_decisions::kNotesSeenKey, version);
+}
+inline std::string read_notified_report(const std::filesystem::path& root) {
+    return read_port_setting(root / launcher_decisions::kCrashNotifiedFile,
+        launcher_decisions::kCrashNotifiedKey).value_or("");
+}
+inline void write_notified_report(const std::filesystem::path& root, const std::string& mark) {
+    if (mark.empty()) return;
+    write_port_setting(root / launcher_decisions::kCrashNotifiedFile,
+        launcher_decisions::kCrashNotifiedKey, mark);
+}
+
 } // namespace launcher_ui_detail
 
 class LauncherWindow {
@@ -310,7 +411,7 @@ public:
         RegisterClassExW(&wc);
 
         constexpr int kClientW = 680;
-        constexpr int kClientH = 576;
+        constexpr int kClientH = 632;
         RECT rc{0, 0, sc(kClientW), sc(kClientH)};
         const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         const DWORD ex_style = WS_EX_CONTROLPARENT | WS_EX_APPWINDOW | WS_EX_ACCEPTFILES;
@@ -328,7 +429,11 @@ public:
         SetForegroundWindow(hwnd_);
         UpdateWindow(hwnd_);
 
+        // Release notes and crash notice first (after the first-run language
+        // question, before any update notice), while the update check already
+        // runs in the background without blocking the window.
         start_background_update_check();
+        run_startup_prompts();
 
         if (!initial_isos_.empty()) {
             auto dropped = std::move(initial_isos_);
@@ -339,6 +444,7 @@ public:
             std::filesystem::remove(build_.cache() / "built_with.txt", ec);
             start_build_game(false);
         }
+        schedule_pending_actions();
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -390,7 +496,7 @@ private:
         icon_large_ = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, sc(40), sc(40), LR_DEFAULTCOLOR));
 
         // Header right button (updates).
-        update_btn_ = CreateWindowExW(0, L"BUTTON", L"Actualizaciones…",
+        update_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Actualizaciones…", L"Updates…"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             sc(504), sc(18), sc(158), sc(30), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdUpdateBtn)), inst, nullptr);
@@ -412,9 +518,12 @@ private:
             sc(32), sc(131), sc(616), sc(10), hwnd_, nullptr, inst, nullptr);
         SendMessageW(progress_bar_, PBM_SETRANGE32, 0, 100);
 
-        // Left card: Vídeo y rendimiento (18, 158 -> 334, 444).
+        // Left card: Vídeo y rendimiento (18, 158 -> 334, 526). The automatic
+        // checkbox takes the free space above FPS without enlarging the window.
+        const auto monitor = launcher_ui_detail::primary_monitor_video_info();
+        monitor_hz_ = launcher_video_auto::rounded_hz(double(monitor.hz));
+        monitor_height_ = monitor.height;
         const int lx = sc(32), lctrl = sc(160), lcw = sc(160);
-        int ly = sc(196);
         auto make_label = [&](int x, int y, int w, const wchar_t* text, bool card) {
             HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                 x, y, w, sc(20), hwnd_, nullptr, inst, nullptr);
@@ -429,46 +538,6 @@ private:
             SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
             return h;
         };
-
-        make_label(lx, ly + sc(4), sc(124), L"FPS objetivo:", true);
-        fps_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdFps);
-        ly += sc(40);
-
-        make_label(lx, ly + sc(4), sc(124), L"Resolución interna:", true);
-        scale_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdScale);
-        ly += sc(40);
-
-        make_label(lx, ly + sc(4), sc(124), L"Modo de pantalla:", true);
-        screen_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdScreen);
-        ly += sc(40);
-
-        make_label(lx, ly + sc(4), sc(124), L"Motor gráfico:", true);
-        renderer_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdRenderer);
-        ly += sc(40);
-
-        make_label(lx, ly + sc(4), sc(124), L"Adaptador GPU:", true);
-        gpu_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdGpu);
-        ly += sc(38);
-
-        video_note_ = CreateWindowExW(0, L"STATIC",
-            L"F11 cambia pantalla completa y F3 los FPS en juego.",
-            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-            lx, ly, sc(288), sc(32), hwnd_, nullptr, inst, nullptr);
-        SendMessageW(video_note_, WM_SETFONT, reinterpret_cast<WPARAM>(font_small_), TRUE);
-        card_muted_.push_back(video_note_);
-
-        // Right card: Juego, audio y controles (346, 158 -> 662, 444).
-        const int rx = sc(360), rctrl = sc(478), rcw = sc(170);
-        int ry = sc(196);
-
-        make_label(rx, ry + sc(4), sc(114), L"Idioma:", true);
-        lang_combo_ = make_combo(rctrl, ry, rcw, launcher_ui_detail::kIdLanguage);
-        ry += sc(40);
-
-        make_label(rx, ry + sc(4), sc(114), L"Búfer de audio:", true);
-        audio_combo_ = make_combo(rctrl, ry, rcw, launcher_ui_detail::kIdAudio);
-        ry += sc(42);
-
         auto make_check = [&](int x, int y, int w, const wchar_t* text, int id) {
             HWND h = CreateWindowExW(0, L"BUTTON", text,
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -478,55 +547,120 @@ private:
             return h;
         };
 
-        show_fps_chk_ = make_check(rx, ry, sc(288), L"Mostrar contador de FPS (F3)", launcher_ui_detail::kIdShowFps);
+        auto_video_chk_ = make_check(lx, sc(192), sc(288),
+            kon::tr(L"Automático (recomendado)", L"Automatic (recommended)"), launcher_ui_detail::kIdVideoAuto);
+        int ly = sc(218);
+
+        make_label(lx, ly + sc(4), sc(124), kon::tr(L"FPS objetivo:", L"Target FPS:"), true);
+        fps_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdFps);
+        ly += sc(40);
+
+        make_label(lx, ly + sc(4), sc(124), kon::tr(L"Resolución interna:", L"Internal resolution:"), true);
+        scale_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdScale);
+        ly += sc(40);
+
+        make_label(lx, ly + sc(4), sc(124), kon::tr(L"Modo de pantalla:", L"Screen mode:"), true);
+        screen_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdScreen);
+        ly += sc(40);
+
+        make_label(lx, ly + sc(4), sc(124), kon::tr(L"Motor gráfico:", L"Graphics engine:"), true);
+        renderer_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdRenderer);
+        ly += sc(40);
+
+        make_label(lx, ly + sc(4), sc(124), kon::tr(L"Adaptador GPU:", L"GPU adapter:"), true);
+        gpu_combo_ = make_combo(lctrl, ly, lcw, launcher_ui_detail::kIdGpu);
+        ly += sc(38);
+
+        video_note_ = CreateWindowExW(0, L"STATIC",
+            kon::tr(L"En juego: F1 menú · F3 FPS · F11 pantalla completa.", L"In game: F1 menu · F3 FPS · F11 fullscreen."),
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            lx, ly, sc(288), sc(32), hwnd_, nullptr, inst, nullptr);
+        SendMessageW(video_note_, WM_SETFONT, reinterpret_cast<WPARAM>(font_small_), TRUE);
+        card_muted_.push_back(video_note_);
+        stats_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Estadísticas…", L"Statistics…"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            lx, ly + sc(42), sc(288), sc(32), hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdStatsBtn)), inst, nullptr);
+        SendMessageW(stats_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
+
+        // Right card: Juego, audio y controles (346, 158 -> 662, 444).
+        const int rx = sc(360), rctrl = sc(478), rcw = sc(170);
+        int ry = sc(196);
+
+        make_label(rx, ry + sc(4), sc(114), kon::tr(L"Idioma:", L"Game language:"), true);
+        lang_combo_ = make_combo(rctrl, ry, rcw, launcher_ui_detail::kIdLanguage);
+        ry += sc(40);
+
+        make_label(rx, ry + sc(4), sc(156), kon::tr(L"Idioma de la aplicación:", L"App language:"), true);
+        ui_lang_combo_ = make_combo(rx + sc(156), ry, sc(132), launcher_ui_detail::kIdUiLanguage);
+        ry += sc(38);
+
+        make_label(rx, ry + sc(4), sc(114), kon::tr(L"Búfer de audio:", L"Audio buffer:"), true);
+        audio_combo_ = make_combo(rctrl, ry, rcw, launcher_ui_detail::kIdAudio);
+        ry += sc(42);
+
+        show_fps_chk_ = make_check(rx, ry, sc(288), kon::tr(L"Mostrar contador de FPS (F3)", L"Show FPS counter (F3)"), launcher_ui_detail::kIdShowFps);
         ry += sc(26);
-        make_label(rx, ry + sc(4), sc(114), L"Posición FPS:", true);
+        make_label(rx, ry + sc(4), sc(114), kon::tr(L"Posición FPS:", L"FPS position:"), true);
         fps_pos_combo_ = make_combo(rctrl, ry, rcw, launcher_ui_detail::kIdFpsPos);
         ry += sc(34);
-        make_label(rx, ry + sc(4), sc(114), L"Aspecto FPS:", true);
-        fps_size_combo_ = make_combo(rctrl, ry, sc(82), launcher_ui_detail::kIdFpsSize);
-        fps_style_combo_ = make_combo(rctrl + sc(86), ry, sc(84), launcher_ui_detail::kIdFpsStyle);
+        make_label(rx, ry + sc(4), sc(94), kon::tr(L"Aspecto FPS:", L"FPS style:"), true);
+        fps_size_combo_ = make_combo(rx + sc(98), ry, sc(80), launcher_ui_detail::kIdFpsSize);
+        fps_style_combo_ = make_combo(rx + sc(182), ry, sc(106), launcher_ui_detail::kIdFpsStyle);
         ry += sc(36);
         discord_chk_ = make_check(rx, ry, sc(288), L"Discord Rich Presence", launcher_ui_detail::kIdDiscord);
         ry += sc(26);
-        updates_chk_ = make_check(rx, ry, sc(288), L"Buscar actualizaciones al iniciar", launcher_ui_detail::kIdUpdatesChk);
+        updates_chk_ = make_check(rx, ry, sc(288), kon::tr(L"Avisar de versiones nuevas al abrir", L"Notify about new versions on open"), launcher_ui_detail::kIdUpdatesChk);
         ry += sc(34);
 
-        controls_btn_ = CreateWindowExW(0, L"BUTTON", L"Controles…",
+        controls_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Controles…", L"Controls…"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             rx, ry, sc(138), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdControlsBtn)), inst, nullptr);
-        add_iso_btn_ = CreateWindowExW(0, L"BUTTON", L"Añadir ISO/CSO…",
+        add_iso_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Añadir ISO/CSO…", L"Add ISO/CSO…"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             rx + sc(148), ry, sc(140), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdAddIsoBtn)), inst, nullptr);
         SendMessageW(controls_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
         SendMessageW(add_iso_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
 
-        // Footer bar (504..560).
-        const int fy = sc(512);
-        saves_btn_ = CreateWindowExW(0, L"BUTTON", L"Partidas",
+        // Footer row 1: maintenance buttons (532..564).
+        const int fy = sc(532);
+        saves_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Partidas", L"Saves"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            sc(18), fy + sc(6), sc(82), sc(32), hwnd_,
+            sc(18), fy, sc(82), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdSavesBtn)), inst, nullptr);
         mods_btn_ = CreateWindowExW(0, L"BUTTON", L"Mods",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            sc(108), fy + sc(6), sc(70), sc(32), hwnd_,
+            sc(108), fy, sc(70), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdModsBtn)), inst, nullptr);
-        rebuild_btn_ = CreateWindowExW(0, L"BUTTON", L"Recompilar",
+        rebuild_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Recompilar", L"Rebuild"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            sc(186), fy + sc(6), sc(98), sc(32), hwnd_,
+            sc(186), fy, sc(98), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdRebuildBtn)), inst, nullptr);
-        crash_btn_ = CreateWindowExW(0, L"BUTTON", L"Último fallo",
+        crash_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Último fallo", L"Last crash"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            sc(292), fy + sc(6), sc(100), sc(32), hwnd_,
+            sc(292), fy, sc(100), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdCrashBtn)), inst, nullptr);
         for (HWND b : {saves_btn_, mods_btn_, rebuild_btn_, crash_btn_})
             SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
 
-        play_btn_ = CreateWindowExW(0, L"BUTTON", L"▶  Jugar",
+        // Footer row 2: report and release board on the left, Play on the right (574..618).
+        const int fy2 = sc(574);
+        report_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Reportar un fallo", L"Report a bug"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            sc(18), fy2 + sc(4), sc(150), sc(34), hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdReportBtn)), inst, nullptr);
+        releases_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"Novedades y versiones", L"What's new and releases"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            sc(176), fy2 + sc(4), sc(182), sc(34), hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdReleasesBtn)), inst, nullptr);
+        SendMessageW(report_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
+        SendMessageW(releases_btn_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
+
+        play_btn_ = CreateWindowExW(0, L"BUTTON", kon::tr(L"▶  Jugar", L"▶  Play"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            sc(462), fy, sc(200), sc(44), hwnd_,
+            sc(462), fy2, sc(200), sc(44), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(launcher_ui_detail::kIdPlayBtn)), inst, nullptr);
 
         populate_static_combos();
@@ -535,20 +669,57 @@ private:
         return true;
     }
 
+    void rebuild_ui() {
+        for (HWND child = GetWindow(hwnd_, GW_CHILD); child; ) {
+            HWND next = GetWindow(child, GW_HWNDNEXT);
+            DestroyWindow(child);
+            child = next;
+        }
+        card_statics_.clear();
+        card_muted_.clear();
+        card_checks_.clear();
+        status_title_ = status_detail_ = progress_bar_ = nullptr;
+        auto_video_chk_ = nullptr;
+        fps_combo_ = scale_combo_ = screen_combo_ = renderer_combo_ = gpu_combo_ = nullptr;
+        lang_combo_ = ui_lang_combo_ = audio_combo_ = nullptr;
+        fps_pos_combo_ = fps_size_combo_ = fps_style_combo_ = nullptr;
+        show_fps_chk_ = discord_chk_ = updates_chk_ = nullptr;
+        controls_btn_ = add_iso_btn_ = update_btn_ = nullptr;
+        stats_btn_ = report_btn_ = releases_btn_ = nullptr;
+        saves_btn_ = mods_btn_ = rebuild_btn_ = crash_btn_ = nullptr;
+        play_btn_ = video_note_ = nullptr;
+        auto release = [](auto& handle) {
+            if (handle) DeleteObject(handle);
+            handle = nullptr;
+        };
+        release(font_title_); release(font_sub_); release(font_section_);
+        release(font_body_); release(font_small_); release(font_play_);
+        release(brush_bg_); release(brush_card_); release(brush_status_);
+        if (icon_large_) DestroyIcon(icon_large_);
+        icon_large_ = nullptr;
+        if (!create_controls()) return;
+        if (available_update_ && update_btn_) {
+            const std::wstring label = std::wstring(kon::tr(L"⬇ Nueva ", L"⬇ New "))
+                + launcher_ui_detail::utf8_to_wide(available_update_->tag);
+            SetWindowTextW(update_btn_, label.c_str());
+        }
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        UpdateWindow(hwnd_);
+    }
+
     void populate_static_combos() {
-        fps_values_ = {30, 60, 120, 165};
-        for (const wchar_t* s : {L"30 FPS (original PSP)", L"60 FPS (recomendado)", L"120 FPS", L"165 FPS"})
-            SendMessageW(fps_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+        rebuild_fps_combo();
 
         scale_values_ = {1, 2, 3, 4};
         for (const wchar_t* s : {L"1× · 272p (original)", L"2× · 544p", L"3× · 816p", L"4× · 1088p"})
             SendMessageW(scale_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
-        for (const wchar_t* s : {L"Ventana", L"Pantalla completa"})
+        for (const wchar_t* s : {kon::tr(L"Ventana", L"Window"), kon::tr(L"Pantalla completa", L"Fullscreen")})
             SendMessageW(screen_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
         renderer_values_ = {"auto", "cpu"};
-        for (const wchar_t* s : {L"Automático (Vulkan)", L"Solo CPU (compatibilidad)"})
+        for (const wchar_t* s : {kon::tr(L"Automático (Vulkan)", L"Automatic (Vulkan)"),
+                                 kon::tr(L"Solo CPU (compatibilidad)", L"CPU only (compatibility)")})
             SendMessageW(renderer_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
         gpu_values_.clear();
@@ -557,35 +728,93 @@ private:
             gpu_values_.push_back(val);
             SendMessageW(gpu_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         };
-        add_gpu("auto", L"Automático");
-        add_gpu("integrated", L"Integrada (AMD / Intel)");
-        add_gpu("discrete", L"Dedicada (NVIDIA / AMD)");
+        add_gpu("auto", kon::tr(L"Automático", L"Automatic"));
+        add_gpu("integrated", kon::tr(L"Integrada (AMD / Intel)", L"Integrated (AMD / Intel)"));
+        add_gpu("discrete", kon::tr(L"Dedicada (NVIDIA / AMD)", L"Dedicated (NVIDIA / AMD)"));
         for (const auto& name : launcher_ui_detail::detect_vulkan_gpus()) {
             add_gpu(name, launcher_ui_detail::utf8_to_wide(name));
         }
 
         audio_values_ = {"23", "12", "20", "32", "48"};
-        for (const wchar_t* s : {L"Predeterminado (23 ms)", L"Muy corto (12 ms)", L"Corto (20 ms)", L"Estable (32 ms)", L"Largo (48 ms)"})
+        for (const wchar_t* s : {kon::tr(L"Predeterminado (23 ms)", L"Default (23 ms)"),
+                                 kon::tr(L"Muy corto (12 ms)", L"Very short (12 ms)"),
+                                 kon::tr(L"Corto (20 ms)", L"Short (20 ms)"),
+                                 kon::tr(L"Estable (32 ms)", L"Stable (32 ms)"),
+                                 kon::tr(L"Largo (48 ms)", L"Long (48 ms)")})
             SendMessageW(audio_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
         fps_pos_values_ = {"top_left", "top_right", "bottom_left", "bottom_right"};
-        for (const wchar_t* s : {L"Superior izquierda", L"Superior derecha", L"Inferior izquierda", L"Inferior derecha"})
+        for (const wchar_t* s : {kon::tr(L"Superior izquierda", L"Top left"),
+                                 kon::tr(L"Superior derecha", L"Top right"),
+                                 kon::tr(L"Inferior izquierda", L"Bottom left"),
+                                 kon::tr(L"Inferior derecha", L"Bottom right")})
             SendMessageW(fps_pos_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
         fps_size_values_ = {"small", "medium", "large"};
-        for (const wchar_t* s : {L"Pequeño", L"Mediano", L"Grande"})
+        for (const wchar_t* s : {kon::tr(L"Pequeño", L"Small"), kon::tr(L"Mediano", L"Medium"), kon::tr(L"Grande", L"Large")})
             SendMessageW(fps_size_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
 
         fps_style_values_ = {"clean", "pill"};
-        for (const wchar_t* s : {L"Sin fondo", L"Translúcido"})
+        for (const wchar_t* s : {kon::tr(L"Sin fondo", L"No background"), kon::tr(L"Translúcido", L"Translucent")})
             SendMessageW(fps_style_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+
+        ui_language_values_ = {"es", "en"};
+        for (const wchar_t* s : {L"Español", L"English"})
+            SendMessageW(ui_lang_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    }
+
+    void rebuild_fps_combo(unsigned extra_rate = 0) {
+        std::vector<unsigned> values = launcher_video_auto::manual_fps_values(monitor_hz_);
+        if (extra_rate > 0) {
+            values.push_back(extra_rate);
+            std::sort(values.begin(), values.end());
+            values.erase(std::unique(values.begin(), values.end()), values.end());
+        }
+        fps_values_ = std::move(values);
+        SendMessageW(fps_combo_, CB_RESETCONTENT, 0, 0);
+        for (const unsigned rate : fps_values_) {
+            std::wstring label;
+            if (rate == 30) label = kon::tr(L"30 FPS (original PSP)", L"30 FPS (original PSP)");
+            else if (rate == 60) label = kon::tr(L"60 FPS (recomendado)", L"60 FPS (recommended)");
+            else label = std::to_wstring(rate) + L" FPS";
+            SendMessageW(fps_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        }
+    }
+
+    void select_fps_rate(unsigned rate) {
+        if (std::find(fps_values_.begin(), fps_values_.end(), rate) == fps_values_.end())
+            rebuild_fps_combo(rate);
+        int index = 0;
+        for (std::size_t i = 0; i < fps_values_.size(); ++i) {
+            if (fps_values_[i] == rate) { index = int(i); break; }
+        }
+        SendMessageW(fps_combo_, CB_SETCURSEL, WPARAM(index), 0);
+    }
+
+    launcher_video_auto::Settings read_video_settings() const {
+        const auto file = settings_file();
+        launcher_video_auto::Settings s;
+        s.video_auto = read_port_setting(file, launcher_video_auto::kVideoAutoKey);
+        s.logic_fps = read_port_setting(file, launcher_video_auto::kLogicFpsKey);
+        s.internal_scale = read_port_setting(file, launcher_video_auto::kInternalScaleKey);
+        s.auto_fps = read_port_setting(file, launcher_video_auto::kAutoFpsKey);
+        s.auto_scale = read_port_setting(file, launcher_video_auto::kAutoScaleKey);
+        s.auto_hz = read_port_setting(file, launcher_video_auto::kAutoHzKey);
+        return s;
+    }
+
+    void apply_auto_video_prediction(const launcher_video_auto::Settings& settings) {
+        const auto predicted = launcher_video_auto::predict_video(
+            settings, double(monitor_hz_), monitor_height_);
+        select_fps_rate(predicted.fps);
+        SendMessageW(scale_combo_, CB_SETCURSEL, WPARAM(predicted.scale - 1u), 0);
     }
 
     void refresh_languages_combo(const std::string& preferred) {
         lang_options_ = launcher_ui_detail::detect_languages(root_);
         SendMessageW(lang_combo_, CB_RESETCONTENT, 0, 0);
         if (lang_options_.empty()) {
-            SendMessageW(lang_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(Sin ISO instalada)"));
+            SendMessageW(lang_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kon::tr(L"(Sin ISO instalada)", L"(No ISO installed)")));
             SendMessageW(lang_combo_, CB_SETCURSEL, 0, 0);
             EnableWindow(lang_combo_, FALSE);
             return;
@@ -603,21 +832,22 @@ private:
         const auto file = settings_file();
         auto read = [&](const char* key) { return read_port_setting(file, key); };
 
-        // FPS: default 60 in pre-game launcher if not yet configured.
-        unsigned fps = 60;
-        if (const auto s = read("logic_fps")) {
-            try { fps = unsigned(std::stoul(*s)); } catch (...) {}
+        const auto video_settings = read_video_settings();
+        const bool auto_video = launcher_video_auto::is_auto(video_settings);
+        saved_auto_video_ = auto_video;
+        SendMessageW(auto_video_chk_, BM_SETCHECK, auto_video ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (auto_video) {
+            apply_auto_video_prediction(video_settings);
+        } else {
+            unsigned fps = 60;
+            if (const auto parsed = launcher_video_auto::parse_uint(video_settings.logic_fps);
+                parsed && *parsed > 0) fps = *parsed;
+            select_fps_rate(fps);
+            unsigned scale = 1;
+            if (const auto parsed = launcher_video_auto::parse_uint(video_settings.internal_scale))
+                scale = std::clamp(*parsed, 1u, 4u);
+            SendMessageW(scale_combo_, CB_SETCURSEL, WPARAM(scale - 1u), 0);
         }
-        int fps_idx = 1;
-        for (std::size_t i = 0; i < fps_values_.size(); ++i)
-            if (fps_values_[i] == fps) fps_idx = int(i);
-        SendMessageW(fps_combo_, CB_SETCURSEL, WPARAM(fps_idx), 0);
-
-        unsigned scale = 1;
-        if (const auto s = read("internal_scale")) {
-            try { scale = std::clamp(unsigned(std::stoul(*s)), 1u, 4u); } catch (...) {}
-        }
-        SendMessageW(scale_combo_, CB_SETCURSEL, WPARAM(scale - 1u), 0);
 
         const bool full = read("fullscreen").value_or("0") == "1";
         SendMessageW(screen_combo_, CB_SETCURSEL, WPARAM(full ? 1 : 0), 0);
@@ -642,7 +872,8 @@ private:
         const auto audio_idx = std::distance(audio_values_.begin(), found);
         if (found == audio_values_.end()) {
             audio_values_.push_back(audio);
-            const auto label = L"Personalizado (" + launcher_ui_detail::utf8_to_wide(audio) + L" ms)";
+            const auto label = std::wstring(kon::tr(L"Personalizado (", L"Custom ("))
+                + launcher_ui_detail::utf8_to_wide(audio) + L" ms)";
             SendMessageW(audio_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         }
         SendMessageW(audio_combo_, CB_SETCURSEL, WPARAM(audio_idx), 0);
@@ -656,13 +887,19 @@ private:
 
         std::string pref_lang = !forced_language_.empty() ? forced_language_ : read("language").value_or("en");
         refresh_languages_combo(pref_lang);
+        SendMessageW(ui_lang_combo_, CB_SETCURSEL,
+            WPARAM(kon::ui_language().load(std::memory_order_relaxed) == kon::UiLanguage::English ? 1 : 0), 0);
         sync_renderer_dependent_controls();
     }
 
     void sync_renderer_dependent_controls() {
         const int rsel = int(SendMessageW(renderer_combo_, CB_GETCURSEL, 0, 0));
         const bool cpu = (rsel == 1);
-        EnableWindow(scale_combo_, !busy_ && !cpu);
+        const bool auto_video = auto_video_chk_
+            && SendMessageW(auto_video_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (auto_video_chk_) EnableWindow(auto_video_chk_, !busy_);
+        EnableWindow(fps_combo_, !busy_ && !auto_video);
+        EnableWindow(scale_combo_, !busy_ && !cpu && !auto_video);
         EnableWindow(gpu_combo_, !busy_ && !cpu);
         const bool fps_on = SendMessageW(show_fps_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         EnableWindow(fps_pos_combo_, !busy_ && fps_on);
@@ -670,21 +907,42 @@ private:
         EnableWindow(fps_style_combo_, !busy_ && fps_on);
     }
 
-    bool save_settings_from_ui() const {
+    int show_message(const wchar_t* text, const wchar_t* title, UINT flags) {
+        if (!hwnd_ || !IsWindow(hwnd_)) return 0;
+        dialog_open_ = true;
+        const int outcome = MessageBoxW(hwnd_, text, title, flags);
+        dialog_open_ = false;
+        schedule_pending_actions();
+        return outcome;
+    }
+
+    bool save_settings_from_ui() {
         const auto file = settings_file();
         PortSettings values;
-        const int fps_i = int(SendMessageW(fps_combo_, CB_GETCURSEL, 0, 0));
-        if (fps_i >= 0 && std::size_t(fps_i) < fps_values_.size())
-            values["logic_fps"] = std::to_string(fps_values_[std::size_t(fps_i)]);
+        const bool auto_video = SendMessageW(auto_video_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (auto_video) {
+            values[launcher_video_auto::kVideoAutoKey] = "1";
+            if (launcher_video_auto::should_reset_auto_learning(true, saved_auto_video_)) {
+                values[launcher_video_auto::kAutoFpsKey] = "0";
+                values[launcher_video_auto::kAutoScaleKey] = "0";
+            }
+        } else {
+            values[launcher_video_auto::kVideoAutoKey] = "0";
+            const int fps_i = int(SendMessageW(fps_combo_, CB_GETCURSEL, 0, 0));
+            if (fps_i >= 0 && std::size_t(fps_i) < fps_values_.size())
+                values[launcher_video_auto::kLogicFpsKey] = std::to_string(fps_values_[std::size_t(fps_i)]);
+        }
 
         const int r_i = int(SendMessageW(renderer_combo_, CB_GETCURSEL, 0, 0));
         const bool cpu = (r_i == 1);
         values["renderer"] = cpu ? "cpu" : "auto";
 
         if (!cpu) {
-            const int sc_i = int(SendMessageW(scale_combo_, CB_GETCURSEL, 0, 0));
-            if (sc_i >= 0 && std::size_t(sc_i) < scale_values_.size())
-                values["internal_scale"] = std::to_string(scale_values_[std::size_t(sc_i)]);
+            if (!auto_video) {
+                const int sc_i = int(SendMessageW(scale_combo_, CB_GETCURSEL, 0, 0));
+                if (sc_i >= 0 && std::size_t(sc_i) < scale_values_.size())
+                    values[launcher_video_auto::kInternalScaleKey] = std::to_string(scale_values_[std::size_t(sc_i)]);
+            }
             const int g_i = int(SendMessageW(gpu_combo_, CB_GETCURSEL, 0, 0));
             if (g_i >= 0 && std::size_t(g_i) < gpu_values_.size())
                 values["gpu_adapter"] = gpu_values_[std::size_t(g_i)];
@@ -713,9 +971,13 @@ private:
             values["fps_style"] = fps_style_values_[std::size_t(ft_i)];
         values["discord"] = SendMessageW(discord_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0";
         values["updates"] = SendMessageW(updates_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0";
-        if (write_port_settings(file, std::move(values))) return true;
-        MessageBoxW(hwnd_, L"No se pudo guardar config\\settings.ini. Comprueba los permisos y el espacio disponible.",
-                    L"Ajustes sin guardar", MB_OK | MB_ICONERROR);
+        if (write_port_settings(file, std::move(values))) {
+            saved_auto_video_ = auto_video;
+            return true;
+        }
+        show_message(kon::tr(L"No se pudo guardar config\\settings.ini. Comprueba los permisos y el espacio disponible.",
+                             L"Could not save config\\settings.ini. Check permissions and free space."),
+                     kon::tr(L"Ajustes sin guardar", L"Settings not saved"), MB_OK | MB_ICONERROR);
         return false;
     }
 
@@ -739,21 +1001,30 @@ private:
             ShowWindow(progress_bar_, SW_HIDE);
             if (!installed) {
                 status_color_ = launcher_ui_detail::kColWarn;
-                SetWindowTextW(status_title_, L"Falta tu ISO/CSO de PSP de K-On! Houkago Live!! (ULJM05709)");
-                SetWindowTextW(status_detail_,
+                SetWindowTextW(status_title_, kon::tr(
+                    L"Falta tu ISO/CSO de PSP de K-On! Houkago Live!! (ULJM05709)",
+                    L"K-On! Houkago Live!! PSP ISO/CSO is missing (ULJM05709)"));
+                SetWindowTextW(status_detail_, kon::tr(
                     L"Compatible: .iso/.cso de PSP ULJM05709 (JP original o parche inglés PSP). "
-                    L"NO sirve la versión HD de PS3 ni .zip/.7z/.xdelta. Arrastra el archivo aquí o pulsa «Añadir ISO/CSO…».");
-                SetWindowTextW(play_btn_, L"Instalar ISO y jugar");
+                    L"NO sirve la versión HD de PS3 ni .zip/.7z/.xdelta. Arrastra el archivo aquí o pulsa «Añadir ISO/CSO…».",
+                    L"Compatible: PSP ULJM05709 .iso/.cso (original JP or PSP English patch). "
+                    L"PS3 HD, .zip/.7z/.xdelta do not work. Drag the file here or click \"Add ISO/CSO…\"."));
+                SetWindowTextW(play_btn_, kon::tr(L"Instalar ISO y jugar", L"Install ISO and play"));
             } else if (!ready && build_.has_toolkit()) {
                 status_color_ = launcher_ui_detail::kColPrimary;
-                SetWindowTextW(status_title_, L"ISO detectada · Falta preparar el ejecutable para este PC");
-                SetWindowTextW(status_detail_, L"Pulsa «Preparar y jugar» (tarda unos minutos solo la primera vez y tras actualizar).");
-                SetWindowTextW(play_btn_, L"Preparar y jugar");
+                SetWindowTextW(status_title_, kon::tr(L"ISO detectada · Falta preparar el ejecutable para este PC",
+                                                      L"ISO detected · Game executable needs preparing for this PC"));
+                SetWindowTextW(status_detail_, kon::tr(
+                    L"Pulsa «Preparar y jugar» (tarda unos minutos solo la primera vez y tras actualizar).",
+                    L"Click \"Prepare and play\" (takes a few minutes only the first time and after updating)."));
+                SetWindowTextW(play_btn_, kon::tr(L"Preparar y jugar", L"Prepare and play"));
             } else if (!ready) {
                 status_color_ = launcher_ui_detail::kColWarn;
-                SetWindowTextW(status_title_, L"Falta la carpeta recomp/ o el ejecutable del juego");
-                SetWindowTextW(status_detail_, L"Vuelve a descomprimir el paquete completo de Windows.");
-                SetWindowTextW(play_btn_, L"▶  Jugar");
+                SetWindowTextW(status_title_, kon::tr(L"Falta la carpeta recomp/ o el ejecutable del juego",
+                                                      L"recomp/ folder or game executable is missing"));
+                SetWindowTextW(status_detail_, kon::tr(L"Vuelve a descomprimir el paquete completo de Windows.",
+                                                       L"Extract the full Windows package again."));
+                SetWindowTextW(play_btn_, kon::tr(L"▶  Jugar", L"▶  Play"));
             } else {
                 std::wstring discs;
                 for (std::size_t i = 0; i < lang_options_.size(); ++i) {
@@ -761,18 +1032,22 @@ private:
                     discs += lang_options_[i].label;
                 }
                 status_color_ = launcher_ui_detail::kColOk;
-                SetWindowTextW(status_title_, (L"✓ Juego listo para jugar · Idiomas: " + discs).c_str());
-                SetWindowTextW(status_detail_,
+                SetWindowTextW(status_title_, (std::wstring(kon::tr(L"✓ Juego listo para jugar · Idiomas: ",
+                                                                     L"✓ Game ready to play · Languages: ")) + discs).c_str());
+                SetWindowTextW(status_detail_, kon::tr(
                     L"Compatible: PSP ULJM05709 (.iso/.cso JP o parche inglés PSP; no PS3 HD). "
-                    L"F1: controles · F8: online · F11: pantalla completa.");
-                SetWindowTextW(play_btn_, L"▶  Jugar");
+                    L"F1: menú · F8: online · F11: pantalla completa.",
+                    L"Compatible: PSP ULJM05709 (.iso/.cso JP or PSP English patch; not PS3 HD). "
+                    L"F1: menu · F8: online · F11: fullscreen."));
+                SetWindowTextW(play_btn_, kon::tr(L"▶  Jugar", L"▶  Play"));
             }
             InvalidateRect(status_title_, nullptr, TRUE);
         }
 
         const bool en = !busy_;
-        for (HWND h : {fps_combo_, screen_combo_, renderer_combo_, audio_combo_,
+        for (HWND h : {auto_video_chk_, screen_combo_, renderer_combo_, audio_combo_, ui_lang_combo_,
                        show_fps_chk_, discord_chk_, updates_chk_, controls_btn_, add_iso_btn_,
+                       stats_btn_, report_btn_, releases_btn_,
                        update_btn_, saves_btn_, mods_btn_}) {
             EnableWindow(h, en);
         }
@@ -803,12 +1078,9 @@ private:
             try {
                 payload->release = latest_release(5000);
                 if (payload->release) {
-                    const auto latest = Version::parse(payload->release->tag);
-                    const auto current = Version::parse(KON_VERSION_STRING);
-                    if (latest && current && *current < *latest) {
-                        const auto skipped = launcher_ui_detail::read_skipped_version(root);
-                        payload->newer = (skipped != payload->release->tag);
-                    }
+                    const auto skipped = launcher_ui_detail::read_skipped_version(root);
+                    payload->newer = launcher_decisions::should_notify_update(
+                        KON_VERSION_STRING, payload->release->tag, skipped, true);
                 }
             } catch (...) {}
             if (!launcher_ui_detail::post_alive(hwnd, alive, launcher_ui_detail::kMsgUpdateFound, 0,
@@ -827,7 +1099,8 @@ private:
         if (work_thread_.joinable()) work_thread_.join();
         const auto kind = then_play ? launcher_ui_detail::WorkKind::InstallAndPlay
                                     : launcher_ui_detail::WorkKind::InstallIso;
-        set_busy_progress(L"Instalando disco de PSP…", L"Comprobando imagen ISO…", 2);
+        set_busy_progress(kon::tr(L"Instalando disco de PSP…", L"Installing PSP disc…"),
+                          kon::tr(L"Comprobando imagen ISO…", L"Checking ISO image…"), 2);
         work_thread_ = std::thread([root = root_, isos = std::move(isos), kind, hwnd = hwnd_, alive = alive_] {
             auto* done = new launcher_ui_detail::WorkDonePayload{kind, false, {}};
             std::string err;
@@ -838,7 +1111,8 @@ private:
                             reinterpret_cast<LPARAM>(p))) delete p;
                 }, &err, nullptr);
             done->ok = (rc == 0);
-            if (!done->ok) done->error = launcher_ui_detail::utf8_to_wide(err.empty() ? "No se pudo instalar la ISO." : err);
+            if (!done->ok) done->error = launcher_ui_detail::utf8_to_wide(err.empty()
+                ? kon::tr("No se pudo instalar la ISO.", "Could not install the ISO.") : err);
             if (!launcher_ui_detail::post_alive(hwnd, alive, launcher_ui_detail::kMsgWorkDone, 0,
                     reinterpret_cast<LPARAM>(done))) delete done;
         });
@@ -849,7 +1123,8 @@ private:
         if (work_thread_.joinable()) work_thread_.join();
         const auto kind = then_play ? launcher_ui_detail::WorkKind::BuildAndPlay
                                     : launcher_ui_detail::WorkKind::BuildGame;
-        set_busy_progress(L"Preparando el juego para tu PC…", L"Solo pasa la primera vez y tras una actualización.", 3);
+        set_busy_progress(kon::tr(L"Preparando el juego para tu PC…", L"Preparing the game for your PC…"),
+                          kon::tr(L"Solo pasa la primera vez y tras una actualización.", L"Only needed the first time and after an update."), 3);
         work_thread_ = std::thread([root = root_, kind, hwnd = hwnd_, alive = alive_] {
             auto* done = new launcher_ui_detail::WorkDonePayload{kind, false, {}};
             try {
@@ -863,7 +1138,7 @@ private:
             } catch (const std::exception& e) {
                 done->error = launcher_ui_detail::utf8_to_wide(e.what());
             } catch (...) {
-                done->error = L"Error desconocido durante la compilación.";
+                done->error = kon::tr(L"Error desconocido durante la compilación.", L"Unknown error during compilation.");
             }
             if (!launcher_ui_detail::post_alive(hwnd, alive, launcher_ui_detail::kMsgWorkDone, 0,
                     reinterpret_cast<LPARAM>(done))) delete done;
@@ -888,7 +1163,9 @@ private:
         const auto exe = launcher_ui_detail::resolve_game_executable(root_, build_);
         std::error_code ec;
         if (!std::filesystem::is_regular_file(exe, ec)) {
-            MessageBoxW(hwnd_, L"No se encontró el ejecutable del juego. Pulsa «Recompilar» o vuelve a descomprimir el paquete.",
+            show_message(kon::tr(
+                    L"No se encontró el ejecutable del juego. Pulsa «Recompilar» o vuelve a descomprimir el paquete.",
+                    L"Game executable not found. Click \"Rebuild\" or extract the package again."),
                 L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONERROR);
             return;
         }
@@ -900,24 +1177,26 @@ private:
         std::filesystem::file_time_type crash_before{};
         const bool had_crash = std::filesystem::is_regular_file(crash_file(), ec);
         if (had_crash) crash_before = std::filesystem::last_write_time(crash_file(), ec);
+        const auto crash_before_mark = launcher_ui_detail::current_report_mark(crash_file());
 
         STARTUPINFOW si{};
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                 root_.wstring().c_str(), &si, &pi)) {
-            MessageBoxW(hwnd_, L"No se pudo iniciar el proceso del juego.",
+            show_message(kon::tr(L"No se pudo iniciar el proceso del juego.", L"Could not start the game process."),
                 L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONERROR);
             return;
         }
         CloseHandle(pi.hThread);
+        game_running_ = true;
 
         // Hide the launcher while the game runs; restore it automatically when the game exits
         // so the player can adjust settings and play again cleanly.
         ShowWindow(hwnd_, SW_HIDE);
         if (game_wait_thread_.joinable()) game_wait_thread_.detach();
         game_wait_thread_ = std::thread([proc = pi.hProcess, crash = crash_file(), had_crash, crash_before,
-                                         hwnd = hwnd_, alive = alive_] {
+                                         crash_before_mark, hwnd = hwnd_, alive = alive_] {
             WaitForSingleObject(proc, INFINITE);
             DWORD code = 0;
             GetExitCodeProcess(proc, &code);
@@ -926,7 +1205,8 @@ private:
             bool new_crash = false;
             if (std::filesystem::is_regular_file(crash, ec2)) {
                 const auto now_time = std::filesystem::last_write_time(crash, ec2);
-                if (!had_crash || now_time != crash_before) new_crash = true;
+                const auto now_mark = launcher_ui_detail::current_report_mark(crash);
+                if (!had_crash || now_time != crash_before || now_mark != crash_before_mark) new_crash = true;
             }
             auto* payload = new launcher_ui_detail::GameExitPayload{code, new_crash};
             if (!launcher_ui_detail::post_alive(hwnd, alive, launcher_ui_detail::kMsgGameExited, 0,
@@ -934,26 +1214,219 @@ private:
         });
     }
 
-    void open_update_dialog() {
-        if (busy_) return;
-        const bool auto_install = _wgetenv(L"KON_UPDATE_YES") != nullptr;
-        const auto outcome = run_update_dialog(root_, available_update_, auto_install, hwnd_);
-        if (!outcome) return;
+    struct PendingCrash {
+        bool active = false;
+        std::string mark;
+        unsigned long exit_code = 0;
+    };
+
+    void run_startup_prompts() {
+        using namespace launcher_decisions;
+        const bool previous = launcher_ui_detail::has_previous_installation(root_);
+        const auto seen_text = launcher_ui_detail::read_notes_seen(root_);
+        NotesPromptState notes_state{KON_VERSION_STRING,
+            seen_text.empty() ? std::nullopt : std::optional<std::string>(seen_text), previous};
+        const auto decision = decide_notes_prompt(notes_state);
+        if (decision == NotesPromptDecision::Show) {
+            const auto markdown = release_notes::read_for_version(root_, KON_VERSION_STRING);
+            const auto notes = release_notes::parse(markdown, ui_language());
+            if (!notes.detail.empty()) {
+                dialog_open_ = true;
+                run_release_notes_dialog(hwnd_, KON_VERSION_STRING, notes);
+                dialog_open_ = false;
+            }
+            launcher_ui_detail::write_notes_seen(root_, KON_VERSION_STRING);
+        } else if (decision == NotesPromptDecision::MarkSeenOnly) {
+            launcher_ui_detail::write_notes_seen(root_, KON_VERSION_STRING);
+        }
+        // A report left by a failure while the launcher had been closed.
+        bool report_exists = false;
+        const auto mark = launcher_ui_detail::current_report_mark(crash_file(), &report_exists);
+        const auto notified = launcher_ui_detail::read_notified_report(root_);
+        if (should_notify_pending_report(report_exists, mark, notified)) {
+            pending_crash_.active = true;
+            pending_crash_.mark = mark;
+        }
+        startup_ready_ = true;
+    }
+
+    void schedule_pending_actions() {
+        if (!hwnd_ || !IsWindow(hwnd_) || closed_ || pending_posted_) return;
+        if (PostMessageW(hwnd_, launcher_ui_detail::kMsgRunPending, 0, 0)) pending_posted_ = true;
+    }
+
+    void ask_crash_notice() {
+        enum : int { kReport = 1001, kNotNow = 1002 };
+        const TASKDIALOG_BUTTON buttons[] = {
+            {kReport, kon::tr(L"Reportar", L"Report")},
+            {kNotNow, kon::tr(L"Ahora no", L"Not now")},
+        };
+        TASKDIALOGCONFIG config{};
+        config.cbSize = sizeof config;
+        config.hInstance = GetModuleHandleW(nullptr);
+        config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+        config.pszWindowTitle = kon::tr(L"Cierre inesperado - K-On! Houkago Live!! Recompiled",
+                                        L"Unexpected close - K-On! Houkago Live!! Recompiled");
+        config.pszMainIcon = TD_WARNING_ICON;
+        config.pszMainInstruction = kon::tr(L"El juego se cerró inesperadamente", L"The game closed unexpectedly");
+        config.pszContent = kon::tr(
+            L"¿Quieres preparar un informe de fallo? Se abrirá GitHub con el texto que revises; no se envía nada solo.",
+            L"Do you want to prepare a failure report? GitHub will open with the text you review; nothing is sent automatically.");
+        config.cButtons = 2;
+        config.pButtons = buttons;
+        config.nDefaultButton = kReport;
+        int chosen = 0;
+        if (TaskDialogIndirect(&config, &chosen, nullptr, nullptr) == S_OK && chosen == kReport)
+            show_bug_report(hwnd_, root_, {}, true);
+    }
+
+    void run_pending_actions() {
+        pending_posted_ = false;
+        if (!hwnd_ || !IsWindow(hwnd_) || busy_ || game_running_ || dialog_open_ || !startup_ready_
+            || !IsWindowEnabled(hwnd_)) return;
+        if (pending_crash_.active) {
+            const auto pending = pending_crash_;
+            pending_crash_.active = false;
+            if (!pending.mark.empty()) launcher_ui_detail::write_notified_report(root_, pending.mark);
+            dialog_open_ = true;
+            ask_crash_notice();
+            dialog_open_ = false;
+            if (IsWindow(hwnd_)) schedule_pending_actions();
+            return;
+        }
+        if (pending_update_notice_ && available_update_ && !update_notice_shown_) {
+            show_update_dialog(true);
+            if (IsWindow(hwnd_)) schedule_pending_actions();
+        }
+    }
+
+    void handle_update_result(const std::optional<UpdateDialogResult>& outcome) {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        if (!outcome) { schedule_pending_actions(); return; }
         if (outcome->action == UpdateDialogResult::Action::Skipped && !outcome->tag.empty()) {
             launcher_ui_detail::write_skipped_version(root_, outcome->tag);
             available_update_.reset();
-            SetWindowTextW(update_btn_, L"Actualizaciones…");
+            SetWindowTextW(update_btn_, kon::tr(L"Actualizaciones…", L"Updates…"));
         } else if (outcome->action == UpdateDialogResult::Action::Installed) {
             if (restart_cb_) {
                 try {
                     restart_cb_(false);
                 } catch (const std::exception& e) {
-                    MessageBoxW(hwnd_, launcher_ui_detail::utf8_to_wide(e.what()).c_str(), L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONERROR);
+                    show_message(launcher_ui_detail::utf8_to_wide(e.what()).c_str(),
+                        L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONERROR);
+                    schedule_pending_actions();
                     return;
                 }
             }
             DestroyWindow(hwnd_);
+            return;
         }
+        if (!busy_) {
+            load_settings_to_ui();
+            refresh_state_ui();
+        }
+        schedule_pending_actions();
+    }
+
+    void show_update_dialog(bool automatic) {
+        if (busy_ || dialog_open_ || game_running_) {
+            if (automatic) pending_update_notice_ = true;
+            return;
+        }
+        if (automatic) {
+            pending_update_notice_ = false;
+            update_notice_shown_ = true;
+        } else {
+            pending_update_notice_ = false;
+            update_notice_shown_ = true;
+        }
+        const bool auto_install = _wgetenv(L"KON_UPDATE_YES") != nullptr;
+        dialog_open_ = true;
+        const auto outcome = run_update_dialog(root_, available_update_, auto_install, hwnd_);
+        dialog_open_ = false;
+        handle_update_result(outcome);
+    }
+
+    void open_update_dialog() {
+        if (busy_ || dialog_open_ || game_running_) return;
+        show_update_dialog(false);
+    }
+
+    void open_stats_dialog() {
+        if (busy_ || dialog_open_ || game_running_) return;
+        dialog_open_ = true;
+        run_stats_dialog(hwnd_, settings_file());
+        dialog_open_ = false;
+        if (hwnd_ && IsWindow(hwnd_)) {
+            if (!busy_) {
+                load_settings_to_ui();
+                refresh_state_ui();
+            }
+            schedule_pending_actions();
+        }
+    }
+
+    void open_bug_report(bool after_crash = false) {
+        if (dialog_open_ || !hwnd_) return;
+        dialog_open_ = true;
+        show_bug_report(hwnd_, root_, {}, after_crash);
+        dialog_open_ = false;
+        if (hwnd_ && IsWindow(hwnd_)) schedule_pending_actions();
+    }
+
+    void open_releases_dialog() {
+        if (busy_ || dialog_open_ || game_running_) return;
+        dialog_open_ = true;
+        run_releases_dialog(root_, hwnd_);
+        dialog_open_ = false;
+        if (hwnd_ && IsWindow(hwnd_)) schedule_pending_actions();
+    }
+
+    void on_game_exited(const launcher_ui_detail::GameExitPayload& e) {
+        game_running_ = false;
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        // Reload settings in case F3/F11 updated show_fps/fullscreen in-game.
+        if (!busy_) {
+            load_settings_to_ui();
+            refresh_state_ui();
+        }
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd_);
+        bool report_exists = false;
+        const auto mark = launcher_ui_detail::current_report_mark(crash_file(), &report_exists);
+        const auto notified = launcher_ui_detail::read_notified_report(root_);
+        launcher_decisions::CrashNoticeState state;
+        state.exit_code = e.exit_code;
+        state.new_crash_report = e.new_crash_report;
+        state.report_exists = report_exists;
+        state.report_mark = mark;
+        state.notified_mark = notified;
+        const bool failed = e.new_crash_report || !launcher_decisions::normal_game_exit(e.exit_code);
+        if (failed) {
+            status_color_ = launcher_ui_detail::kColWarn;
+            if (e.new_crash_report) {
+                SetWindowTextW(status_title_, kon::tr(
+                    L"El juego se cerró inesperadamente (se guardó ultimo_fallo.txt)",
+                    L"The game closed unexpectedly (ultimo_fallo.txt was saved)"));
+                SetWindowTextW(status_detail_, kon::tr(
+                    L"Puedes reportarlo con «Reportar un fallo» o revisar el informe con «Último fallo».",
+                    L"Report it with \"Report a bug\" or view the report with \"Last crash\"."));
+            } else {
+                SetWindowTextW(status_title_, kon::tr(
+                    L"El juego se cerró inesperadamente",
+                    L"The game closed unexpectedly"));
+                SetWindowTextW(status_detail_, kon::tr(
+                    L"Puedes preparar un informe con «Reportar un fallo» o volver a intentarlo.",
+                    L"Prepare a report with \"Report a bug\" or try again."));
+            }
+            InvalidateRect(status_title_, nullptr, TRUE);
+        }
+        if (launcher_decisions::should_notify_crash(state)) {
+            pending_crash_.active = true;
+            pending_crash_.mark = mark;
+            pending_crash_.exit_code = e.exit_code;
+        }
+        schedule_pending_actions();
     }
 
     void open_folder(const std::filesystem::path& path) {
@@ -989,7 +1462,9 @@ private:
         SelectObject(dc, font_sub_);
         SetTextColor(dc, RGB(255, 214, 232));
         RECT sub_rc{sc(70), sc(38), sc(495), sc(58)};
-        DrawTextW(dc, L"Versión " KON_VERSION_WIDE L" · Port nativo para Windows", -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const std::wstring subtitle = std::wstring(kon::tr(L"Versión ", L"Version ")) + KON_VERSION_WIDE
+            + kon::tr(L" · Port nativo para Windows", L" · Native Windows port");
+        DrawTextW(dc, subtitle.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // Rounded card helper.
         HPEN border_pen = CreatePen(PS_SOLID, 1, launcher_ui_detail::kColBorder);
@@ -1007,8 +1482,8 @@ private:
         };
 
         draw_card(18, 78, 662, 148, brush_status_, nullptr);
-        draw_card(18, 158, 334, 492, brush_card_, L"Vídeo y rendimiento");
-        draw_card(346, 158, 662, 492, brush_card_, L"Juego, audio y controles");
+        draw_card(18, 158, 334, 526, brush_card_, kon::tr(L"Vídeo y rendimiento", L"Video & performance"));
+        draw_card(346, 158, 662, 526, brush_card_, kon::tr(L"Juego, audio y controles", L"Game, audio & controls"));
 
         SelectObject(dc, old_pen);
         DeleteObject(border_pen);
@@ -1146,6 +1621,22 @@ private:
                     self->save_settings_from_ui();
                 }
                 return 0;
+            case launcher_ui_detail::kIdVideoAuto:
+                if (HIWORD(wp) == BN_CLICKED) {
+                    const bool auto_on = SendMessageW(self->auto_video_chk_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    if (auto_on) {
+                        auto video = self->read_video_settings();
+                        if (!self->saved_auto_video_) {
+                            video.auto_fps.reset();
+                            video.auto_scale.reset();
+                            video.auto_hz.reset();
+                        }
+                        self->apply_auto_video_prediction(video);
+                    }
+                    self->sync_renderer_dependent_controls();
+                    self->save_settings_from_ui();
+                }
+                return 0;
             case launcher_ui_detail::kIdFps:
             case launcher_ui_detail::kIdScale:
             case launcher_ui_detail::kIdScreen:
@@ -1162,6 +1653,29 @@ private:
                     self->save_settings_from_ui();
                 }
                 return 0;
+            case launcher_ui_detail::kIdUiLanguage:
+                if (HIWORD(wp) == CBN_SELCHANGE) {
+                    if (self->busy_) {
+                        const auto current = kon::ui_language().load(std::memory_order_relaxed) == kon::UiLanguage::English ? 1 : 0;
+                        SendMessageW(self->ui_lang_combo_, CB_SETCURSEL, WPARAM(current), 0);
+                        return 0;
+                    }
+                    const int sel = int(SendMessageW(self->ui_lang_combo_, CB_GETCURSEL, 0, 0));
+                    const auto chosen = sel == 1 ? kon::UiLanguage::English : kon::UiLanguage::Spanish;
+                    const auto previous = kon::ui_language().load(std::memory_order_relaxed);
+                    if (chosen == previous) return 0;
+                    kon::ui_language().store(chosen, std::memory_order_relaxed);
+                    const bool saved = self->save_settings_from_ui()
+                        && kon::write_port_setting(self->settings_file(), kon::kUiLanguageKey, kon::ui_language_id(chosen));
+                    if (!saved) {
+                        kon::ui_language().store(previous, std::memory_order_relaxed);
+                        SendMessageW(self->ui_lang_combo_, CB_SETCURSEL,
+                            WPARAM(previous == kon::UiLanguage::English ? 1 : 0), 0);
+                        return 0;
+                    }
+                    PostMessageW(hwnd, launcher_ui_detail::kMsgRebuildUi, 0, 0);
+                }
+                return 0;
             case launcher_ui_detail::kIdShowFps:
                 if (HIWORD(wp) == BN_CLICKED) {
                     self->sync_renderer_dependent_controls();
@@ -1172,8 +1686,21 @@ private:
             case launcher_ui_detail::kIdUpdatesChk:
                 if (HIWORD(wp) == BN_CLICKED) self->save_settings_from_ui();
                 return 0;
-            case launcher_ui_detail::kIdControlsBtn:
+            case launcher_ui_detail::kIdControlsBtn: {
+                self->dialog_open_ = true;
                 run_controls_dialog(hwnd, self->controls_file());
+                self->dialog_open_ = false;
+                if (IsWindow(hwnd)) self->schedule_pending_actions();
+                return 0;
+            }
+            case launcher_ui_detail::kIdStatsBtn:
+                self->open_stats_dialog();
+                return 0;
+            case launcher_ui_detail::kIdReportBtn:
+                self->open_bug_report(false);
+                return 0;
+            case launcher_ui_detail::kIdReleasesBtn:
+                self->open_releases_dialog();
                 return 0;
             case launcher_ui_detail::kIdAddIsoBtn:
                 self->start_install_isos({}, false);
@@ -1189,9 +1716,10 @@ private:
                 return 0;
             case launcher_ui_detail::kIdRebuildBtn:
                 if (!self->busy_ && self->build_.has_toolkit() && self->content_installed()) {
-                    if (MessageBoxW(hwnd,
+                    if (self->show_message(kon::tr(
                             L"¿Quieres recompilar el ejecutable del juego desde tu ISO? Tus partidas y ajustes se conservan.",
-                            L"Recompilar juego", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                            L"Rebuild the game executable from your ISO? Saves and settings are kept."),
+                            kon::tr(L"Recompilar juego", L"Rebuild game"), MB_YESNO | MB_ICONQUESTION) == IDYES) {
                         std::error_code ec;
                         std::filesystem::remove(self->build_.cache() / "built_with.txt", ec);
                         self->start_build_game(false);
@@ -1226,15 +1754,16 @@ private:
                 if (!d->ok) {
                     const wchar_t* title = (d->kind == launcher_ui_detail::WorkKind::InstallIso
                                          || d->kind == launcher_ui_detail::WorkKind::InstallAndPlay)
-                        ? L"Imagen no compatible o error al instalar"
+                        ? kon::tr(L"Imagen no compatible o error al instalar", L"Incompatible image or install error")
                         : L"K-On! Houkago Live!! Recompiled";
-                    MessageBoxW(hwnd, d->error.c_str(), title, MB_OK | MB_ICONERROR);
+                    self->show_message(d->error.c_str(), title, MB_OK | MB_ICONERROR);
                 } else if (d->kind == launcher_ui_detail::WorkKind::InstallAndPlay) {
                     if (self->build_.has_toolkit() && !self->build_.up_to_date()) self->start_build_game(true);
                     else self->launch_game_now();
                 } else if (d->kind == launcher_ui_detail::WorkKind::BuildAndPlay) {
                     self->launch_game_now();
                 }
+                if (IsWindow(hwnd)) self->schedule_pending_actions();
                 return 0;
             }
             break;
@@ -1244,8 +1773,13 @@ private:
                     reinterpret_cast<launcher_ui_detail::UpdateFoundPayload*>(lp));
                 if (u->newer && u->release) {
                     self->available_update_ = *u->release;
-                    const std::wstring label = L"⬇ Nueva " + launcher_ui_detail::utf8_to_wide(u->release->tag);
+                    const std::wstring label = std::wstring(kon::tr(L"⬇ Nueva ", L"⬇ New "))
+                        + launcher_ui_detail::utf8_to_wide(u->release->tag);
                     SetWindowTextW(self->update_btn_, label.c_str());
+                    if (!self->update_notice_shown_) {
+                        self->pending_update_notice_ = true;
+                        self->schedule_pending_actions();
+                    }
                 }
                 return 0;
             }
@@ -1254,23 +1788,20 @@ private:
             if (self) {
                 std::unique_ptr<launcher_ui_detail::GameExitPayload> e(
                     reinterpret_cast<launcher_ui_detail::GameExitPayload*>(lp));
-                // Reload settings in case F3/F11 updated show_fps/fullscreen in-game.
-                self->load_settings_to_ui();
-                self->refresh_state_ui();
-                ShowWindow(hwnd, SW_SHOWNORMAL);
-                SetForegroundWindow(hwnd);
-                if (e->new_crash_report) {
-                    self->status_color_ = launcher_ui_detail::kColWarn;
-                    SetWindowTextW(self->status_title_, L"El juego se cerró inesperadamente (se guardó ultimo_fallo.txt)");
-                    SetWindowTextW(self->status_detail_, L"Pulsa «Último fallo» para ver el informe de diagnóstico.");
-                    InvalidateRect(self->status_title_, nullptr, TRUE);
-                }
+                self->on_game_exited(*e);
                 return 0;
             }
             break;
+        case launcher_ui_detail::kMsgRunPending:
+            if (self) self->run_pending_actions();
+            return 0;
+        case launcher_ui_detail::kMsgRebuildUi:
+            if (self && !self->busy_) self->rebuild_ui();
+            return 0;
         case WM_CLOSE:
             if (self && self->busy_) {
-                MessageBoxW(hwnd, L"Espera a que termine la operación en curso antes de cerrar el lanzador.",
+                self->show_message(kon::tr(L"Espera a que termine la operación en curso antes de cerrar el lanzador.",
+                                           L"Wait for the current operation to finish before closing the launcher."),
                     L"K-On! Houkago Live!! Recompiled", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
@@ -1279,8 +1810,11 @@ private:
             return 0;
         case WM_DESTROY:
             if (self) {
-                std::lock_guard<std::mutex> lock(self->alive_->mutex);
-                self->alive_->alive = false;
+                {
+                    std::lock_guard<std::mutex> lock(self->alive_->mutex);
+                    self->alive_->alive = false;
+                }
+                self->closed_ = true;
             }
             PostQuitMessage(0);
             return 0;
@@ -1298,12 +1832,14 @@ private:
 
     HWND hwnd_ = nullptr;
     HWND status_title_ = nullptr, status_detail_ = nullptr, progress_bar_ = nullptr;
+    HWND auto_video_chk_ = nullptr;
     HWND fps_combo_ = nullptr, scale_combo_ = nullptr, screen_combo_ = nullptr;
     HWND renderer_combo_ = nullptr, gpu_combo_ = nullptr;
-    HWND lang_combo_ = nullptr, audio_combo_ = nullptr;
+    HWND lang_combo_ = nullptr, ui_lang_combo_ = nullptr, audio_combo_ = nullptr;
     HWND fps_pos_combo_ = nullptr, fps_size_combo_ = nullptr, fps_style_combo_ = nullptr;
     HWND show_fps_chk_ = nullptr, discord_chk_ = nullptr, updates_chk_ = nullptr;
     HWND controls_btn_ = nullptr, add_iso_btn_ = nullptr, update_btn_ = nullptr;
+    HWND stats_btn_ = nullptr, report_btn_ = nullptr, releases_btn_ = nullptr;
     HWND saves_btn_ = nullptr, mods_btn_ = nullptr, rebuild_btn_ = nullptr, crash_btn_ = nullptr;
     HWND play_btn_ = nullptr, video_note_ = nullptr;
     std::vector<HWND> card_statics_, card_muted_, card_checks_;
@@ -1314,13 +1850,20 @@ private:
     HICON icon_large_ = nullptr;
 
     std::vector<unsigned> fps_values_, scale_values_;
+    unsigned monitor_hz_ = 60, monitor_height_ = 1080;
     std::vector<std::string> renderer_values_, gpu_values_, audio_values_;
     std::vector<std::string> fps_pos_values_, fps_size_values_, fps_style_values_;
+    std::vector<std::string> ui_language_values_;
     std::vector<launcher_ui_detail::LangOption> lang_options_;
     std::optional<ReleaseInfo> available_update_;
     COLORREF status_color_ = launcher_ui_detail::kColText;
     int dpi_ = 96;
     bool busy_ = false, play_hover_ = false;
+    bool saved_auto_video_ = true;
+    bool game_running_ = false, dialog_open_ = false, startup_ready_ = false;
+    bool pending_update_notice_ = false, update_notice_shown_ = false;
+    bool pending_posted_ = false, closed_ = false;
+    PendingCrash pending_crash_;
     int exit_code_ = 0;
 
     std::thread update_thread_, work_thread_, game_wait_thread_;

@@ -115,7 +115,7 @@ final class BuildStatus {
             status.error = json.has("error") ? json.optString("error", null) : null;
         } catch (Exception error) {
             status.phase = PHASE_ERROR;
-            status.error = "estado ilegible";
+            status.error = UiText.tr("estado ilegible", "unreadable status");
         }
         return status;
     }

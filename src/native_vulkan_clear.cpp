@@ -75,6 +75,12 @@ struct NativeVulkanClear::Impl {
     }
     platform::DynamicLibrary loader;
     VkInstance instance=nullptr;VkDevice device=nullptr;VkQueue queue=nullptr;
+#ifdef __ANDROID__
+    NativeVulkanShare window_share;std::mutex queue_mutex; // the window presenter uses the same queue
+    VkResult submit_queue(const VkSubmitInfo& submit,VkFence done){std::lock_guard lock(queue_mutex);return vkQueueSubmit(queue,1,&submit,done);}
+#else
+    VkResult submit_queue(const VkSubmitInfo& submit,VkFence done){return vkQueueSubmit(queue,1,&submit,done);}
+#endif
     VkBuffer buffer=nullptr,raster_buffer=nullptr;VkDeviceMemory memory=nullptr,raster_memory=nullptr;
     VkCommandPool pool=nullptr;VkCommandBuffer command=nullptr;VkFence fence=nullptr;
     VkShaderModule raster_shader=nullptr,raster_fast_shader=nullptr;
@@ -345,6 +351,15 @@ struct NativeVulkanClear::Impl {
         if(auto enumerate_version=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(get_instance(nullptr,"vkEnumerateInstanceVersion"))){std::uint32_t available=VK_API_VERSION_1_0;if(enumerate_version(&available)==VK_SUCCESS && available>=VK_API_VERSION_1_1)instance_api=VK_API_VERSION_1_1;}
         application.apiVersion=instance_api;
         VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};instance_info.pApplicationInfo=&application;
+#ifdef __ANDROID__
+        const std::array<const char*,2> window_extensions{"VK_KHR_surface","VK_KHR_android_surface"};bool window_support=false;
+        {
+            const auto list=reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(entry("vkEnumerateInstanceExtensionProperties"));
+            std::uint32_t n=0;list(nullptr,&n,nullptr);std::vector<VkExtensionProperties> found(n);list(nullptr,&n,found.data());
+            window_support=std::all_of(window_extensions.begin(),window_extensions.end(),[&](const char* wanted){return std::any_of(found.begin(),found.end(),[&](const auto& e){return !std::strcmp(e.extensionName,wanted);});});
+            if(window_support){instance_info.enabledExtensionCount=window_extensions.size();instance_info.ppEnabledExtensionNames=window_extensions.data();}
+        }
+#endif
         checked(create_instance(&instance_info,nullptr,&instance),"Create native clear instance");
         vkDestroyInstance=reinterpret_cast<PFN_vkDestroyInstance>(entry("vkDestroyInstance"));
         const auto enumerate=reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(entry("vkEnumeratePhysicalDevices"));
@@ -410,6 +425,15 @@ struct NativeVulkanClear::Impl {
             for(const auto& e:extensions)if(std::string(e.extensionName)==amd_info_name)amd_info=true;
             if(amd_info){device_info.enabledExtensionCount=1;device_info.ppEnabledExtensionNames=&amd_info_name;}else std::cout<<"shader_info unavailable"<<std::endl;
         }
+#ifdef __ANDROID__
+        const char* const swapchain_name=VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        if(window_support && graphics_queue && !amd_info){
+            const auto list=reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(entry("vkEnumerateDeviceExtensionProperties"));
+            std::uint32_t n=0;list(physical[selected],nullptr,&n,nullptr);std::vector<VkExtensionProperties> found(n);list(physical[selected],nullptr,&n,found.data());
+            window_support=std::any_of(found.begin(),found.end(),[&](const auto& e){return !std::strcmp(e.extensionName,swapchain_name);});
+            if(window_support){device_info.enabledExtensionCount=1;device_info.ppEnabledExtensionNames=&swapchain_name;}
+        }else window_support=false;
+#endif
         const auto create_device=reinterpret_cast<PFN_vkCreateDevice>(entry("vkCreateDevice"));
         checked(create_device(physical[selected],&device_info,nullptr,&device),"Create persistent clear device");
         const auto get_device=reinterpret_cast<PFN_vkGetDeviceProcAddr>(entry("vkGetDeviceProcAddr"));
@@ -425,6 +449,9 @@ struct NativeVulkanClear::Impl {
         LOCAL(vkGetDeviceQueue);LOCAL(vkCreateBuffer);LOCAL(vkGetBufferMemoryRequirements);LOCAL(vkAllocateMemory);LOCAL(vkBindBufferMemory);LOCAL(vkCreateDescriptorSetLayout);LOCAL(vkCreatePipelineLayout);LOCAL(vkCreateDescriptorPool);LOCAL(vkAllocateDescriptorSets);LOCAL(vkUpdateDescriptorSets);LOCAL(vkCreateCommandPool);LOCAL(vkAllocateCommandBuffers);LOCAL(vkCreateFence);LOCAL(vkMapMemory);
 #undef LOCAL
         vkGetDeviceQueue(device,queue_family,0,&queue);
+#ifdef __ANDROID__
+        if(window_support)window_share={instance,physical[selected],device,queue,nullptr,nullptr,queue_family,reinterpret_cast<void*>(get_instance),&queue_mutex};
+#endif
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};buffer_info.size=capacity*4u;buffer_info.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;buffer_info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         checked(vkCreateBuffer(device,&buffer_info,nullptr,&buffer),"Create persistent clear storage");
         VkMemoryRequirements requirements{};vkGetBufferMemoryRequirements(device,buffer,&requirements);
@@ -586,7 +613,7 @@ struct NativeVulkanClear::Impl {
         if(query_pool)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,query_pool,1);
         checked(vkEndCommandBuffer(command),"Finish persistent GPU clear");account(times.record_ns);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
-        checked(vkQueueSubmit(queue,1,&submit,fence),"Submit persistent GPU clear");account(times.submit_ns);
+        checked(submit_queue(submit,fence),"Submit persistent GPU clear");account(times.submit_ns);
         checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait persistent GPU clear completion");account(times.wait_ns);
         std::memcpy(pixels.data(),mapped,bytes);account(times.download_ns);++completed;
         if(query_pool){
@@ -1106,7 +1133,7 @@ struct NativeVulkanClear::Impl {
     }
     void finish_submission(const HiresPlan& hires,VkCommandBuffer command,VkFence fence,unsigned samples){
         checked(vkEndCommandBuffer(command),"Finish raster batch");
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;checked(vkQueueSubmit(queue,1,&submit,fence),"Submit raster batch");batch_inflight=true;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;checked(submit_queue(submit,fence),"Submit raster batch");batch_inflight=true;
         flight.generation=recording_generation;flight.slot=batch_slot;flight.color=batch_color;flight.depth=batch_depth;flight.colors=batch_colors;flight.depths=batch_depths;flight.packets.swap(batch_packets);flight.parameters=batch_parameters;
         flight.color_plane=hires.color;flight.depth_plane=hires.depth;flight.image=hires.image;flight.samples=samples;flight.scale=scale;flight.touched=0;
     }
@@ -1255,7 +1282,7 @@ struct NativeVulkanClear::Impl {
         }
         checked(vkEndCommandBuffer(command),"Finish native raster");account(times.record_ns);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
-        checked(vkQueueSubmit(queue,1,&submit,fence),"Submit native raster");account(times.submit_ns);checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait exact native raster");account(times.wait_ns);
+        checked(submit_queue(submit,fence),"Submit native raster");account(times.submit_ns);checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait exact native raster");account(times.wait_ns);
         if(words[31])throw std::runtime_error("Vulkan raster rejected texture coordinate before VRAM commit");
         const auto count=[&](unsigned n){return std::uint64_t(words[p[4]+n*2])|(std::uint64_t(words[p[4]+n*2+1])<<32u);};
         NativeGpuRasterStats result{count(0),count(1),count(2),count(3)};
@@ -1299,7 +1326,7 @@ struct NativeVulkanClear::Impl {
         vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&readback,0,nullptr,0,nullptr);
         checked(vkEndCommandBuffer(command),"End native triangles");
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
-        checked(vkQueueSubmit(queue,1,&submit,fence),"Submit native triangles");checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait native triangles");
+        checked(submit_queue(submit,fence),"Submit native triangles");checked(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"Wait native triangles");
         NativeGpuTriangleStats stats;for(unsigned y=top;y<bottom;++y)for(unsigned x=left;x<right;++x){const auto offset=n+2u*(y*stride+x);stats.covered+=words[offset];stats.alpha_rejected+=words[offset+1u];}
         std::memcpy(pixels.data(),mapped,pixels.size_bytes());++completed;++completed_triangles;return stats;
     }
@@ -1355,4 +1382,7 @@ const std::string& NativeVulkanClear::adapter()const{return impl_->name;}
 std::uint64_t NativeVulkanClear::submissions()const{return impl_->completed;}
 const NativeVulkanClear::Timings& NativeVulkanClear::timings()const{return impl_->times;}
 unsigned NativeVulkanClear::memory_flags()const{return impl_->allocation_flags;}
+#ifdef __ANDROID__
+NativeVulkanShare NativeVulkanClear::share()const{auto share=impl_->window_share;share.buffer=impl_->buffer;share.mapped=impl_->mapped;return share;}
+#endif
 }

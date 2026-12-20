@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "native_button_map.hpp"
+#include "ui_text.hpp"
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
@@ -53,6 +54,22 @@ inline constexpr std::array<DeviceSpec, 5> kDevices{{
     {"nintendo", L"Mando Nintendo (Switch Pro)", {"B", "A", "Y", "X", "L", "R", "PLUS", "MINUS"}},
     {"generic", L"Mando genérico (botones 1–16)", {"2", "3", "1", "4", "5", "6", "10", "9"}},
 }};
+
+inline const wchar_t* action_label(std::size_t index) {
+    static constexpr const wchar_t* kEnglish[8] = {
+        L"Cross (×)", L"Circle (○)", L"Square (□)", L"Triangle (△)",
+        L"L button", L"R button", L"START", L"SELECT",
+    };
+    return kon::tr(kActions[index].label, kEnglish[index]);
+}
+
+inline const wchar_t* device_label(std::size_t index) {
+    static constexpr const wchar_t* kEnglish[5] = {
+        L"Keyboard", L"Xbox controller", L"PlayStation controller",
+        L"Nintendo controller (Switch Pro)", L"Generic controller (buttons 1–16)",
+    };
+    return kon::tr(kDevices[index].label, kEnglish[index]);
+}
 
 inline std::vector<std::string> options_for_device(std::size_t idx) {
     if (idx == 0) {
@@ -230,8 +247,8 @@ public:
 
         if (owner_) EnableWindow(owner_, FALSE);
         hwnd_ = CreateWindowExW(WS_EX_CONTROLPARENT, L"KOnControlsDialog",
-            L"Controles - K-On! Houkago Live!! Recompiled", style, x, y, w, h,
-            owner_, nullptr, wc.hInstance, this);
+            kon::tr(L"Controles - K-On! Houkago Live!! Recompiled", L"Controls - K-On! Houkago Live!! Recompiled"),
+            style, x, y, w, h, owner_, nullptr, wc.hInstance, this);
         if (!hwnd_) {
             if (owner_) EnableWindow(owner_, TRUE);
             return false;
@@ -303,12 +320,13 @@ private:
         const int m = sc(18);
         int y = sc(14);
 
-        HWND title = CreateWindowExW(0, L"STATIC", L"Configuración de botones (config/controls.ini)",
+        HWND title = CreateWindowExW(0, L"STATIC",
+            kon::tr(L"Configuración de botones (config/controls.ini)", L"Button configuration (config/controls.ini)"),
             WS_CHILD | WS_VISIBLE | SS_LEFT, m, y, sc(434), sc(22), hwnd_, nullptr, inst, nullptr);
         SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(bold_), TRUE);
         y += sc(28);
 
-        HWND dev_lbl = CreateWindowExW(0, L"STATIC", L"Dispositivo:",
+        HWND dev_lbl = CreateWindowExW(0, L"STATIC", kon::tr(L"Dispositivo:", L"Device:"),
             WS_CHILD | WS_VISIBLE | SS_LEFT, m, y + sc(4), sc(105), sc(20), hwnd_, nullptr, inst, nullptr);
         SendMessageW(dev_lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
 
@@ -317,8 +335,8 @@ private:
             m + sc(110), y, sc(324), sc(200), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(controls_dialog_detail::kDeviceCombo)), inst, nullptr);
         SendMessageW(device_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
-        for (const auto& d : controls_dialog_detail::kDevices) {
-            SendMessageW(device_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d.label));
+        for (std::size_t d = 0; d < controls_dialog_detail::kDevices.size(); ++d) {
+            SendMessageW(device_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(controls_dialog_detail::device_label(d)));
         }
         SendMessageW(device_combo_, CB_SETCURSEL, 0, 0);
         y += sc(38);
@@ -328,7 +346,7 @@ private:
             const int row = int(a % 4);
             const int x = m + col * sc(222);
             const int ry = y + row * sc(34);
-            HWND lbl = CreateWindowExW(0, L"STATIC", controls_dialog_detail::kActions[a].label,
+            HWND lbl = CreateWindowExW(0, L"STATIC", controls_dialog_detail::action_label(a),
                 WS_CHILD | WS_VISIBLE | SS_LEFT, x, ry + sc(4), sc(104), sc(20), hwnd_, nullptr, inst, nullptr);
             SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
 
@@ -342,20 +360,21 @@ private:
         y += sc(4 * 34 + 10);
 
         note_ = CreateWindowExW(0, L"STATIC",
-            L"Teclado fijo: Flechas = cruceta · I/J/K/L = stick analógico · F1 = ayuda · F3 = FPS · F8 = online · F11 = pantalla completa.",
+            kon::tr(L"Teclado fijo: Flechas = cruceta · I/J/K/L = stick analógico · F1 = ayuda · F3 = FPS · F8 = online · F11 = pantalla completa.",
+                    L"Fixed keyboard: Arrows = D-pad · I/J/K/L = analog stick · F1 = help · F3 = FPS · F8 = online · F11 = fullscreen."),
             WS_CHILD | WS_VISIBLE | SS_LEFT, m, y, sc(434), sc(36), hwnd_, nullptr, inst, nullptr);
         SendMessageW(note_, WM_SETFONT, reinterpret_cast<WPARAM>(small_), TRUE);
         y += sc(48);
 
-        HWND reset_btn = CreateWindowExW(0, L"BUTTON", L"Restaurar dispositivo",
+        HWND reset_btn = CreateWindowExW(0, L"BUTTON", kon::tr(L"Restaurar dispositivo", L"Reset device"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             m, y, sc(166), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(controls_dialog_detail::kResetButton)), inst, nullptr);
-        HWND save_btn = CreateWindowExW(0, L"BUTTON", L"Guardar",
+        HWND save_btn = CreateWindowExW(0, L"BUTTON", kon::tr(L"Guardar", L"Save"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
             sc(470) - m - sc(200), y, sc(96), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(controls_dialog_detail::kSaveButton)), inst, nullptr);
-        HWND cancel_btn = CreateWindowExW(0, L"BUTTON", L"Cancelar",
+        HWND cancel_btn = CreateWindowExW(0, L"BUTTON", kon::tr(L"Cancelar", L"Cancel"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             sc(470) - m - sc(96), y, sc(96), sc(32), hwnd_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(controls_dialog_detail::kCancelButton)), inst, nullptr);
@@ -411,7 +430,8 @@ private:
             if (LOWORD(wp) == controls_dialog_detail::kSaveButton || LOWORD(wp) == IDOK) {
                 self->read_current_device_ui();
                 if (!self->state_.save(self->file_)) {
-                    MessageBoxW(hwnd, L"No se pudo guardar config/controls.ini.", L"Controles", MB_OK | MB_ICONERROR);
+                    MessageBoxW(hwnd, kon::tr(L"No se pudo guardar config/controls.ini.", L"Could not save config/controls.ini."),
+                        kon::tr(L"Controles", L"Controls"), MB_OK | MB_ICONERROR);
                     return 0;
                 }
                 self->saved_ = true;

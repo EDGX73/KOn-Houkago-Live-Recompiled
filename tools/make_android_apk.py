@@ -17,7 +17,7 @@ Outputs:
 Usage (PowerShell):
   python tools\\make_android_apk.py
 
-The versionName is read from src/kon_version.h; versionCode defaults to 700.
+The versionName is read from src/kon_version.h; versionCode defaults to 800.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "android" / "app"
 PACKAGE = "com.edgx73.konrecompiled"
 EXPECTED_REPO = "EDGX73/KOn-Houkago-Live-Recompiled"
-DEFAULT_VERSION_CODE = 700
+DEFAULT_VERSION_CODE = 800
 MIN_SDK = 26
 TARGET_SDK = 36
 DEFAULT_ABIS = ("arm64-v8a", "x86_64")
@@ -337,6 +337,21 @@ def stage_resources(build: Path, icon: bytes) -> Path:
     mipmap = target / "mipmap-xxxhdpi"
     mipmap.mkdir(parents=True, exist_ok=True)
     (mipmap / "ic_launcher.png").write_bytes(icon)
+    return target
+
+
+def stage_release_notes(build: Path, version_name: str, assets: Path | None = None) -> Path:
+    """Copy docs/RELEASE_<version>.md into the APK asset release_notes.md."""
+    source = ROOT / "docs" / f"RELEASE_{version_name}.md"
+    if not source.is_file():
+        raise BuildError(
+            f"missing release notes: {source} "
+            f"(docs/RELEASE_{version_name}.md is required for assets/release_notes.md)"
+        )
+    target_dir = assets if assets is not None else build / "assets"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "release_notes.md"
+    shutil.copy2(source, target)
     return target
 
 
@@ -714,7 +729,8 @@ def audit_apk(apk: Path, abis: tuple[str, ...]) -> list[dict]:
             if info.file_size > 32 * 1024 * 1024:
                 raise BuildError(f"APK entry is unexpectedly large: {name}")
             if not (
-                name in ("AndroidManifest.xml", "classes.dex", "resources.arsc")
+                name in ("AndroidManifest.xml", "classes.dex", "resources.arsc",
+                         "assets/release_notes.md")
                 or name.startswith(("res/", "lib/", "META-INF/", "assets/licenses/"))
             ):
                 raise BuildError(f"APK contains an unexpected entry: {name}")
@@ -728,6 +744,10 @@ def audit_apk(apk: Path, abis: tuple[str, ...]) -> list[dict]:
                 raise BuildError(f"APK is missing lib/{abi}/libkon_probe.so")
         if "assets/licenses/PSPRecomp-MIT.txt" not in names:
             raise BuildError("APK is missing the PSPRecomp MIT notice")
+        if "assets/release_notes.md" not in names:
+            raise BuildError("APK is missing assets/release_notes.md")
+        if archive.getinfo("assets/release_notes.md").file_size <= 0:
+            raise BuildError("APK release notes asset is empty")
         if archive.getinfo("classes.dex").file_size < 1024:
             raise BuildError("classes.dex looks empty")
         for entry in entries:
@@ -844,6 +864,7 @@ def build(args: argparse.Namespace) -> int:
     resources = stage_resources(build_dir, icon)
     manifest = stage_manifest(build_dir, version_name, version_code)
     license_assets = stage_licenses(build_dir)
+    stage_release_notes(build_dir, version_name, license_assets)
 
     libraries = build_native(build_dir, tools.ndk, abis, args.skip_native)
 

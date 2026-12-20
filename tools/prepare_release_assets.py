@@ -19,6 +19,7 @@ def validate_apk_payload(apk):
     manifest = "assets/licenses/MANIFEST.sha256"
     sources = "assets/toolchain/SOURCES/"
     required = {manifest, "assets/NOTICE.txt", "assets/licenses/INVENTORY.md",
+                "assets/release_notes.md",
                 "lib/arm64-v8a/libkon_runtime.so", "lib/arm64-v8a/libkon_logicpatch.so",
                 sources + "kon-logic-patch/logic_rate_patch.cpp",
                 sources + "RELINK-KIT/kon-runtime-objects.tar.xz",
@@ -58,6 +59,7 @@ def validate_assets(windows, android, version):
     if manifest.get("version") != version or not manifest.get("toolchain", "").strip():
         raise ValueError("Windows manifest version/toolchain mismatch")
     files = [desktop]
+    release_notes = {}
     for suffix in ("windows", "actualizacion"):
         path = windows / f"K-On.Houkago.Live.Recompiled-v{version}-{suffix}.zip"
         with zipfile.ZipFile(path) as archive:
@@ -67,7 +69,14 @@ def validate_assets(windows, android, version):
                          if name.count("/") == 1 and name.endswith("/manifest.json")]
             if len(manifests) != 1 or json.loads(archive.read(manifests[0])) != manifest:
                 raise ValueError(f"internal manifest mismatch: {path.name}")
+            notes = [name for name in archive.namelist()
+                     if name.count("/") == 1 and name.endswith("/novedades.md")]
+            if len(notes) != 1:
+                raise ValueError(f"missing release notes: {path.name}")
+            release_notes[suffix] = archive.read(notes[0])
         files.append(path)
+    if release_notes["windows"] != release_notes["actualizacion"]:
+        raise ValueError("release notes differ between Windows packages")
     mobile = android / "manifest-android.json"
     metadata = json.loads(mobile.read_text(encoding="utf-8"))
     apk = android / f"KOn-Houkago-Live-Recompiled-{version}-android.apk"

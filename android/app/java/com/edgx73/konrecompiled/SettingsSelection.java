@@ -41,4 +41,25 @@ final class SettingsSelection {
     static int normalFps(int checkedFps, int currentFps) {
         return checkedFps == 30 || checkedFps == 60 || checkedFps == 120 ? checkedFps : currentFps;
     }
+
+    /**
+     * Same decision with the manual choices the screen offers (30/60/120 plus
+     * the real screen rate). A checked value outside the list keeps currentFps.
+     */
+    static Choice choose(boolean hasDiscs, String checkedLanguage, int checkedFps,
+                         int currentFps, int[] allowedFps) {
+        return new Choice(hasDiscs && checkedLanguage == null, checkedLanguage,
+                normalFps(checkedFps, currentFps, allowedFps));
+    }
+
+    static int normalFps(int checkedFps, int currentFps, int[] allowedFps) {
+        if (allowedFps != null) {
+            for (int fps : allowedFps) {
+                if (fps == checkedFps) {
+                    return checkedFps;
+                }
+            }
+        }
+        return currentFps;
+    }
 }

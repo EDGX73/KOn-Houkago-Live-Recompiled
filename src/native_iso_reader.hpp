@@ -52,7 +52,7 @@ public:
 #else
         file_ = std::fopen(path.c_str(), "rb");
 #endif
-        if (!file_) throw std::runtime_error("No se puede abrir la imagen seleccionada.");
+        if (!file_) throw std::runtime_error(tr("No se puede abrir la imagen seleccionada.", "The selected image cannot be opened."));
         try {
             init();
         } catch (...) {
@@ -65,11 +65,11 @@ public:
 #ifndef _WIN32
     explicit DiscImage(int fd) {
         const int copy = dup(fd);
-        if (copy < 0) throw std::runtime_error("No se puede abrir la imagen seleccionada.");
+        if (copy < 0) throw std::runtime_error(tr("No se puede abrir la imagen seleccionada.", "The selected image cannot be opened."));
         file_ = fdopen(copy, "rb");
         if (!file_) {
             close(copy);
-            throw std::runtime_error("No se puede abrir la imagen seleccionada.");
+            throw std::runtime_error(tr("No se puede abrir la imagen seleccionada.", "The selected image cannot be opened."));
         }
         try {
             init();
@@ -142,7 +142,7 @@ public:
     void extract(const IsoFile& f, const std::filesystem::path& to) {
         std::filesystem::create_directories(to.parent_path());
         std::ofstream out(to, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("No se puede escribir " + to.string());
+        if (!out) throw std::runtime_error(std::string(tr("No se puede escribir ", "Cannot write ")) + to.string());
         std::vector<std::uint8_t> buf(1u << 20);
         std::uint64_t left = f.size, offset = std::uint64_t(f.lba) * 2048u;
         while (left) {
@@ -153,7 +153,7 @@ public:
             left -= n;
         }
         out.flush();
-        if (!out) throw std::runtime_error("No hay espacio suficiente para " + to.string());
+        if (!out) throw std::runtime_error(std::string(tr("No hay espacio suficiente para ", "Not enough space for ")) + to.string());
     }
 
     // Inspect the disc layout and give actionable Spanish errors if the file is
@@ -170,10 +170,10 @@ public:
                 if (!title.empty()) ps3_label += (ps3_label.empty() ? "" : " - ") + title;
             }
             throw std::runtime_error(
-                "Has seleccionado la versión HD de PlayStation 3"
+                std::string(tr("Has seleccionado la versión HD de PlayStation 3", "You selected the PlayStation 3 HD version"))
                 + (ps3_label.empty() ? std::string() : " (" + ps3_label + ")")
-                + ", que NO es compatible con este port.\n\n"
-                + std::string(disc_integrity::kCompatibleRomsHint));
+                + tr(", que NO es compatible con este port.\n\n", ", which is NOT compatible with this port.\n\n")
+                + std::string(disc_integrity::compatible_roms_hint()));
         }
 
         info.param_sfo = find("PSP_GAME/PARAM.SFO");
@@ -191,15 +191,17 @@ public:
             (!info.disc_id.empty() && !disc_integrity::ascii_iequals(info.disc_id, "ULJM05709"))) {
             if (!info.disc_id.empty() && !disc_integrity::ascii_iequals(info.disc_id, "ULJM05709")) {
                 throw std::runtime_error(
-                    "Esta ISO de PSP corresponde a otro juego (" + info.disc_id
+                    std::string(tr("Esta ISO de PSP corresponde a otro juego (", "This PSP ISO is from another game (")) + info.disc_id
                     + (info.title.empty() ? std::string() : " - " + info.title)
-                    + "), no a K-On! Houkago Live!! (ULJM05709).\n\n"
-                    + std::string(disc_integrity::kCompatibleRomsHint));
+                    + tr("), no a K-On! Houkago Live!! (ULJM05709).\n\n", "), not K-On! Houkago Live!! (ULJM05709).\n\n")
+                    + std::string(disc_integrity::compatible_roms_hint()));
             }
             throw std::runtime_error(
-                "Esta imagen no es una ISO válida de K-On! Houkago Live!! de PSP "
-                "(faltan std.cpk, snd.cpk o EBOOT.BIN).\n\n"
-                + std::string(disc_integrity::kCompatibleRomsHint));
+                std::string(tr("Esta imagen no es una ISO válida de K-On! Houkago Live!! de PSP "
+                "(faltan std.cpk, snd.cpk o EBOOT.BIN).\n\n",
+                "This image is not a valid PSP ISO of K-On! Houkago Live!! "
+                "(std.cpk, snd.cpk or EBOOT.BIN missing).\n\n"))
+                + std::string(disc_integrity::compatible_roms_hint()));
         }
 
         // Quick header sanity on the chosen executable before spending minutes extracting.
@@ -208,15 +210,15 @@ public:
         const bool header_plausible = disc_integrity::plausible_psp_executable_header(head, info.executable->size);
         if (!size_known && !header_plausible) {
             throw std::runtime_error(
-                "El ejecutable (" + info.executable->path + ", " + std::to_string(info.executable->size)
-                + " bytes) no corresponde a K-On! Houkago Live!! de PSP (ULJM05709).\n\n"
-                + std::string(disc_integrity::kCompatibleRomsHint));
+                std::string(tr("El ejecutable (", "The executable (")) + info.executable->path + ", " + std::to_string(info.executable->size)
+                + tr(" bytes) no corresponde a K-On! Houkago Live!! de PSP (ULJM05709).\n\n", " bytes) is not from K-On! Houkago Live!! for PSP (ULJM05709).\n\n")
+                + std::string(disc_integrity::compatible_roms_hint()));
         }
 
         if (info.snd_cpk->size < 100u * 1024u * 1024u) {
             throw std::runtime_error(
-                "El archivo snd.cpk de esta imagen parece incompleto o dañado ("
-                + std::to_string(info.snd_cpk->size) + " bytes). Vuelve a volcar tu ISO de PSP (ULJM05709).");
+                std::string(tr("El archivo snd.cpk de esta imagen parece incompleto o dañado (", "The snd.cpk file in this image looks incomplete or damaged ("))
+                + std::to_string(info.snd_cpk->size) + tr(" bytes). Vuelve a volcar tu ISO de PSP (ULJM05709).", " bytes). Dump your PSP ISO (ULJM05709) again."));
         }
 
         info.kind = disc_integrity::classify_disc(info.std_cpk->size, info.param_sfo_bytes);
@@ -269,7 +271,7 @@ private:
 
     void read_raw(std::uint64_t offset, std::uint8_t* dst, std::size_t n) {
         if (!seek_raw(file_, offset) || std::fread(dst, 1, n, file_) != n) {
-            throw std::runtime_error("La imagen está incompleta o no se pudo leer.");
+            throw std::runtime_error(tr("La imagen está incompleta o no se pudo leer.", "The image is incomplete or could not be read."));
         }
     }
 
@@ -277,8 +279,8 @@ private:
         raw_size_ = file_length(file_);
         if (raw_size_ < 24u) {
             throw std::runtime_error(
-                "El archivo es demasiado pequeño para ser una imagen de PSP.\n\n"
-                + std::string(disc_integrity::kCompatibleRomsHint));
+                std::string(tr("El archivo es demasiado pequeño para ser una imagen de PSP.\n\n", "The file is too small to be a PSP image.\n\n"))
+                + std::string(disc_integrity::compatible_roms_hint()));
         }
         std::array<std::uint8_t, 24> head{};
         read_raw(0, head.data(), head.size());
@@ -296,13 +298,13 @@ private:
             read_virtual(16u * 2048u, pvd.data(), pvd.size());
         } catch (...) {
             throw std::runtime_error(
-                "No es una imagen ISO 9660 / CSO de PSP válida (el archivo está incompleto o tiene otro formato).\n\n"
-                + std::string(disc_integrity::kCompatibleRomsHint));
+                std::string(tr("No es una imagen ISO 9660 / CSO de PSP válida (el archivo está incompleto o tiene otro formato).\n\n", "This is not a valid PSP ISO 9660 / CSO image (the file is incomplete or has another format).\n\n"))
+                + std::string(disc_integrity::compatible_roms_hint()));
         }
         if (pvd[0] != 1u || std::memcmp(pvd.data() + 1, "CD001", 5) != 0) {
             throw std::runtime_error(
-                "Este archivo no es una imagen de disco ISO 9660 / CSO de PSP.\n\n"
-                + std::string(disc_integrity::kCompatibleRomsHint));
+                std::string(tr("Este archivo no es una imagen de disco ISO 9660 / CSO de PSP.\n\n", "This file is not a PSP ISO 9660 / CSO disc image.\n\n"))
+                + std::string(disc_integrity::compatible_roms_hint()));
         }
         walk(u32(pvd.data() + 156 + 2), u32(pvd.data() + 156 + 10), "", 0);
     }
@@ -316,17 +318,19 @@ private:
             || block_size > (1u << 20) || align > 15u || total_bytes < 17u * 2048u
             || total_bytes > (4ull << 30)) {
             throw std::runtime_error(
-                "La cabecera CSO (CISO) no es compatible o está dañada. "
-                "Descomprime el archivo a .iso estándar y vuelve a intentarlo.");
+                tr("La cabecera CSO (CISO) no es compatible o está dañada. "
+                "Descomprime el archivo a .iso estándar y vuelve a intentarlo.",
+                "The CSO (CISO) header is not supported or is damaged. "
+                "Decompress the file to a standard .iso and try again."));
         }
         const std::uint64_t blocks = (total_bytes + block_size - 1u) / block_size;
         if (blocks == 0u || blocks > 2097152u) {
-            throw std::runtime_error("Índice CSO fuera de rango.");
+            throw std::runtime_error(tr("Índice CSO fuera de rango.", "CSO index out of range."));
         }
         const std::size_t index_count = static_cast<std::size_t>(blocks + 1u);
         const std::uint64_t index_bytes = std::uint64_t(index_count) * 4u;
         if (24u + index_bytes > raw_size_) {
-            throw std::runtime_error("El archivo .cso está incompleto o truncado.");
+            throw std::runtime_error(tr("El archivo .cso está incompleto o truncado.", "The .cso file is incomplete or truncated."));
         }
         std::vector<std::uint8_t> raw_index(static_cast<std::size_t>(index_bytes));
         read_raw(24u, raw_index.data(), raw_index.size());
@@ -337,7 +341,7 @@ private:
             const auto offset=std::uint64_t(cso_index_[i]&0x7fffffffu)<<align;
             if(offset<24u+index_bytes || offset<=previous ||
                offset>raw_size_+(i==blocks?((1ull<<align)-1):0))
-                throw std::runtime_error("Índice CSO dañado. Vuelve a generar la imagen desde tu disco de PSP ULJM05709.");
+                throw std::runtime_error(tr("Índice CSO dañado. Vuelve a generar la imagen desde tu disco de PSP ULJM05709.", "Damaged CSO index. Create the image again from your PSP disc ULJM05709."));
             previous=offset;
         }
         cso_ = true;
@@ -349,7 +353,7 @@ private:
     const std::vector<std::uint8_t>& load_cso_block(std::uint32_t block_idx) {
         if (cached_block_ == block_idx) return cached_data_;
         if (std::size_t(block_idx) + 1u >= cso_index_.size()) {
-            throw std::runtime_error("Lectura fuera de rango en el archivo .cso.");
+            throw std::runtime_error(tr("Lectura fuera de rango en el archivo .cso.", "Read out of range in the .cso file."));
         }
         const std::uint32_t entry = cso_index_[block_idx];
         const std::uint32_t next_entry = cso_index_[block_idx + 1u];
@@ -358,16 +362,16 @@ private:
         const std::uint64_t next_pos = std::uint64_t(next_entry & 0x7FFFFFFFu) << cso_align_;
         const std::uint64_t block_end = std::min<std::uint64_t>(cso_total_bytes_, std::uint64_t(block_idx + 1u) * cso_block_size_);
         const std::size_t expected_len = static_cast<std::size_t>(block_end - std::uint64_t(block_idx) * cso_block_size_);
-        if (pos > raw_size_) throw std::runtime_error("Bloque CSO fuera del archivo (CSO truncado).");
+        if (pos > raw_size_) throw std::runtime_error(tr("Bloque CSO fuera del archivo (CSO truncado).", "CSO block outside the file (truncated CSO)."));
         if (plain) {
-            if (pos + expected_len > std::min(raw_size_, next_pos)) throw std::runtime_error("Bloque CSO sin comprimir truncado.");
+            if (pos + expected_len > std::min(raw_size_, next_pos)) throw std::runtime_error(tr("Bloque CSO sin comprimir truncado.", "Truncated uncompressed CSO block."));
             cached_block_ = 0xFFFFFFFFu;
             cached_data_.resize(cso_block_size_, 0);
             read_raw(pos, cached_data_.data(), expected_len);
         } else {
             const std::uint64_t end_pos = std::min<std::uint64_t>(
                 raw_size_, next_pos);
-            if (end_pos <= pos) throw std::runtime_error("Bloque CSO comprimido vacío.");
+            if (end_pos <= pos) throw std::runtime_error(tr("Bloque CSO comprimido vacío.", "Empty compressed CSO block."));
             const std::size_t comp_len = static_cast<std::size_t>(
                 std::min<std::uint64_t>(end_pos - pos, std::uint64_t(cso_block_size_) * 2u + 64u));
             std::vector<std::uint8_t> comp(comp_len);
@@ -376,10 +380,10 @@ private:
             try {
                 dec = kon::platform::png_detail::inflate_raw(comp.data(), comp.size(), cso_block_size_);
             } catch (const std::exception&) {
-                throw std::runtime_error("Error al descomprimir un bloque del archivo .cso (archivo dañado).");
+                throw std::runtime_error(tr("Error al descomprimir un bloque del archivo .cso (archivo dañado).", "A block of the .cso file could not be decompressed (damaged file)."));
             }
             if (dec.size() < expected_len) {
-                throw std::runtime_error("Bloque CSO descomprimido incompleto.");
+                throw std::runtime_error(tr("Bloque CSO descomprimido incompleto.", "Incomplete decompressed CSO block."));
             }
             cached_data_ = std::move(dec);
             if (cached_data_.size() < cso_block_size_) cached_data_.resize(cso_block_size_, 0);
@@ -391,13 +395,13 @@ private:
     void read_virtual(std::uint64_t offset, std::uint8_t* dst, std::size_t n) {
         if (!cso_) {
             if (offset > raw_size_ || n > raw_size_ - offset) {
-                throw std::runtime_error("La imagen está incompleta.");
+                throw std::runtime_error(tr("La imagen está incompleta.", "The image is incomplete."));
             }
             read_raw(offset, dst, n);
             return;
         }
         if (offset > cso_total_bytes_ || n > cso_total_bytes_ - offset) {
-            throw std::runtime_error("La imagen CSO está incompleta.");
+            throw std::runtime_error(tr("La imagen CSO está incompleta.", "The CSO image is incomplete."));
         }
         std::size_t done = 0;
         while (done < n) {
@@ -434,7 +438,7 @@ private:
         if (!size) return;
         directory_bytes_+=size;
         if (depth > 16 || ++directory_count_ > 8192 || directory_bytes_ > (64u << 20))
-            throw std::runtime_error("Directorio de la imagen no válido. Usa una imagen de PSP ULJM05709 sin dañar.");
+            throw std::runtime_error(tr("Directorio de la imagen no válido. Usa una imagen de PSP ULJM05709 sin dañar.", "Invalid image directory. Use an undamaged PSP image of ULJM05709."));
         std::vector<std::uint8_t> dir((size + 2047u) / 2048u * 2048u);
         read_virtual(std::uint64_t(lba) * 2048u, dir.data(), dir.size());
         for (std::size_t at = 0; at < size;) {
@@ -453,12 +457,12 @@ private:
                 if (name.empty() || name=="." || name.find(':')!=std::string::npos ||
                     name.find('\0')!=std::string::npos || name.find("..") != std::string::npos || name.find('/') != std::string::npos
                     || name.find('\\') != std::string::npos) {
-                    throw std::runtime_error("Nombre no válido en la imagen.");
+                    throw std::runtime_error(tr("Nombre no válido en la imagen.", "Invalid name in the image."));
                 }
                 const auto path = prefix.empty() ? name : prefix + "/" + name;
                 if (r[25] & 2u) walk(u32(r + 2), u32(r + 10), path, depth + 1);
                 else {
-                    if(files_.size()>=65536)throw std::runtime_error("Demasiados archivos en la imagen de PSP.");
+                    if(files_.size()>=65536)throw std::runtime_error(tr("Demasiados archivos en la imagen de PSP.", "Too many files in the PSP image."));
                     files_.push_back({path, u32(r + 2), u32(r + 10)});
                 }
             }

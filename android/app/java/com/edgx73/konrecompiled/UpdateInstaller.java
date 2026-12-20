@@ -17,7 +17,7 @@ import java.io.OutputStream;
  *
  * <p>The APK stays in cacheDir; this class never deletes filesDir, userdata or
  * config. The result arrives at {@link InstallResultReceiver}, which shows the
- * state in Spanish and launches the system confirmation dialog.
+ * state in the current app language and launches the system confirmation dialog.
  */
 final class UpdateInstaller {
     private UpdateInstaller() {

@@ -10,6 +10,7 @@ if(NOT MSVC)
 endif()
 option(KON_FULL_AOT "Compile complete generated corpus rather than bootstrap slice" OFF)
 option(KON_ANDROID_VULKAN "Android: compile the Vulkan compute raster backend" ON)
+option(KON_ANDROID_DIAG "Android: read extra arguments from diag_args.txt (local measurements only, never publish)" OFF)
 set(KON_OPTIMIZED_AOT_UNITS "ALL" CACHE STRING "ALL for native release optimization, a semicolon list of four-digit units, or empty for diagnostic O0")
 # The portable PSP core is the same library on every platform. Windows links the
 # prebuilt archive produced by build/framework (third_party/PSPRecomp), which is
@@ -67,7 +68,7 @@ target_link_libraries(kon_boot_probe PRIVATE kon_host)
 add_executable(kon_launcher src/launcher.cpp)
 target_include_directories(kon_launcher PRIVATE src)
 # comctl32: progress bar of the visible update dialog (src/update_dialog.hpp).
-target_link_libraries(kon_launcher PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32 shell32)
+target_link_libraries(kon_launcher PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32 shell32 ole32)
 target_link_options(kon_launcher PRIVATE -municode -mwindows)
 # Keep Jugar.cmd pointing at the latest development build.
 add_custom_command(TARGET kon_boot_probe POST_BUILD COMMAND ${CMAKE_COMMAND} "-DROOT=${CMAKE_SOURCE_DIR}" "-DEXE=$<TARGET_FILE:kon_boot_probe>" -P "${CMAKE_SOURCE_DIR}/tools/write_latest_launcher.cmake" VERBATIM)
@@ -180,6 +181,9 @@ add_test(NAME psp_scratchpad_storage COMMAND scratchpad_memory_test)
 add_executable(native_renderer_test src/native_renderer_test.cpp)
 target_link_libraries(native_renderer_test PRIVATE psprecomp_core)
 add_test(NAME native_clear_rasterization COMMAND native_renderer_test)
+add_executable(native_geometry_equivalence_test src/native_geometry_equivalence_test.cpp)
+target_link_libraries(native_geometry_equivalence_test PRIVATE psprecomp_core)
+add_test(NAME native_geometry_equivalence COMMAND native_geometry_equivalence_test)
 add_executable(native_geometry_test src/native_geometry_test.cpp)
 target_link_libraries(native_geometry_test PRIVATE psprecomp_core)
 add_test(NAME native_projected_rasterization COMMAND native_geometry_test)
@@ -228,6 +232,11 @@ add_executable(native_adhoc_test src/native_adhoc_test.cpp src/native_adhoc.cpp 
 target_link_libraries(native_adhoc_test PRIVATE ws2_32 iphlpapi)
 add_test(NAME native_adhoc_loopback COMMAND native_adhoc_test)
 set_tests_properties(native_adhoc_loopback PROPERTIES TIMEOUT 60)
+add_executable(native_auto_video_test src/native_auto_video_test.cpp)
+add_test(NAME native_auto_video COMMAND native_auto_video_test)
+add_executable(session_log_test src/session_log_test.cpp)
+target_include_directories(session_log_test PRIVATE src)
+add_test(NAME game_session_log_and_bug_report COMMAND session_log_test)
 add_executable(native_logic_rate_test src/native_logic_rate_test.cpp)
 add_test(NAME native_logic_rate COMMAND native_logic_rate_test)
 add_executable(native_build_policy_test src/native_build_policy_test.cpp)
@@ -286,7 +295,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan_headers/Vulkan-Headers
     add_custom_command(
         OUTPUT "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_SHADER_DIR}"
-        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp third_party/glslang/bin/glslang.exe
+        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp src/shaders/graphics/present.frag third_party/glslang/bin/glslang.exe
         VERBATIM)
     add_custom_target(native_raster_shader DEPENDS "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json")
     add_library(kon_native_vulkan STATIC src/native_vulkan_clear.cpp src/native_vulkan_present.cpp "${KON_SHADER_DIR}/native_gpu_clear_shader.hpp")
@@ -313,6 +322,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan_headers/Vulkan-Headers
     target_link_libraries(benchmark_native_raster PRIVATE psprecomp_core kon_native_vulkan user32 gdi32)
     add_executable(native_vulkan_raster_test src/native_vulkan_raster_test.cpp)
     target_link_libraries(native_vulkan_raster_test PRIVATE psprecomp_core kon_native_vulkan)
+    add_executable(native_vulkan_fast_test src/native_vulkan_fast_test.cpp)
+    target_link_libraries(native_vulkan_fast_test PRIVATE psprecomp_core kon_native_vulkan)
     add_executable(native_frame_replay_benchmark src/native_frame_replay_benchmark.cpp)
     target_link_libraries(native_frame_replay_benchmark PRIVATE psprecomp_core kon_native_vulkan)
     add_executable(native_vulkan_render_worker_test src/native_vulkan_render_worker_test.cpp)
@@ -341,6 +352,10 @@ add_executable(native_launcher_test src/native_launcher_test.cpp)
 target_include_directories(native_launcher_test PRIVATE src)
 target_link_libraries(native_launcher_test PRIVATE psprecomp_core comdlg32 bcrypt winhttp comctl32 shell32)
 add_test(NAME native_launcher_settings_and_controls COMMAND native_launcher_test)
+add_executable(native_menu_test src/native_menu_test.cpp)
+target_include_directories(native_menu_test PRIVATE src)
+target_link_libraries(native_menu_test PRIVATE psprecomp_core)
+add_test(NAME in_game_menu_stats_and_reports COMMAND native_menu_test)
 endif() # NOT ANDROID
 
 # ---------------------------------------------------------------------------
@@ -421,10 +436,10 @@ if(ANDROID)
         add_custom_command(
             OUTPUT "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_ANDROID_SHADER_DIR}"
-            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp third_party/glslang/bin/glslang.exe
+            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp src/shaders/graphics/present.frag third_party/glslang/bin/glslang.exe
             VERBATIM)
         add_custom_target(native_raster_shader DEPENDS "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json")
-        add_library(kon_native_vulkan_android STATIC src/native_vulkan_clear.cpp "${KON_ANDROID_SHADER_DIR}/native_gpu_clear_shader.hpp")
+        add_library(kon_native_vulkan_android STATIC src/native_vulkan_clear.cpp src/native_vulkan_present_android.cpp "${KON_ANDROID_SHADER_DIR}/native_gpu_clear_shader.hpp")
         add_dependencies(kon_native_vulkan_android native_clear_shader native_triangle_shader native_raster_shader)
         target_include_directories(kon_native_vulkan_android PRIVATE src "${KON_ANDROID_SHADER_DIR}" third_party/vulkan_headers/Vulkan-Headers-1.3.290/include)
         target_link_libraries(kon_native_vulkan_android PUBLIC vulkan)
@@ -432,7 +447,15 @@ if(ANDROID)
             target_compile_options(kon_native_vulkan_android PRIVATE -msse4.1)
         endif()
         target_compile_definitions(kon_android_runtime PRIVATE KON_HAS_NATIVE_VULKAN=1)
+        if(KON_ANDROID_DIAG)
+            target_compile_definitions(kon_android_runtime PRIVATE KON_ANDROID_DIAG=1)
+        endif()
         target_link_libraries(kon_android_runtime PRIVATE kon_native_vulkan_android)
+        # On-device exactness check of the GPU raster against the CPU (run it from
+        # /data/local/tmp with the private captures of analysis/*.kondraw).
+        add_executable(android_vulkan_fast_test EXCLUDE_FROM_ALL src/native_vulkan_fast_test.cpp)
+        target_include_directories(android_vulkan_fast_test PRIVATE src)
+        target_link_libraries(android_vulkan_fast_test PRIVATE psprecomp_core kon_native_vulkan_android log)
     endif()
 
     # Private game module: generated corpus + registration entry point and the

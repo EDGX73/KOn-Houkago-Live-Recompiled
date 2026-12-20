@@ -61,12 +61,19 @@
             android:theme="@style/Theme.KonRecompiled" />
 
         <activity
+            android:name=".ReleaseBoardActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:label="@string/release_board_title"
+            android:theme="@style/Theme.KonRecompiled" />
+
+        <activity
             android:name=".GameActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
-            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+            android:theme="@style/Theme.KonGame" />
 
         <!-- PackageInstaller delivers the result to this explicit PendingIntent. -->
         <receiver

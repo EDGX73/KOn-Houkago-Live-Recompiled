@@ -32,7 +32,7 @@ OVERLAY = 'public_overlay/'
 # Internal notes, local shortcuts and what is published in another form.
 EXCLUDE = ['AGENTS.md', '.claude/*', 'CLAUDE.md', 'CONTEXTO_PARA_CLAUDE.md', 'ORGANIZACION_DEL_PROYECTO.md',
            'PROMPT_PARA_CLAUDE.txt', 'ROADMAP.txt',
-           'docs/GIT_CHANGES.md', 'docs/INFORME_PROGRESO_2026-10-05.md', 'Jugar.cmd', 'Probar *.cmd',
+           'docs/GIT_CHANGES.md', 'docs/INFORME_PROGRESO_2026-10-05.md', 'docs/PLAN_*.md', 'Jugar.cmd', 'Probar *.cmd',
            'third_party/*']  # PSPRecomp is published as patches/psprecomp/kon-port.patch
 AUTHOR = ['-c', 'user.name=EDGX73', '-c', 'user.email=92487113+EDGX73@users.noreply.github.com']
 

@@ -12,7 +12,13 @@
 #include "native_gamepads.hpp"
 #include "native_video_settings.hpp"
 #include "native_logic_rate.hpp"
+#include "native_game_menu.hpp"
+#include "native_stats.hpp"
+#include "ui_text.hpp"
+#include <fstream>
+#include <filesystem>
 #include "kon_version.h"
+#include "session_log.hpp"
 
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -31,6 +37,7 @@
 #include <functional>
 #include <mutex>
 #include "native_present_filter.hpp"
+#include "native_vulkan_present_android.hpp"
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +53,7 @@ namespace {
 std::mutex surface_mutex;
 ANativeWindow* window=nullptr;
 unsigned window_w=0,window_h=0;
+std::unique_ptr<AndroidVulkanPresenter> gpu_presenter; // under surface_mutex; null: frames are copied by the CPU
 std::atomic<unsigned> target_fps_{60};
 std::atomic<bool> first_present_logged{false};
 std::atomic<bool> focused_{true},closed_{false},surface_ready_{false};
@@ -72,6 +80,8 @@ kon::platform::VsyncSampler vsync_sampler;
 std::deque<PendingFrame> pending_frames;
 std::vector<std::uint32_t> spare_pixels;
 
+bool drawn_by_gpu=false; // the last frame; presenter thread only
+
 void queue_frame(PendingFrame frame){
     if(pending_frames.size()>=kPendingFrames){if(spare_pixels.empty())spare_pixels=std::move(pending_frames.front().pixels);pending_frames.pop_front();}
     pending_frames.push_back(std::move(frame));
@@ -81,16 +91,39 @@ void queue_frame(PendingFrame frame){
 void apply_frame_rate_hint(ANativeWindow* w,unsigned fps){
     if(!w || !fps)return;
     using SetFrameRateFn=int32_t(*)(ANativeWindow*,float,int8_t);
-    static const auto fn=reinterpret_cast<SetFrameRateFn>(dlsym(RTLD_DEFAULT,"ANativeWindow_setFrameRate"));
+    // API 30; the library's own handle, as the default search does not see it.
+    static const auto fn=[]{void* library=dlopen("libnativewindow.so",RTLD_NOW);return library?reinterpret_cast<SetFrameRateFn>(dlsym(library,"ANativeWindow_setFrameRate")):nullptr;}();
     if(fn)fn(w,static_cast<float>(fps),0);
 }
 
 // Serialize window destruction with the last post. No game memory is read
 // here: a deferred compose only refers to a reserved image and frozen tiles.
-template<class Fill> void paint_surface(unsigned width,unsigned height,Fill&& fill){
+void paint_surface(unsigned width,unsigned height,ScanoutCompose fill){
     if(!focused() || closed())return;
     std::lock_guard lock(surface_mutex);
     if(!window || !focused() || closed())return;
+    if(gpu_presenter){
+        try{
+#ifdef KON_ANDROID_DIAG
+            // Checks the CPU path on a window that Vulkan has already used.
+            static const unsigned fail=[]{const char* v=std::getenv("KON_TEST_PRESENT_FAIL");return v?unsigned(std::strtoul(v,nullptr,10)):0u;}();static unsigned tried=0;
+            if(fail && ++tried==fail)throw std::runtime_error("forced by the test");
+#endif
+            if(gpu_presenter->present(window,width,height,fill)){
+                drawn_by_gpu=true;
+                vsync_sampler.posted();
+                if(!first_present_logged.exchange(true)){
+                    const char* r=kon_renderer_name();
+                    KON_LOG("first present %ux%u on the GPU, %u quarter turns, renderer=%s",width,height,gpu_presenter->quarter_turns(),r?r:"unknown");
+                    kon::session_log().write("presenter=gpu width="+std::to_string(width)+" height="+std::to_string(height)+" renderer="+std::string(r?r:"unknown"));
+                }
+            }
+            return;
+        }catch(const std::exception& error){
+            KON_LOG("GPU presentation off: %s",error.what());gpu_presenter.reset();drawn_by_gpu=false;window_w=window_h=0;
+            kon::session_log().write(std::string("warning presenter gpu_off reason=")+error.what());
+        }
+    }
     if(width!=window_w || height!=window_h){
         if(ANativeWindow_setBuffersGeometry(window,static_cast<int32_t>(width),static_cast<int32_t>(height),WINDOW_FORMAT_RGBA_8888)!=0){
             window_w=window_h=0;
@@ -99,12 +132,17 @@ template<class Fill> void paint_surface(unsigned width,unsigned height,Fill&& fi
         window_w=width;window_h=height;
     }
     ANativeWindow_Buffer buffer{};
-    if(ANativeWindow_lock(window,&buffer,nullptr)!=0){window_w=window_h=0;return;}
+    if(const auto error=ANativeWindow_lock(window,&buffer,nullptr)){
+        static unsigned failures=0;if(failures++%600==0)KON_LOG("window lock failed: %d (%u)",int(error),failures);
+        kon::session_log().once("presenter_lock_failed","warning presenter lock_failed");
+        window_w=window_h=0;return;
+    }
     if(buffer.bits && buffer.width==int(width) && buffer.height==int(height) && buffer.stride>=int(width)
             && (buffer.format==WINDOW_FORMAT_RGBA_8888 || buffer.format==WINDOW_FORMAT_RGBX_8888)){
         if(!first_present_logged.exchange(true)){
             const char* r=kon_renderer_name();
             KON_LOG("first present %ux%u (buffer %dx%d stride=%d) renderer=%s",width,height,buffer.width,buffer.height,buffer.stride,r?r:"unknown");
+            kon::session_log().write("presenter=cpu width="+std::to_string(width)+" height="+std::to_string(height)+" renderer="+std::string(r?r:"unknown"));
         }
         fill(ScanoutTarget{static_cast<std::uint32_t*>(buffer.bits),unsigned(buffer.stride),true});
     }else window_w=window_h=0; // retry geometry after a surface transition
@@ -130,12 +168,12 @@ void ensure_presenter_started(){
                    std::chrono::steady_clock::now()-pending_frames.front().queued>std::chrono::microseconds(1500000u/fps))pending_frames.pop_front();
                 auto frame=std::move(pending_frames.front());pending_frames.pop_front();
                 w=frame.w;h=frame.h;compose=std::move(frame.compose);
-                vsync_sampler.arrived(frame.queued);
+                vsync_sampler.arrived(frame.queued,!drawn_by_gpu);
                 if(!compose){work_pixels.swap(frame.pixels);spare_pixels=std::move(frame.pixels);}
             }
             if(!w || !h || !focused() || closed())continue;
             if(compose){
-                paint_surface(w,h,compose);
+                paint_surface(w,h,std::move(compose));
             }else if(work_pixels.size()>=static_cast<std::size_t>(w)*h){
                 if(w==480 && h==272){
                     // The filter treats red and blue symmetrically. Convert
@@ -192,6 +230,7 @@ std::string narrow(const std::wstring& text){
 void set_surface(ANativeWindow* value){
     if(value)ANativeWindow_acquire(value);
     std::lock_guard lock(surface_mutex);
+    if(gpu_presenter)gpu_presenter->detach();
     if(window)ANativeWindow_release(window);
     window=value;
     window_w=0;window_h=0;
@@ -206,6 +245,13 @@ void set_target_fps(unsigned fps){
     target_fps_.store(fps,std::memory_order_relaxed);
     std::lock_guard lock(surface_mutex);
     if(window)apply_frame_rate_hint(window,fps);
+}
+
+void set_gpu(const NativeVulkanShare& share){
+    std::lock_guard lock(surface_mutex);
+    gpu_presenter.reset();
+    if(!share)return;
+    try{gpu_presenter=std::make_unique<AndroidVulkanPresenter>(share);}catch(const std::exception& error){KON_LOG("GPU presentation unavailable: %s",error.what());kon::session_log().write(std::string("warning presenter gpu_unavailable reason=")+error.what());}
 }
 
 void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height){
@@ -235,6 +281,8 @@ void stop_presenter(){
     present_cv.notify_all();
     if(t.joinable())t.join();
     vsync_sampler.stop();
+    std::lock_guard lock(surface_mutex);
+    gpu_presenter.reset(); // before the rasterizer's device goes away
 }
 
 void clear_surface(){
@@ -242,6 +290,7 @@ void clear_surface(){
     // requires the last writer to finish before surfaceDestroyed returns.
     surface_ready_.store(false,std::memory_order_release);
     std::lock_guard lock(surface_mutex);
+    if(gpu_presenter)gpu_presenter->detach();
     if(window){ANativeWindow_release(window);window=nullptr;}
     window_w=0;window_h=0;
 }
@@ -302,6 +351,30 @@ void request_text(std::wstring description,std::wstring initial,unsigned limit){
     if(attached)vm->DetachCurrentThread();
 }
 
+// START + SELECT: the Activity owns the menu, so the game only asks for it.
+void request_menu(){
+    JNIEnv* env=nullptr;bool attached=false;
+    if(!vm)return;
+    if(vm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_6)!=JNI_OK){
+        if(vm->AttachCurrentThread(&env,nullptr)!=JNI_OK)return;
+        attached=true;
+    }
+    jobject target=nullptr;
+    {
+        std::lock_guard lock(game_mutex);
+        if(activity)target=env->NewLocalRef(activity);
+    }
+    if(target){
+        if(jclass cls=env->GetObjectClass(target)){
+            if(jmethodID method=env->GetMethodID(cls,"requestMenu","()V"))env->CallVoidMethod(target,method);
+            env->DeleteLocalRef(cls);
+        }
+        if(env->ExceptionCheck())env->ExceptionClear();
+        env->DeleteLocalRef(target);
+    }
+    if(attached)vm->DetachCurrentThread();
+}
+
 void deliver_text_result(std::wstring text,bool accepted){
     std::lock_guard lock(game_mutex);
     if(active)active->deliver_text(std::move(text),accepted);
@@ -345,6 +418,8 @@ void stop_game_thread(JNIEnv* env=nullptr){
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* java,void* reserved){
     (void)reserved;
     vm=java;
+    kon::session_signal_detail::refresh_modules();
+    kon::session_signal_detail::install_android_crash_handler();
     return JNI_VERSION_1_6;
 }
 
@@ -354,12 +429,14 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
     const std::string root_path=utf8(env,root);
     const std::string lang_value=utf8(env,language);
     g_module_error.clear();
+    if(const auto saved=kon::read_port_setting(std::filesystem::path(root_path)/"config"/"settings.ini",kon::kUiLanguageKey))
+        if(const auto chosen=kon::parse_ui_language(*saved))kon::ui_language()=*chosen;
     if(root_path.empty()){
-        g_module_error="ruta de datos vacía";
+        g_module_error=kon::tr("ruta de datos vacía","empty data folder");
         return JNI_FALSE;
     }
     if(module_path.empty()){
-        g_module_error="ruta del módulo vacía";
+        g_module_error=kon::tr("ruta del módulo vacía","empty module path");
         KON_LOG("game module path is empty");
         return JNI_FALSE;
     }
@@ -367,21 +444,21 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
     void* module_handle=dlopen(module_path.c_str(),RTLD_NOW|RTLD_LOCAL);
     if(!module_handle){
         const char* reason=dlerror();
-        g_module_error=std::string("no se pudo cargar el módulo: ")+(reason?reason:"error desconocido");
+        g_module_error=std::string(kon::tr("no se pudo cargar el módulo: ","the module could not be loaded: "))+(reason?reason:kon::tr("error desconocido","unknown error"));
         KON_LOG("cannot load game module %s: %s",module_path.c_str(),reason?reason:"unknown");
         return JNI_FALSE;
     }
     auto register_game=reinterpret_cast<void(*)(psprecomp::Runtime&)>(dlsym(module_handle,"kon_game_register"));
     if(!register_game){
-        g_module_error="el módulo no exporta kon_game_register";
+        g_module_error=kon::tr("el módulo no exporta kon_game_register","the module does not export kon_game_register");
         KON_LOG("game module %s does not export kon_game_register",module_path.c_str());
         dlclose(module_handle);
         return JNI_FALSE;
     }
     auto game_abi=reinterpret_cast<const char*(*)()>(dlsym(module_handle,"kon_game_abi"));
     if(!game_abi || !game_abi() || std::strcmp(game_abi(),kGameModuleAbi)!=0){
-        g_module_error=std::string("el módulo no declara la ABI ")+kGameModuleAbi+
-            " (¿preparado con otra versión de la app?)";
+        g_module_error=std::string(kon::tr("el módulo no declara la ABI ","the module does not declare ABI "))+kGameModuleAbi+
+            kon::tr(" (¿preparado con otra versión de la app?)"," (prepared with another version of the app?)");
         KON_LOG("game module %s does not declare ABI %s",module_path.c_str(),kGameModuleAbi);
         dlclose(module_handle);
         return JNI_FALSE;
@@ -395,6 +472,7 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
         static_cast<float*>(dlsym(module_handle,"kon_logic_frame_ticks_f")),
         static_cast<float*>(dlsym(module_handle,"kon_logic_smooth_factor")));
     kon_android_game_register=register_game;
+    kon::session_signal_detail::refresh_modules();
     {
         std::lock_guard lock(game_mutex);
         loaded_module_handle=module_handle;
@@ -410,11 +488,20 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeStart(JNIEnv* env,jobject thiz,
     {
         std::lock_guard lock(game_mutex);
         game_thread=std::thread([]{
+#ifdef KON_ANDROID_DIAG
+            if(std::ifstream extra{g_root+"/diag_env.txt"})for(std::string line;std::getline(extra,line);)
+                if(const auto at=line.find('=');at!=std::string::npos)setenv(line.substr(0,at).c_str(),line.substr(at+1).c_str(),1);
+#endif
             const kon::platform::FrameThreadScope scheduling(kon::platform::FrameThread::Main);
             const std::string root=g_root,language=g_language;
             KON_LOG("starting game root=%s language=%s",root.c_str(),language.c_str());
             if(chdir(root.c_str())!=0)std::fprintf(stderr,"kon: cannot chdir to %s\n",root.c_str());
             std::vector<std::string> args{"kon_game","--root",root,"--language",language,"--window"};
+#ifdef KON_ANDROID_DIAG
+            // Local measurement builds only: one extra argument per line
+            // (synthetic input replays). Never defined in a published APK.
+            if(std::ifstream extra{"diag_args.txt"})for(std::string line;std::getline(extra,line);)if(!line.empty())args.push_back(line);
+#endif
             std::vector<char*> argv;
             for(auto& arg:args)argv.push_back(arg.data());
             try{
@@ -464,8 +551,10 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeSurfaceDestroyed(JNIEnv*,jobjec
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_edgx73_konrecompiled_GameActivity_nativeFocus(JNIEnv*,jobject,jboolean focused){
-    if(focused!=JNI_TRUE)kon::GamepadHub::instance().clear();
-    set_focused(focused==JNI_TRUE);
+    const bool on=focused==JNI_TRUE;
+    if(focused_.load(std::memory_order_relaxed)!=on)kon::session_log().write(on?"app foreground":"app background");
+    if(!on)kon::GamepadHub::instance().clear();
+    set_focused(on);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -506,12 +595,55 @@ Java_com_edgx73_konrecompiled_GameActivity_nativeFps(JNIEnv*,jclass){
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_edgx73_konrecompiled_GameActivity_nativeSetVideo(JNIEnv*,jobject,jint fps,jint scale,jint fullscreen,jint show_fps){
+    {
+        std::string changes;
+        const auto add=[&](const std::string& text){if(!changes.empty())changes+=' ';changes+=text;};
+        if(fps>0)add("fps="+std::to_string(fps));
+        if(scale>0)add("scale="+std::to_string(scale));
+        if(fullscreen>=0)add("fullscreen="+std::to_string(fullscreen?1:0));
+        if(show_fps>=0)add("show_fps="+std::to_string(show_fps?1:0));
+        if(!changes.empty())kon::session_log().write("setting video "+changes);
+    }
     kon::VideoRequest request;
     if(fps>0)request.fps=static_cast<unsigned>(fps);
     if(scale>0)request.scale=static_cast<unsigned>(scale);
     request.fullscreen=fullscreen<0?-1:(fullscreen?1:0);
     request.show_fps=show_fps<0?-1:(show_fps?1:0);
     kon::request_video(request);
+}
+
+// In-game menu. The runtime stops the game while it is open (not in network play).
+extern "C" JNIEXPORT void JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeMenu(JNIEnv*,jclass,jboolean open){
+    kon::GameMenu::instance().set_open(open==JNI_TRUE);
+}
+
+// {paused, in song, network play, fps, scale, scale limit}
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeMenuState(JNIEnv* env,jclass){
+    const auto& menu=kon::GameMenu::instance();
+    const jint values[]{menu.paused.load()?1:0,menu.in_song.load()?1:0,menu.network.load()?1:0,
+        jint(menu.fps.load()),jint(menu.scale.load()),jint(menu.scale_limit.load())};
+    jintArray out=env->NewIntArray(6);
+    if(out)env->SetIntArrayRegion(out,0,6,values);
+    return out;
+}
+
+// The game thread has finished (failure or the game's own exit).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeEnded(JNIEnv*,jclass){
+    return closed()?JNI_TRUE:JNI_FALSE;
+}
+
+// {speed %, frame ms, worst frame ms, width, height}; 0: not measured yet
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_edgx73_konrecompiled_GameActivity_nativeStats(JNIEnv* env,jclass){
+    const auto& stats=kon::StatsValues::instance();
+    const jdouble values[]{stats.speed_percent.load(),stats.frame_ms.load(),stats.worst_ms.load(),
+        double(stats.width.load()),double(stats.height.load())};
+    jdoubleArray out=env->NewDoubleArray(5);
+    if(out)env->SetDoubleArrayRegion(out,0,5,values);
+    return out;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

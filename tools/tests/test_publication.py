@@ -86,6 +86,11 @@ class AuditTests(unittest.TestCase):
     def test_plain_source_passes(self):
         self.assertEqual(findings(b"int main() { return 0; }\n"), set())
 
+    def test_release_notes_are_allowed_in_release_package(self):
+        notes = b"## English\n\n### Changes\n\n- **Bold** and [link](https://example.com)\n"
+        self.assertEqual(findings(notes, "K-On Houkago Live Recompiled/novedades.md", "release"), set())
+        self.assertEqual(findings(notes, "K-On.Houkago.Live.Recompiled-v0.8.0-actualizacion.zip!/port/novedades.md", "release"), set())
+
     def test_game_formats_by_magic(self):
         iso = bytearray(0x8010)
         iso[0x8001:0x8006] = b"CD001"

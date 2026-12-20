@@ -166,6 +166,8 @@ inline PadState GamepadHub::read(){
      for(const auto& [handle,d]:devices_)if(d.state.valid){combined.buttons|=d.state.buttons;if(d.state.x<64 || d.state.x>192)combined.x=d.state.x;if(d.state.y<64 || d.state.y>192)combined.y=d.state.y;}}
     using Poll=DWORD(WINAPI*)(DWORD,XINPUT_STATE*);
     static const Poll poll=[]{const auto library=LoadLibraryExW(L"xinput1_4.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);return library?reinterpret_cast<Poll>(GetProcAddress(library,"XInputGetState")):nullptr;}();
+    // The open menu reads controllers from the window thread as well.
+    static std::mutex polling;const std::lock_guard poll_lock(polling);
     bool any=false;PadState xinput;xinput.valid=true;
     if(poll)for(DWORD n=0;n<XUSER_MAX_COUNT;++n){
         XINPUT_STATE state{};if(poll(n,&state)!=ERROR_SUCCESS)continue;any=true;

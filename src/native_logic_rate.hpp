@@ -72,7 +72,9 @@ public:
     // Original mode: the game's own vblank wait, published constants.
     // Whole 60 Hz ticks and 30 FPS steps published so far (diagnostics).
     std::uint64_t published_ticks=0,published_steps30=0;
-    void original_frame(){published_ticks+=2;published_steps30+=1;publish(2u,2.0,1u,30u);acc60_=acc30_=0.0;have_last_=realign_=false;}
+    // The same game time with its fractions (on-screen speed).
+    double published_exact=0.0;
+    void original_frame(){published_ticks+=2;published_exact+=2.0;published_steps30+=1;publish(2u,2.0,1u,30u);acc60_=acc30_=0.0;have_last_=realign_=false;}
     // PC modes: called when a logic frame ends at `now` (us).  Returns when the
     // next frame starts.  Frames are due on a fixed timeline (one period
     // apart): after an occasional slow frame the next ones start at once until
@@ -106,7 +108,7 @@ private:
         const double ticks=std::clamp(elapsed,1.0,250000.0)/kTickUs;
         acc60_+=ticks;const auto whole=std::floor(acc60_+1e-9);acc60_-=whole;
         acc30_+=ticks*0.5;const auto step30=std::floor(acc30_+1e-9);acc30_-=step30;
-        published_ticks+=std::uint64_t(whole);published_steps30+=std::uint64_t(step30);
+        published_exact+=ticks;published_ticks+=std::uint64_t(whole);published_steps30+=std::uint64_t(step30);
         publish(static_cast<std::uint32_t>(whole),ticks,static_cast<std::uint32_t>(step30),
                 static_cast<std::uint32_t>(std::clamp(std::lround(60.0/ticks),1l,long(target_))));
     }

@@ -1,9 +1,10 @@
 package com.edgx73.konrecompiled;
 
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -12,6 +13,8 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.text.InputFilter;
+import java.io.File;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -28,7 +31,9 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * Fullscreen game window.
@@ -38,7 +43,7 @@ import android.widget.TextView;
  * through Android's key/motion events and hides the overlay so it never covers
  * the game.
  */
-public final class GameActivity extends Activity implements SurfaceHolder.Callback {
+public final class GameActivity extends LocalizedActivity implements SurfaceHolder.Callback {
     private static final boolean runtimeLoaded;
 
     static {
@@ -74,17 +79,29 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private TextView status;
     private TextView fpsLabel;
     private static native double nativeFps();
-    private boolean fpsEnabled = true;
+    private static native double[] nativeStats();
+    private static native int[] nativeMenuState();
+    private static native void nativeMenu(boolean open);
+    private static native boolean nativeEnded();
+    private StatsOverlay stats;
+    private GameMenuView menu;
+    private AlertDialog textInputDialog;
+    private AlertDialog bugReportDialog;
+    private boolean gameEnded;
     private final Runnable updateFps = new Runnable() {
         @Override public void run() {
             if (!resumed || !runtimeLoaded) return;
-            if (!fpsEnabled) {
-                fpsLabel.setVisibility(View.GONE);
+            if (gameStarted && nativeEnded()) {
+                // The game stopped by itself: the launcher explains it.
+                // A real failure left ultimo_fallo.txt for the crash notice.
+                gameEnded = true;
+                clearGameInProgress();
+                finish();
                 return;
             }
-            double rate = nativeFps();
-            fpsLabel.setVisibility(rate > 0 ? View.VISIBLE : View.GONE);
-            if (rate > 0) fpsLabel.setText(String.format(java.util.Locale.ROOT, "%.1f FPS", rate));
+            final String text = stats.any() ? stats.text(nativeFps(), nativeStats()) : "";
+            fpsLabel.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+            fpsLabel.setText(text);
             fpsLabel.postDelayed(this, 1000);
         }
     };
@@ -121,6 +138,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         root = getIntent().getStringExtra(EXTRA_ROOT);
+        CrashLog.install(root == null ? null : new File(root));
         language = getIntent().getStringExtra(EXTRA_LANGUAGE);
         modulePath = getIntent().getStringExtra(EXTRA_MODULE);
         if (language == null || language.isEmpty()) {
@@ -128,6 +146,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        stats = new StatsOverlay(this);
         buildUi();
         hideSystemUi();
     }
@@ -172,23 +191,101 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         frame.addView(status, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
-        final TextView help = new TextView(this);
-        help.setText(R.string.help_button);
-        help.setContentDescription(getString(R.string.help_description));
-        help.setTextSize(20f);
-        help.setTextColor(0xFFFFFFFF);
-        help.setGravity(Gravity.CENTER);
-        help.setBackgroundColor(0x66000000);
-        help.setOnClickListener(view -> HelpDialog.show(this));
-        final FrameLayout.LayoutParams helpParams = new FrameLayout.LayoutParams(
-                dp(40), dp(40), Gravity.TOP | Gravity.END);
-        helpParams.topMargin = dp(8);
-        helpParams.rightMargin = dp(8);
-        frame.addView(help, helpParams);
+        final ImageView gear = new ImageView(this);
+        gear.setImageDrawable(new GameMenuView.Gear());
+        gear.setContentDescription(UiText.tr("Menú y ajustes", "Menu and settings"));
+        gear.setPadding(dp(10), dp(10), dp(10), dp(10));
+        final GradientDrawable round = new GradientDrawable();
+        round.setShape(GradientDrawable.OVAL);
+        round.setColor(0x66000000);
+        gear.setBackground(round);
+        gear.setOnClickListener(view -> requestMenu());
+        gear.setFocusable(false); // the pad belongs to the game
+        final FrameLayout.LayoutParams gearParams = new FrameLayout.LayoutParams(
+                dp(44), dp(44), Gravity.TOP | Gravity.END);
+        gearParams.topMargin = dp(6);
+        gearParams.rightMargin = dp(6);
+        frame.addView(gear, gearParams);
+
+        menu = new GameMenuView(this, menuHost);
+        frame.addView(menu, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(frame);
         surfaceView.requestFocus();
     }
+
+    private File rootFolder() {
+        return root != null && !root.isEmpty() ? new File(root) : new File(getFilesDir(), "root");
+    }
+
+    /** Opens the in-game menu. Also called from the game thread (START + SELECT). */
+    public void requestMenu() {
+        runOnUiThread(() -> {
+            if (runtimeLoaded && gameStarted && resumed && !isFinishing() && !nativeEnded()) menu.open();
+        });
+    }
+
+    private final GameMenuView.Host menuHost = new GameMenuView.Host() {
+        @Override public int[] state() {
+            return nativeMenuState();
+        }
+
+        @Override public void menuOpened() {
+            releaseInputs();
+            nativeMenu(true);
+        }
+
+        @Override public void menuClosed() {
+            releaseInputs();
+            nativeMenu(false);
+            hideSystemUi();
+        }
+
+        @Override public void setVideo(int fps, int scale) {
+            // Saved here too: the runtime applies it when the game goes on, and
+            // leaving from the menu must not lose the change.
+            if (fps > 0) saveSetting("logic_fps", Integer.toString(fps));
+            if (scale > 0) saveSetting("internal_scale", Integer.toString(scale));
+            requestVideo(fps, scale, -1, -1);
+        }
+
+        @Override public String setting(String key) {
+            return GameSettings.get(rootFolder(), key);
+        }
+
+        @Override public void saveSetting(String key, String value) {
+            try {
+                GameSettings.set(rootFolder(), key, value);
+            } catch (IOException error) {
+                Toast.makeText(GameActivity.this, UiText.tr("No se pudo guardar el ajuste.",
+                        "The setting could not be saved."), Toast.LENGTH_SHORT).show();
+            }
+            // The runtime publishes its FPS only while its own switch is on.
+            if ("show_fps".equals(key)) requestVideo(0, 0, -1, "1".equals(value) ? 1 : 0);
+        }
+
+        @Override public void statsChanged() {
+            applyFpsStyle();
+            fpsLabel.removeCallbacks(updateFps);
+            fpsLabel.post(updateFps);
+        }
+
+        @Override public void editControls() {
+            startActivity(new Intent(GameActivity.this, ControlsActivity.class));
+        }
+
+        @Override public void reportBug() {
+            bugReportDialog = BugReportDialog.show(GameActivity.this, rootFolder(), false);
+        }
+
+        @Override public void exitGame() {
+            gameEnded = true;
+            clearGameInProgress();
+            nativeStop();
+            finish();
+        }
+    };
 
     private void hideSystemUi() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -206,6 +303,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (gameStarted && !gameEnded && !isFinishing() && runtimeLoaded && !nativeEnded()) {
+            markGameInProgress();
         }
     }
 
@@ -229,6 +334,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     protected void onPause() {
         resumed = false;
         fpsLabel.removeCallbacks(updateFps);
+        menu.cancelCountdown();
         releaseInputs();
         if (runtimeLoaded) nativeFocus(false);
         if (inputManager != null) {
@@ -238,9 +344,54 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override
+    protected void onStop() {
+        // A background memory kill must not leave a false crash mark.
+        clearGameInProgress();
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
+        if (textInputDialog != null) {
+            if (textInputDialog.isShowing()) {
+                textInputDialog.dismiss();
+            }
+            textInputDialog = null;
+        }
+        if (bugReportDialog != null) {
+            if (bugReportDialog.isShowing()) {
+                bugReportDialog.dismiss();
+            }
+            bugReportDialog = null;
+        }
+        clearGameInProgress();
         if (runtimeLoaded) nativeStop();
         super.onDestroy();
+    }
+
+    private static boolean tracksGameInProgress() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.R;
+    }
+
+    private File gameInProgressFile() {
+        return new File(getFilesDir(), CrashWatch.IN_PROGRESS_FILE);
+    }
+
+    private void markGameInProgress() {
+        if (!tracksGameInProgress()) {
+            return;
+        }
+        try {
+            CrashWatch.writeGameInProgress(gameInProgressFile());
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void clearGameInProgress() {
+        if (!tracksGameInProgress()) {
+            return;
+        }
+        CrashWatch.clearGameInProgress(gameInProgressFile());
     }
 
     @Override
@@ -289,13 +440,39 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             status.setVisibility(View.VISIBLE);
             return;
         }
+        writeScreenMetrics();
+        markGameInProgress();
         gameStarted = nativeStart(root, language, modulePath);
         if (!gameStarted) {
+            gameEnded = true;
+            clearGameInProgress();
             final String detail = nativeLastError();
             status.setText(detail == null || detail.isEmpty()
-                    ? "No se pudo iniciar el juego. Revisa la instalación."
-                    : "No se pudo iniciar el juego: " + detail);
+                    ? UiText.tr("No se pudo iniciar el juego. Revisa la instalación.",
+                            "The game could not start. Check the installation.")
+                    : UiText.tr("No se pudo iniciar el juego: ", "The game could not start: ") + detail);
             status.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void writeScreenMetrics() {
+        int hz = VideoDisplay.maxRefreshHz(this);
+        final int height = VideoDisplay.shortSidePx(this);
+        // From Android 13 the engine measures the panel itself; before that
+        // only the system's setting tells that it stays lower.
+        final int limit = VideoAuto.limitedPeakHz(hz,
+                VideoDisplay.peakRefreshLimit(getContentResolver()));
+        if (limit > 0 && android.os.Build.VERSION.SDK_INT < 33) {
+            hz = limit;
+        }
+        final Map<String, String> metrics = new java.util.LinkedHashMap<>();
+        if (hz > 0) metrics.put(VideoAuto.SCREEN_HZ, Integer.toString(hz));
+        if (height > 0) metrics.put(VideoAuto.SCREEN_HEIGHT, Integer.toString(height));
+        metrics.put(VideoAuto.PANEL_HZ, "0"); // the engine writes it when the panel stays lower
+        try {
+            GameSettings.setAll(rootFolder(), metrics);
+        } catch (IOException ignored) {
+            // Screen metrics are optional; never block the game for them.
         }
     }
 
@@ -321,13 +498,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private void applyFpsStyle() {
         if (fpsLabel == null) return;
-        final java.io.File rootDir = (root != null && !root.isEmpty())
-                ? new java.io.File(root) : new java.io.File(getFilesDir(), "root");
-        final String showVal = GameSettings.get(rootDir, "show_fps");
-        fpsEnabled = !"0".equals(showVal);
-        if (!fpsEnabled) {
-            fpsLabel.setVisibility(View.GONE);
-        }
+        final File rootDir = rootFolder();
+        stats.load(rootDir);
+        if (!stats.any()) fpsLabel.setVisibility(View.GONE);
         final String pos = GameSettings.fpsPosition(rootDir);
         final String size = GameSettings.fpsSize(rootDir);
         final String style = GameSettings.fpsStyle(rootDir);
@@ -362,7 +535,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 getResources().getDisplayMetrics().heightPixels);
         if ("top_right".equals(pos)) {
             lp.topMargin = dp(12);
-            lp.setMarginEnd(dp(56)); // keep clear of the top-right '?' help button
+            lp.setMarginEnd(dp(56)); // keep clear of the top-right menu button
         } else if ("bottom_left".equals(pos)) {
             lp.bottomMargin = dp(6);
             lp.setMarginStart(touchVisible ? Math.max(dp(120), Math.round(minSide * 0.32f)) : dp(10));
@@ -394,17 +567,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return menu.key(event) || super.dispatchKeyEvent(event);
+    }
+
+    @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_F1) {
-            HelpDialog.show(this);
+        if (keyCode == KeyEvent.KEYCODE_F1 || keyCode == KeyEvent.KEYCODE_BACK) {
+            // Leaving is the last choice of the menu, and it asks first.
+            if (event.getRepeatCount() > 0) return true;
+            if (gameStarted) requestMenu(); else finish();
             return true;
         }
         if (handlePadKey(keyCode, event, true)) return true;
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (runtimeLoaded) nativeStop();
-            finish();
-            return true;
-        }
         return super.onKeyDown(keyCode, event);
     }
 
@@ -419,6 +594,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!runtimeLoaded || bit == 0) return false;
         final InputDevice device = event.getDevice();
         if (device == null) return false;
+        // What was held when the menu closed only counts once pressed again.
+        if (down && event.getRepeatCount() > 0) return true;
         final PadInputState state = pad(device);
         state.key(keyCode, bit, down);
         sendGamepad(device, state);
@@ -430,6 +607,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         final InputDevice device = event.getDevice();
         if (!runtimeLoaded || !isGamepad(device) || !event.isFromSource(InputDevice.SOURCE_CLASS_JOYSTICK)) {
             return super.onGenericMotionEvent(event);
+        }
+        if (menu.isOpen()) {
+            final float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+            final float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            menu.axes(hatX != 0 ? hatX : event.getAxisValue(MotionEvent.AXIS_X),
+                    hatY != 0 ? hatY : event.getAxisValue(MotionEvent.AXIS_Y));
+            return true;
         }
         if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
             final PadInputState state = pad(device);
@@ -497,14 +681,22 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(limit)});
             }
             final AlertDialog dialog = new AlertDialog.Builder(this)
-                    .setTitle(description == null || description.isEmpty() ? "Texto" : description)
+                    .setTitle(description == null || description.isEmpty() ? UiText.tr("Texto", "Text") : description)
                     .setView(input)
-                    .setPositiveButton("Aceptar", (d, w) ->
+                    .setPositiveButton(UiText.tr("Aceptar", "OK"), (d, w) ->
                             deliver.accept(input.getText().toString(), true))
-                    .setNegativeButton("Cancelar", (d, w) -> deliver.accept("", false))
+                    .setNegativeButton(UiText.tr("Cancelar", "Cancel"), (d, w) -> deliver.accept("", false))
                     .setOnCancelListener(d -> deliver.accept("", false))
                     .create();
-            dialog.setOnDismissListener(d -> hideSystemUi());
+            dialog.setOnDismissListener(d -> {
+                if (textInputDialog == d) {
+                    textInputDialog = null;
+                }
+                if (!isFinishing() && !isDestroyed()) {
+                    hideSystemUi();
+                }
+            });
+            textInputDialog = dialog;
             dialog.show();
             input.requestFocus();
         });

@@ -1,13 +1,22 @@
-# App Android pública (0.7.0)
+# App Android pública (0.8.0)
 
 APK pública de K-On! Houkago Live!! Recompiled para Android. No contiene datos
 ni código del juego: el jugador elige su propia ISO/CSO de PSP (ULJM05709) y la
 app prepara el juego en el dispositivo; también puede importar un `game.kon`
 privado generado en el PC. Paquete `com.edgx73.konrecompiled`, `minSdk 26`,
-`targetSdk 36`, `versionName` leído de `src/kon_version.h` (hoy `0.7.0`) y
-`versionCode` por defecto `700`.
+`targetSdk 36`, `versionName` leído de `src/kon_version.h` (hoy `0.8.0`) y
+`versionCode` por defecto `800`.
 
-La 0.7.0 incluye
+La 0.8.0 (aún sin publicar) añade la calidad automática de vídeo, el menú
+durante la partida, la interfaz en español e inglés, el aviso de versión nueva,
+las novedades, el tablón de versiones, el informe de fallos y las estadísticas
+en pantalla.
+Corrige además los chasquidos y microcortes de audio en consolas Android, mide
+el refresco real del panel para seguir su paso sin saltarse fotogramas y quita
+IP, servidores y paquetes de red de los informes de fallo. Cambios en
+[sus notas](../docs/RELEASE_0.8.0.md).
+
+La 0.7.0 incluyó
 rasterizado Vulkan por hardware en resoluciones ampliadas, decodificación de
 texturas por imagen completa, planificación de hilos con sesión de rendimiento
 del sistema cuando está disponible, sincronización con la pantalla real en
@@ -26,7 +35,7 @@ sigue ahí. Detalles y cambios en
 | Parte | Archivo | Contenido |
 | --- | --- | --- |
 | UI | `app/java/com/edgx73/konrecompiled/` | Lanzador, Ajustes, Controles, `GameActivity`, preparación en segundo plano (`BuildService`/`GameBuilder`), actualizador, partidas, texturas HD e instalador. |
-| Recursos | `app/res/` | Textos en español, tema e icono (se copia de `assets/branding/icon_512.png` al compilar). |
+| Recursos | `app/res/` | Textos en inglés (`values/`) y español (`values-es/`), tema e icono (se copia de `assets/branding/icon_512.png` al compilar). |
 | Manifest | `app/AndroidManifest.xml` | Plantilla; el empaquetado sustituye `@KON_VERSION_CODE@` y `@KON_VERSION_NAME@`. |
 | Runtime | `libkon_runtime.so` por ABI | Ventana `ANativeWindow` y presentación Vulkan (cómputo y rasterizado por hardware en resoluciones ampliadas), audio AAudio, entrada táctil y mandos, instalación de ISO/CSO por SAF, preparación del juego y diagnóstico. |
 | Diagnóstico | `libkon_probe.so` | Núcleo PSPRecomp (MIT); enlaza solo el decodificador y el runtime, no el corpus del juego. |
@@ -72,7 +81,7 @@ cabecera embebida `native_gpu_graphics_shader.hpp`, junto con
 uses `--skip-build` en una APK de release salvo que ya contenga el runtime
 compilado de la versión actual.
 
-Para la 0.7.0, la carpeta de `--toolchain` debe incluir el parcheador de FPS
+Desde la 0.7.0, la carpeta de `--toolchain` debe incluir el parcheador de FPS
 actualizado (`lib/arm64-v8a/libkon_logicpatch.so`, compilado con
 `tools/build_android_logic_patch.py` a partir de `tools/logic_rate_patch.cpp`).
 Conserva el `toolchain_id.txt` de la 0.6.1 si el sysroot y las cabeceras no
@@ -91,9 +100,9 @@ Opciones de la receta:
   `--source-archive`) aportan avisos y fuentes que exige
   `tools/prepare_release_assets.py`.
 - `--icon` sustituye el icono de lanzador, `--version-code` cambia el código
-  (700 por defecto) y `--out` cambia la carpeta de salida.
+  (800 por defecto) y `--out` cambia la carpeta de salida.
 
-El código de versión por defecto es 700 y la prueba de
+El código de versión por defecto es 800 y la prueba de
 `tools/tests/test_android_package.py` comprueba que coincide con
 `src/kon_version.h`.
 
@@ -124,7 +133,7 @@ de la APK pública.
      --windows-dir dist\release `
      --android-dir <carpeta-salida-android> `
      --out <carpeta-lista-release> `
-     --version 0.7.0
+     --version 0.8.0
    ```
 
    La carpeta de salida debe estar vacía. El script comprueba los manifiestos,
@@ -140,8 +149,8 @@ de la APK pública.
 
    `--release` revisa los seis archivos y abre los ZIP y la APK; debe terminar
    con código 0 y cero hallazgos. Las notas que se usan como cuerpo de la
-   release son `docs/RELEASE_0.7.0.md`. La publicación (push a la copia pública
-   y creación de la release `v0.7.0`, sin borrador ni pre-release) requiere la
+   release son `docs/RELEASE_0.8.0.md`. La publicación (push a la copia pública
+   y creación de la release `v0.8.0`, sin borrador ni pre-release) requiere la
    confirmación expresa del usuario.
 
 ## Uso en el dispositivo
@@ -154,15 +163,25 @@ de la APK pública.
    psp_recomp, parche de FPS, clang y LLD) y guarda el módulo en el
    almacenamiento privado. Alternativamente, **Importar game.kon** acepta un
    paquete privado con `libkon_game.so` y `pkon.elf` para la ABI del
-   dispositivo. **Tras actualizar a la 0.7.0 hay que volver a pulsar
+   dispositivo. **Tras actualizar a la 0.8.0 hay que volver a pulsar
    «Preparar juego»**: los archivos del juego ya importados y las partidas se
    conservan; si sigue estando la caché de compilación de la 0.6.1, se reutiliza
    y solo se recompilan las partes cambiadas.
 4. **Jugar**. En **Ajustes** se eligen idioma, motor (automático/Vulkan o CPU),
-   FPS (30, 60 o 120), resolución interna (1×–4×), resolución adaptable,
-   pantalla completa y el contador de FPS. En 0.7.0 **Resolución adaptable**
-   está desactivada por defecto y conserva la preferencia guardada de
-   instalaciones anteriores; para resolución fija, desmárcala y reinicia.
+   **Automático (recomendado)**, FPS (30, 60, 120 o la frecuencia de la
+   pantalla), resolución interna (1×–4×), resolución adaptable, pantalla
+   completa y el contador de FPS. **Automático** usa los hercios de la pantalla
+   y la máxima resolución interna que vaya fluida; en instalaciones nuevas viene
+   activado, y quien actualiza conserva sus ajustes y puede activarlo. El botón
+   **Recalcular** borra lo aprendido para volver a medir. En automático se
+   ignora **Resolución adaptable**. En la 0.8.0 **Resolución adaptable** está
+   desactivada por defecto y conserva la preferencia guardada de instalaciones
+   anteriores; para resolución fija, desmárcala y reinicia.
+   - Si Android limita la pantalla a 60 Hz, la app lo avisa en el lanzador y en
+     **Ajustes**. Hay que activar la opción de pantalla fluida (Smooth Display)
+     en los ajustes del sistema; en la AYN Thor se llama «Pantalla fluida» y
+     está en Ajustes > Pantalla. El motor sigue la frecuencia limitada durante
+     esa sesión.
    - 120 FPS es un objetivo seleccionable, no una garantía de rendimiento.
    - Las texturas HD opcionales se importan como ZIP (`textures.ini` y
      `textures/*.png`) y se aplican en Vulkan a partir de 2×.
@@ -214,7 +233,7 @@ SHA-256 (vector FIPS de `abc`). No enlaza el corpus generado. Se lanza con
 
 ```powershell
 $adb = "$env:LOCALAPPDATA\Programs\android-sdk\platform-tools\adb.exe"
-& $adb install -r <carpeta-salida-android>\KOn-Houkago-Live-Recompiled-0.7.0-android.apk
+& $adb install -r <carpeta-salida-android>\KOn-Houkago-Live-Recompiled-0.8.0-android.apk
 & $adb shell am start -n com.edgx73.konrecompiled/.MainActivity --es action diagnostics
 & $adb shell screencap -p /sdcard/kon.png
 & $adb pull /sdcard/kon.png

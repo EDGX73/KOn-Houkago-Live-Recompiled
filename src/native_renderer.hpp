@@ -24,6 +24,9 @@
 #include "platform/scheduling.hpp"
 #include <chrono>
 #include <memory>
+#ifdef __ANDROID__
+#include <pthread.h>
+#endif
 namespace kon {
 // Initial native drawing backend. Only exact supported operations are accepted;
 // other primitive/state combinations remain explicit incomplete-port stops.
@@ -90,7 +93,11 @@ public:
         if(gpu_inflight_){NativeVramInternalScope ownership;gpu_raster_->prepare_batch();} // overlaps the batch in flight
         collect_gpu_batch();gpu_batch_open_=false;
         timeline('s');{NativeVramInternalScope ownership;gpu_raster_->submit_batch();}timeline('S');
-        if(gpu_batch_has_draws_){gpu_inflight_=true;gpu_inflight_identity_=gpu_batch_identity_;gpu_inflight_colors_bytes_=gpu_batch_colors_bytes_;gpu_inflight_depth_bytes_=gpu_batch_depth_bytes_;gpu_inflight_zrect_=gpu_batch_zrect_;gpu_inflight_depth_superseded_=false;}
+        if(gpu_batch_has_draws_){gpu_inflight_=true;gpu_inflight_identity_=gpu_batch_identity_;gpu_inflight_colors_bytes_=gpu_batch_colors_bytes_;gpu_inflight_depth_bytes_=gpu_batch_depth_bytes_;gpu_inflight_zrect_=gpu_batch_zrect_;gpu_inflight_depth_superseded_=false;
+#ifdef __ANDROID__
+            batch_submit_us_.store(steady_us(),std::memory_order_relaxed);
+#endif
+        }
     }
     void collect_gpu_batch(){
         if(async_main())drain();
@@ -212,6 +219,7 @@ private:
     // (both guarded by queue_mutex_); recorded_ counts slots recorded, in order.
     struct PendingDraw {
         GeState state;unsigned kind=0,count=0;std::atomic<bool> done{false};
+        std::atomic<unsigned> sleepers{0}; // skip notify syscall when no waiter is parked
         DrawStorage local;
         std::unique_ptr<DrawStorage> large;
         DrawStorage& storage(){return large?*large:local;}
@@ -225,6 +233,9 @@ private:
     std::mutex queue_mutex_;std::condition_variable queue_work_,queue_space_;bool builders_stop_=false;
     // Threads actually blocked: signals are skipped (no system call) otherwise.
     unsigned builders_waiting_=0;std::atomic<bool> producer_waiting_{false};
+#ifdef __ANDROID__
+    unsigned builders_woken_=0; // notified waiters not yet returned from the wait
+#endif
     std::vector<std::thread> builders_;
     bool processing_pending_=false,draw_queue_=false;
     FlatGeometry sync_geometry_;
@@ -238,33 +249,47 @@ private:
         auto& data=p.storage();
         try{build_flat_geometry(p.state,p.kind,p.count,true,data.geo,data.vertices.empty()?nullptr:&data.vertices);}
         catch(...){data.geo.error=std::current_exception();}
-        p.done.store(true,std::memory_order_release);
+        // seq_cst store paired with the sleeper registration below: either the
+        // waiter sees done or this load sees its sleeper count.
+        p.done.store(true,std::memory_order_seq_cst);
+        if(p.sleepers.load(std::memory_order_seq_cst))p.done.notify_all();
     }
     bool help_build(){
         std::unique_lock lock(queue_mutex_);if(claimed_>=produced_)return false;
         auto& p=slot(claimed_++);lock.unlock();build_slot(p);return true;
     }
+    bool wait_done(PendingDraw& p){
+        for(unsigned spins=0;;){
+            if(p.done.load(std::memory_order_acquire))return true;
+            if(spins<64){++spins;if(!help_build())std::this_thread::yield();continue;}
+            if(help_build())continue;
+            p.sleepers.fetch_add(1,std::memory_order_seq_cst);
+            if(!p.done.load(std::memory_order_seq_cst))p.done.wait(false,std::memory_order_seq_cst);
+            p.sleepers.fetch_sub(1,std::memory_order_seq_cst);
+        }
+    }
     void start_builders(){
         if(!builders_.empty())return;
         const unsigned count=platform::frame_helpers();
         for(unsigned n=0;n<count;++n)builders_.emplace_back([this]{
+#ifdef __ANDROID__
+            pthread_setname_np(pthread_self(),"kon-build");
+#endif
             const platform::FrameThreadScope scheduling(platform::FrameThread::Worker);
             for(;;){
                 std::unique_lock lock(queue_mutex_);
-                if(!builders_stop_ && claimed_>=produced_){++builders_waiting_;queue_work_.wait(lock,[this]{return builders_stop_ || claimed_<produced_;});--builders_waiting_;}
+                while(!builders_stop_ && claimed_>=produced_){ // counted per wake-up: another thread may have taken the draw
+                    ++builders_waiting_;queue_work_.wait(lock);--builders_waiting_;
+#ifdef __ANDROID__
+                    if(builders_woken_)--builders_woken_;
+#endif
+                }
                 if(builders_stop_)return;
                 auto& p=slot(claimed_++);lock.unlock();build_slot(p);
             }
         });
     }
     void stop_builders(){{std::lock_guard lock(queue_mutex_);builders_stop_=true;}queue_work_.notify_all();for(auto& b:builders_)b.join();builders_.clear();}
-    // Every queued slot up to `upto` has its geometry (guest memory read).
-    void wait_built(std::uint64_t upto){
-        // A slot the render thread already recorded counts as built (its done
-        // flag is reset when the slot is released for reuse).
-        for(auto n=recorded_.load(std::memory_order_acquire);n<upto;++n)
-            while(n>=recorded_.load(std::memory_order_acquire) && !slot(n).done.load(std::memory_order_acquire))if(!help_build())std::this_thread::yield();
-    }
     void release_slot(PendingDraw& p){
         if(p.texture_ready){std::lock_guard lock(texture_mutex_);gpu_decoded_texture_cache_.unpin(p.token);p.texture_ready=false;}
         draw_storage_.recycle(p.count,std::move(p.large));
@@ -274,7 +299,7 @@ private:
     }
     void record_slot(std::uint64_t n){
         auto& p=slot(n);
-        while(!p.done.load(std::memory_order_acquire))if(!help_build())std::this_thread::yield();
+        wait_done(p);
         struct Release {NativeRenderer& r;PendingDraw& p;~Release(){r.recording_slot_=nullptr;r.release_slot(p);}} release{*this,p};
         if(!gpu_batch_open_)begin_gpu_batch();
         if(gpu_inflight_ && inflight_conflict(p.state,false))collect_gpu_batch();
@@ -287,11 +312,37 @@ private:
     std::deque<Command> commands_;mutable std::mutex command_mutex_;std::condition_variable command_ready_,command_done_;
     bool render_busy_=false,render_stop_=false,async_=false,render_waiting_=false;unsigned queued_presents_=0;
     std::thread render_thread_;std::thread::id render_id_;std::exception_ptr render_error_;
+#ifdef __ANDROID__
+    // Fence polling: mean time from batch submission to ready.
+    std::atomic<std::int64_t> batch_submit_us_{0};
+    std::atomic<double> batch_ema_us_{0.0};
+    static std::int64_t steady_us(){return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+    void observe_batch_duration(){
+        const auto submit=batch_submit_us_.exchange(0,std::memory_order_relaxed);
+        if(submit<=0)return;
+        const auto elapsed=double(steady_us()-submit);
+        if(elapsed<=0.0)return;
+        double old=batch_ema_us_.load(std::memory_order_relaxed),next;
+        do{next=old>0.0?old*0.875+elapsed*0.125:elapsed;}while(!batch_ema_us_.compare_exchange_weak(old,next,std::memory_order_relaxed));
+    }
+    std::chrono::microseconds fence_wait(bool pending)const{
+        if(!pending)return std::chrono::microseconds(1000000);
+        const auto ema=batch_ema_us_.load(std::memory_order_relaxed);
+        const auto submit=batch_submit_us_.load(std::memory_order_relaxed);
+        if(ema<=0.0 || submit<=0 || !gpu_inflight_)return std::chrono::microseconds(100);
+        // Sleep to 80 % of the expected batch time, then poll every 250 us.
+        const auto left=ema*0.8-double(steady_us()-submit);
+        return left>1.0?std::chrono::microseconds(static_cast<std::int64_t>(left)):std::chrono::microseconds(250);
+    }
+#endif
     bool on_render_thread()const{return render_thread_.joinable() && std::this_thread::get_id()==render_id_;}
     bool async_main()const{return async_ && !on_render_thread();}
     void start_render_thread(){
         if(render_thread_.joinable())return;
         render_thread_=std::thread([this]{
+#ifdef __ANDROID__
+            pthread_setname_np(pthread_self(),"kon-render");
+#endif
             const platform::FrameThreadScope scheduling(platform::FrameThread::Main);
             auto last_fence_poll=std::chrono::steady_clock::now();
 #ifdef _WIN32
@@ -321,6 +372,9 @@ private:
                     // submission past the frame period).
                     static const bool blocking=std::getenv("KON_BLOCKING_SHOW")!=nullptr; // previous behaviour (A/B)
                     if((blocking && idle) || !gpu_raster_ || (poll && gpu_raster_->batch_ready())){
+#ifdef __ANDROID__
+                        if(gpu_raster_ && !(blocking && idle) && gpu_inflight_)observe_batch_duration();
+#endif
                         try{collect_gpu_batch();run_pending_show();}
                         catch(...){{std::lock_guard lock(command_mutex_);if(!render_error_)render_error_=std::current_exception();pending_show_=nullptr;show_pending_=false;}command_done_.notify_all();}
                     }
@@ -334,14 +388,20 @@ private:
                      continue;
                  }
 #endif
-                 if(!render_stop_ && commands_.empty()){render_waiting_=true;command_ready_.wait_for(lock,std::chrono::microseconds(pending_show_?100:1000000),[this]{return render_stop_ || !commands_.empty();});render_waiting_=false;}
+                 if(!render_stop_ && commands_.empty()){render_waiting_=true;
+#ifdef __ANDROID__
+                     command_ready_.wait_for(lock,fence_wait(bool(pending_show_)),[this]{return render_stop_ || !commands_.empty();});
+#else
+                     command_ready_.wait_for(lock,std::chrono::microseconds(pending_show_?100:1000000),[this]{return render_stop_ || !commands_.empty();});
+#endif
+                     render_waiting_=false;}
                  if(commands_.empty() && !render_stop_)continue;
                  if(commands_.empty())return;command=std::move(commands_.front());commands_.pop_front();render_busy_=true;}
                 bool failed;{std::lock_guard lock(command_mutex_);failed=render_error_!=nullptr;}
                 std::exception_ptr error;
                 try{
                     if(command.slot!=~std::uint64_t{0}){
-                        if(failed){auto& p=slot(command.slot);while(!p.done.load(std::memory_order_acquire))if(!help_build())std::this_thread::yield();release_slot(p);}
+                        if(failed){auto& p=slot(command.slot);wait_done(p);release_slot(p);}
                         else record_slot(command.slot);
                     }else if(!failed)command.call();
                 }catch(...){error=std::current_exception();}
@@ -557,7 +617,16 @@ public:
                      p.large=draw_storage_.take(count);
                      auto& vertices=p.storage().vertices;
                      if(async_main()){vertices.resize(static_cast<std::size_t>(count)*stride);memory_.copy_out(state.vertex_address,vertices);}else vertices.clear();
-                     std::lock_guard lock(queue_mutex_);++produced_;if(builders_waiting_)queue_work_.notify_one();}
+                     // On phones waking a thread per draw is costly: only wake
+                     // another when the backlog exceeds what active builders take.
+                     std::lock_guard lock(queue_mutex_);++produced_;
+#ifdef __ANDROID__
+                     const unsigned active=unsigned(builders_.size())-builders_waiting_+builders_woken_;
+                     if(builders_waiting_>builders_woken_ && produced_-claimed_>2u*active){++builders_woken_;queue_work_.notify_one();}
+#else
+                     if(builders_waiting_)queue_work_.notify_one();
+#endif
+                    }
                     pin_guard.disarm();
                     if(async_main())push({n,{},false});
                     state.vertex_address+=count*stride;return true;
@@ -869,9 +938,230 @@ private:
         if(format==1)return five(value&31u)|(five((value>>5u)&31u)<<8u)|(five((value>>10u)&31u)<<16u)|((value&0x8000u)?0xFF000000u:0);
         return (value&15u)*17u|(((value>>4u)&15u)*17u<<8u)|(((value>>8u)&15u)*17u<<16u)|(((value>>12u)&15u)*17u<<24u);
     }
+    static KON_GEOMETRY_INLINE std::uint8_t read8(const std::uint8_t* p,std::size_t o){return p[o];}
+    static KON_GEOMETRY_INLINE std::uint16_t read16(const std::uint8_t* p,std::size_t o){std::uint16_t v;std::memcpy(&v,p+o,2);return v;}
+    static KON_GEOMETRY_INLINE std::uint32_t read32(const std::uint8_t* p,std::size_t o){std::uint32_t v;std::memcpy(&v,p+o,4);return v;}
+    // fixed(color, 256, 65535) for four channels at once; same rounding and clamp.
+    static KON_GEOMETRY_INLINE void fixed_color4(const double* a,std::int32_t* out){
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#if defined(__aarch64__)
+        const float64x2_t half=vdupq_n_f64(0.5),pos=vdupq_n_f64(65535.0),neg=vdupq_n_f64(-65535.0),zero=vdupq_n_f64(0.0),scale=vdupq_n_f64(256.0);
+        for(unsigned pair=0;pair<2;++pair){
+            float64x2_t v=vmulq_f64(vld1q_f64(a+pair*2),scale);
+            v=vmaxq_f64(vminq_f64(v,pos),neg);
+            const float64x2_t p=vaddq_f64(vabsq_f64(v),half),n=vsubq_f64(zero,p);
+            alignas(16) std::int64_t tmp[2];vst1q_s64(tmp,vcvtq_s64_f64(vbslq_f64(vcltzq_f64(v),n,p)));
+            out[pair*2]=static_cast<std::int32_t>(tmp[0]);out[pair*2+1]=static_cast<std::int32_t>(tmp[1]);
+        }
+#elif defined(__SSE2__)
+        const __m128d half=_mm_set1_pd(0.5),pos=_mm_set1_pd(65535.0),neg=_mm_set1_pd(-65535.0),zero=_mm_setzero_pd(),scale=_mm_set1_pd(256.0);
+        for(unsigned pair=0;pair<2;++pair){
+            __m128d v=_mm_mul_pd(_mm_loadu_pd(a+pair*2),scale);
+            v=_mm_max_pd(_mm_min_pd(v,pos),neg);
+            const __m128d abs=_mm_andnot_pd(_mm_set1_pd(-0.0),v),p=_mm_add_pd(abs,half),n=_mm_sub_pd(zero,p);
+            const __m128d mask=_mm_cmplt_pd(v,zero);
+            const __m128i q=_mm_cvttpd_epi32(_mm_or_pd(_mm_and_pd(mask,n),_mm_andnot_pd(mask,p)));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(out+pair*2),q);
+        }
+#else
+        const auto fixed=[](double value,double scale,double limit){const auto v=std::clamp(value*scale,-limit,limit);return v>=0?static_cast<std::int64_t>(v+0.5):-static_cast<std::int64_t>(0.5-v);};
+        for(unsigned c=0;c<4;++c)out[c]=static_cast<std::int32_t>(fixed(a[c],256.0,65535.0));
+#endif
+    }
+    // Same arithmetic and packet layout as write_fixed_job, specialized on the
+    // draw's perspective flag so non-perspective draws skip the qmax path.
+    template<bool Perspective>
+    KON_GEOMETRY_INLINE static void encode_fixed_job(std::uint32_t* out,const NativeGpuRasterTriangle& job){
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const auto& xy=job.xy;
+        const auto area=static_cast<std::int64_t>(xy[2]-xy[0])*(xy[5]-xy[1])-static_cast<std::int64_t>(xy[3]-xy[1])*(xy[4]-xy[0]);
+        const auto inverse=static_cast<std::int64_t>((std::uint64_t(1)<<56)/std::uint64_t(std::max<std::int64_t>(area,1)));
+        const auto fixed=[](double value,double scale,double limit){const auto v=std::clamp(value*scale,-limit,limit);return v>=0?static_cast<std::int64_t>(v+0.5):-static_cast<std::int64_t>(0.5-v);};
+        double qmax=0;
+        if constexpr(Perspective)for(unsigned k=0;k<3;++k)qmax=std::max(qmax,std::abs(job.attributes[k*8+6]));
+        std::array<std::int64_t,3> z{},u{},v{};std::array<std::array<std::int32_t,4>,3> color{};std::array<std::int32_t,3> p{};
+        for(unsigned k=0;k<3;++k){
+            const auto* a=job.attributes.data()+k*8;
+            z[k]=fixed(a[7],256.0,2147483647.0);
+            fixed_color4(a,color[k].data());
+            if constexpr(Perspective)p[k]=qmax>0?static_cast<std::int32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::abs(a[6])/qmax*4096.0+0.5),1,4096)):4096;
+            else p[k]=4096;
+            const auto uu=fixed(a[4],4096.0,2147483647.0),vv=fixed(a[5],4096.0,2147483647.0);
+            u[k]=Perspective?uu*p[k]:uu;v[k]=Perspective?vv*p[k]:vv;
+        }
+        const auto put64=[&](unsigned at,std::int64_t value){out[at]=static_cast<std::uint32_t>(value);out[at+1]=static_cast<std::uint32_t>(std::uint64_t(value)>>32);};
+        for(unsigned k=0;k<6;++k)out[k]=static_cast<std::uint32_t>(xy[k]);
+        for(unsigned k=0;k<4;++k)out[6+k]=job.state[k];
+        out[10]=job.state[4];out[11]=job.state[5];out[12]=job.state[6];
+        out[13]=static_cast<std::uint32_t>(std::clamp(job.attributes[7],0.0,65535.0));
+        put64(14,inverse);
+        for(unsigned k=0;k<3;++k){
+            put64(16+k*2,z[k]);
+            for(unsigned c=0;c<4;++c)out[22+k*4+c]=static_cast<std::uint32_t>(color[k][c]);
+            put64(34+k*2,u[k]);put64(40+k*2,v[k]);out[46+k]=static_cast<std::uint32_t>(p[k]);
+        }
+        out[49]=0;
+    }
+    template<bool Perspective,bool Textured>
+    void encode_flat_jobs(const std::vector<NativeGpuRasterTriangle>& jobs,FlatGeometry& geo)const{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        geo.encoded.resize(jobs.size()*kFixedJobWords);
+        auto* out=geo.encoded.data();
+        for(std::size_t n=0;n<jobs.size();++n){
+            const auto& job=jobs[n];
+            if constexpr(Textured){
+                const auto& a=job.attributes;
+                const auto mag=[](double x){return std::bit_cast<std::uint64_t>(x)&0x7FFFFFFFFFFFFFFFull;};
+                const auto maxmag=std::max(std::max(std::max(mag(a[4]),mag(a[5])),std::max(mag(a[12]),mag(a[13]))),std::max(mag(a[20]),mag(a[21])));
+                if(maxmag>std::bit_cast<std::uint64_t>(1000000.0)){geo.encoded.clear();return;}
+            }
+            encode_fixed_job<Perspective>(out+n*kFixedJobWords,job);
+        }
+    }
+    // Complete geometry validation/clipping before any framebuffer mutation.
+    void build_flat_indexed(const GeState& state,std::vector<GeometryVertex>& vertices,bool through,unsigned kind,unsigned count,FlatGeometry& geo)const{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        using Vertex=GeometryVertex;
+        const auto& r=state.registers;
+        auto& indexed=geo.indexed;const bool flat_shading=!(r[0x50]&1u);
+        const unsigned triangles=kind==3?count/3:count-2;
+        auto& projected_status=geo.projected;const bool cache=!through && projection_cache_enabled_;
+        if(cache)projected_status.assign(count,0);
+        const NativeGeometry::Viewport viewport(state);
+        indexed.resize(std::size_t(triangles)*(through?1u:2u));std::size_t indexed_count=0;
+        try{
+        if(through){
+            for(unsigned n=0;n<triangles;++n){
+                unsigned ia=kind==3?n*3u:kind==5?0u:n,ib=kind==3?n*3u+1u:n+1u,ic=kind==3?n*3u+2u:n+2u;
+                const unsigned color=flat_shading?ic:FlatGeometry::kOwnColors;
+                if(kind==4 && (n&1u))std::swap(ia,ib);
+                indexed[indexed_count++]={ia,ib,ic,color};
+            }
+        }else{
+            // A strip/fan reuses vertices across triangles. Cache viewport state
+            // and per-vertex clip classification, retaining exact operation order.
+            for(unsigned n=0;n<triangles;++n){
+                unsigned ia=kind==3?n*3u:kind==5?0u:n,ib=kind==3?n*3u+1u:n+1u,ic=kind==3?n*3u+2u:n+2u;
+                const unsigned color=flat_shading?ic:FlatGeometry::kOwnColors;
+                if(cache){
+                    auto& sa=projected_status[ia];if(!(sa&4u)){const auto& c=vertices[ia].clip;sa|=4u|(NativeGeometry::finite(c)?0u:8u)|((c[3]>0 && c[2]>=-c[3])?16u:0u)|((c[2]>c[3])?32u:0u);}
+                    auto& sb=projected_status[ib];if(!(sb&4u)){const auto& c=vertices[ib].clip;sb|=4u|(NativeGeometry::finite(c)?0u:8u)|((c[3]>0 && c[2]>=-c[3])?16u:0u)|((c[2]>c[3])?32u:0u);}
+                    auto& sc=projected_status[ic];if(!(sc&4u)){const auto& c=vertices[ic].clip;sc|=4u|(NativeGeometry::finite(c)?0u:8u)|((c[3]>0 && c[2]>=-c[3])?16u:0u)|((c[2]>c[3])?32u:0u);}
+                    if((sa|sb|sc)&8u){++geo.nonfinite;continue;}
+                }else if(!(NativeGeometry::finite(vertices[ia].clip) && NativeGeometry::finite(vertices[ib].clip) && NativeGeometry::finite(vertices[ic].clip))){++geo.nonfinite;continue;}
+                if(kind==4 && (n&1u))std::swap(ia,ib);
+                if(cache){
+                    const unsigned common=projected_status[ia]&projected_status[ib]&projected_status[ic];
+                    if(common&16u){
+                        if(common&32u)continue;
+                        auto& sa=projected_status[ia];if(!(sa&3u)){++geo.projections;sa|=viewport.project(vertices[ia])?1u:2u;}
+                        auto& sb=projected_status[ib];if(!(sb&3u)){++geo.projections;sb|=viewport.project(vertices[ib])?1u:2u;}
+                        auto& sc=projected_status[ic];if(!(sc&3u)){++geo.projections;sc|=viewport.project(vertices[ic])?1u:2u;}
+                        if((sa&sb&sc&3u)==1u)indexed[indexed_count++]={ia,ib,ic,color};
+                        continue;
+                    }
+                }else{
+                    const auto in_front=[](const Vertex& v){return v.clip[3]>0 && v.clip[2]>=-v.clip[3];};
+                    const auto beyond=[](const Vertex& v){return v.clip[2]>v.clip[3];};
+                    if(projection_cache_enabled_ && in_front(vertices[ia]) && in_front(vertices[ib]) && in_front(vertices[ic])){
+                        if(beyond(vertices[ia]) && beyond(vertices[ib]) && beyond(vertices[ic]))continue;
+                        bool inside=true;
+                        auto project_one=[&](unsigned idx){auto& s=projected_status[idx];if(!(s&3u)){++geo.projections;s|=viewport.project(vertices[idx])?1u:2u;}return (s&3u)==1u;};
+                        inside=project_one(ia);inside=project_one(ib) && inside;inside=project_one(ic) && inside;
+                        if(inside)indexed[indexed_count++]={ia,ib,ic,color};
+                        continue;
+                    }
+                }
+                auto polygon=NativeGeometry::clip_triangle(state,vertices[ia],vertices[ib],vertices[ic]);
+                if(flat_shading){const auto flat_color=vertices[ic].color;for(auto& v:polygon)v.color=flat_color;}
+                bool inside=true;
+                for(auto& vertex:polygon){++geo.projections;inside=viewport.project(vertex) && inside;}
+                if(!inside || polygon.size()<3)continue;
+                const auto first=static_cast<unsigned>(vertices.size());vertices.insert(vertices.end(),polygon.begin(),polygon.end());
+                for(unsigned i=1;i+1<polygon.size();++i)indexed[indexed_count++]={first,first+i,first+i+1,FlatGeometry::kOwnColors};
+            }
+        }
+        }catch(...){if(cache)for(auto& status:projected_status)status&=3u;indexed.resize(indexed_count);throw;}
+        indexed.resize(indexed_count);
+        if(cache)for(auto& status:projected_status)status&=3u;
+    }
+    // Kept out of build_flat_geometry so the job loop gets its own inlining
+    // budget for the vector and fixed-job helpers.
+    void build_flat_jobs(const GeState& state,const std::vector<GeometryVertex>& vertices,const std::vector<FlatGeometry::Indexed>& indexed,bool through,bool textured,FlatGeometry& geo)const{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        using Vertex=GeometryVertex;
+        const auto& r=state.registers;
+        const int left=std::max(r[0xD4]&1023u,r[0x15]&1023u),top=std::max((r[0xD4]>>10u)&1023u,(r[0x15]>>10u)&1023u);
+        const int right=std::min(r[0xD5]&1023u,r[0x16]&1023u)+1,bottom=std::min((r[0xD5]>>10u)&1023u,(r[0x16]>>10u)&1023u)+1;
+        const auto edge=[](const Vertex& a,const Vertex& b,int x,int y){return static_cast<std::int64_t>(b.x-a.x)*(y-a.y)-static_cast<std::int64_t>(b.y-a.y)*(x-a.x);};
+        const auto inclusive=[](const Vertex& a,const Vertex& b){return b.y<a.y || (b.y==a.y && b.x>a.x);};
+        auto& jobs=geo.jobs;jobs.reserve(indexed.size());
+        int x0=right,y0=bottom,x1=left,y1=top;
+        const bool cull=r[0x1D]&1u,cull_positive=(r[0x9B]&1u)!=0;
+        const bool minified=r[0xC6]&1u,magnified=r[0xC6]&0x100u,filter_changes=minified!=magnified;
+        for(const auto& triangle:indexed){
+            const Vertex* v[3]={&vertices[triangle.a],&vertices[triangle.b],&vertices[triangle.c]};
+            auto area=edge(*v[0],*v[1],v[2]->x,v[2]->y);if(!area)continue;
+            if(cull && ((area>0)!=cull_positive))continue;
+            if(area<0){std::swap(v[1],v[2]);area=-area;}
+            const auto& a=*v[0];const auto& b=*v[1];const auto& c=*v[2];
+            // Rounding outwards to whole pixels; coordinates have 4 fractional bits.
+            const int min_x=std::min(a.x,std::min(b.x,c.x)),max_x=std::max(a.x,std::max(b.x,c.x));
+            const int min_y=std::min(a.y,std::min(b.y,c.y)),max_y=std::max(a.y,std::max(b.y,c.y));
+            const int pl=std::max(left,min_x>>4),pr=std::min(right,(max_x+15)>>4);
+            const int pt=std::max(top,min_y>>4),pb=std::min(bottom,(max_y+15)>>4);
+            if(pl>=pr || pt>=pb)continue;
+            const bool flat=triangle.color!=FlatGeometry::kOwnColors;
+            const bool constant_color=flat || (a.color==b.color && b.color==c.color),constant_depth=a.z==b.z && b.z==c.z;
+            const auto& color0=flat?vertices[triangle.color].color:v[0]->color;
+            std::uint32_t flat_color=0;for(unsigned k=0;k<4;++k)flat_color|=static_cast<unsigned>(color0[k])<<(k*8u);
+            bool linear=false;
+            if(textured){
+                linear=minified;
+                if(filter_changes){
+                    const double determinant=area/16.0;
+                    const auto dx=[&](double au,double bu,double cu){return ((bu-au)*(c.y-a.y)-(cu-au)*(b.y-a.y))/determinant;};
+                    const auto dy=[&](double au,double bu,double cu){return ((b.x-a.x)*(cu-au)-(c.x-a.x)*(bu-au))/determinant;};
+                    const auto scale=std::max(std::max(std::abs(dx(a.u,b.u,c.u)),std::abs(dy(a.u,b.u,c.u))),std::max(std::abs(dx(a.v,b.v,c.v)),std::abs(dy(a.v,b.v,c.v))));
+                    linear=scale>1.0?minified:magnified;
+                }
+            }
+            const bool include_a=inclusive(a,b),include_b=inclusive(b,c),include_c=inclusive(c,a);
+            auto& job=jobs.emplace_back();job.xy={a.x,a.y,b.x,b.y,c.x,c.y};
+            if(flat){
+                for(unsigned n=0;n<3;++n){const auto& src=*v[n];std::memcpy(job.attributes.data()+n*8,color0.data(),4*sizeof(double));job.attributes[n*8+4]=src.u;job.attributes[n*8+5]=src.v;job.attributes[n*8+6]=src.q;job.attributes[n*8+7]=src.z;}
+            }else{
+                for(unsigned n=0;n<3;++n){const auto& src=*v[n];std::memcpy(job.attributes.data()+n*8,&src.color[0],8*sizeof(double));}
+            }
+            const unsigned flags=unsigned(linear)|(unsigned(constant_color)<<1)|(unsigned(constant_depth)<<2)|(unsigned(include_a)<<3)|(unsigned(include_b)<<4)|(unsigned(include_c)<<5);
+            const bool narrow=pr<=512 && pb<=512 && min_x>=-8192 && min_y>=-8192 && max_x<=8191 && max_y<=8191;
+            job.state={unsigned(pl),unsigned(pt),unsigned(pr),unsigned(pb),flags,flat_color,unsigned(narrow),0};
+            x0=std::min(x0,pl);y0=std::min(y0,pt);x1=std::max(x1,pr);y1=std::max(y1,pb);
+        }
+        geo.x0=x0;geo.y0=y0;geo.x1=x1;geo.y1=y1;geo.jobs_ready=true;
+        if(gpu_raster_ && !gpu_raster_->wants_encoded_jobs())return;
+        // Jobs are constructed normalized and finite here; only textured UV
+        // limits can reject one, matching validate_raster_job's checked case.
+        if(!textured)encode_flat_jobs<false,false>(jobs,geo);
+        else if(through)encode_flat_jobs<false,true>(jobs,geo);
+        else encode_flat_jobs<true,true>(jobs,geo);
+    }
     // `snapshot`: the draw's vertex bytes copied when it was queued (asynchronous
     // mode), so builders never read guest memory that original code may change.
     void build_flat_geometry(const GeState& state,unsigned kind,unsigned count,bool gpu_jobs,FlatGeometry& geo,const std::vector<std::uint8_t>* snapshot=nullptr)const{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         geo.reset();
         const auto& r=state.registers;
         const auto type=r[0x12]&0xFFFFFFu;
@@ -901,129 +1191,148 @@ private:
         if(!memory_.contains(state.vertex_address,static_cast<std::size_t>(count)*vertex_stride))throw std::runtime_error("GE triangle vertices outside mapped memory");
         if(snapshot && snapshot->size()<static_cast<std::size_t>(count)*vertex_stride)throw std::logic_error("Queued vertex snapshot is too short");
         std::optional<NativeMemoryView> vertex_data;if(!snapshot)vertex_data.emplace(memory_,state.vertex_address,static_cast<std::size_t>(count)*vertex_stride,false,!direct_vertex_reads_enabled_);
-        const auto* bytes_in=snapshot?snapshot->data():nullptr;
-        const auto vertex8=[&](unsigned address)->std::uint8_t{const auto o=address-state.vertex_address;return bytes_in?bytes_in[o]:vertex_data->load8(o);};
-        const auto vertex16=[&](unsigned address)->std::uint16_t{const auto o=address-state.vertex_address;if(!bytes_in)return vertex_data->load16(o);std::uint16_t v;std::memcpy(&v,bytes_in+o,2);return v;};
-        const auto vertex32=[&](unsigned address)->std::uint32_t{const auto o=address-state.vertex_address;if(!bytes_in)return vertex_data->load32(o);std::uint32_t v;std::memcpy(&v,bytes_in+o,4);return v;};
+        const std::uint8_t* raw=snapshot?snapshot->data():vertex_data->data();
         bool bounded_through_uv=true;
         using Vertex=GeometryVertex;auto& vertices=geo.vertices;vertices.clear();vertices.reserve(count);
         std::optional<NativeGeometry::DrawTransform> matrices;if(!through)matrices.emplace(state,weight_count);
         const double u_scale=GeState::float24(r[0x48]),u_offset=GeState::float24(r[0x4A]),v_scale=GeState::float24(r[0x49]),v_offset=GeState::float24(r[0x4B]);
-        for(unsigned n=0;n<count;++n){
-            const auto address=state.vertex_address+n*vertex_stride;
-            auto color=color_type==7?vertex32(address+color_offset):color_type?NativeTexture::decode_color(vertex16(address+color_offset),color_type-4u):(r[0x55]&0xFFFFFFu)|((r[0x58]&255u)<<24u);
-            if(lighting){
-                const auto material=color_type && (r[0x53]&1u)?color:(r[0x55]&0xFFFFFFu)|((r[0x58]&255u)<<24u);
-                const auto ambient=(r[0x5C]&0xFFFFFFu)|((r[0x5D]&255u)<<24u);color=0;
-                for(unsigned shift:{0u,8u,16u,24u}){
-                    const unsigned product=((((material>>shift)&255u)*2u+1u)*(((ambient>>shift)&255u)*2u+1u))>>10u;
-                    const unsigned emission=shift==24?0u:(r[0x54]>>shift)&255u;
-                    color|=std::min(product+emission,255u)<<shift;
-                }
-            }
-            Vertex& vertex=vertices.emplace_back();for(unsigned i=0;i<4;++i)vertex.color[i]=(color>>(i*8u))&255u;
-            if(through){vertex.x=static_cast<std::int16_t>(vertex16(address+position_offset))*16;vertex.y=static_cast<std::int16_t>(vertex16(address+position_offset+2u))*16;vertex.z=vertex16(address+position_offset+4u);}
-            else {
-                std::array<double,4> position{};for(unsigned i=0;i<3;++i)position[i]=std::bit_cast<float>(vertex32(address+position_offset+i*4u));
-                if(weight_count){std::array<double,8> weights{};for(unsigned n=0;n<weight_count;++n)weights[n]=weight_type==1?vertex8(address+n)/128.0:weight_type==2?vertex16(address+n*2u)/32768.0:std::bit_cast<float>(vertex32(address+n*4u));position=matrices->skin(position,std::span(weights).first(weight_count));}
-                vertex.clip=matrices->transform(position);
-            }
-            if(uv_type==1){vertex.u=vertex8(address+uv_offset);vertex.v=vertex8(address+uv_offset+1u);}
-            if(uv_type==2){vertex.u=vertex16(address+uv_offset);vertex.v=vertex16(address+uv_offset+2u);}
-            if(uv_type==3){vertex.u=std::bit_cast<float>(vertex32(address+uv_offset));vertex.v=std::bit_cast<float>(vertex32(address+uv_offset+4u));}
-            if(!through){
-                if(uv_type==1){vertex.u/=128.0;vertex.v/=128.0;}else if(uv_type==2){vertex.u/=32768.0;vertex.v/=32768.0;}
-                vertex.u=(vertex.u*u_scale+u_offset)*(1u<<(r[0xB8]&15u));
-                vertex.v=(vertex.v*v_scale+v_offset)*(1u<<((r[0xB8]>>8u)&15u));
-            }
-            if(!std::isfinite(vertex.u) || !std::isfinite(vertex.v))throw std::runtime_error("Nonfinite GE texture coordinate");
-            if(through)bounded_through_uv=bounded_through_uv && std::abs(vertex.u)<100000.0 && std::abs(vertex.v)<100000.0;
+        const double u_mult=static_cast<double>(1u<<(r[0xB8]&15u)),v_mult=static_cast<double>(1u<<((r[0xB8]>>8u)&15u));
+        const unsigned constant_color=(r[0x55]&0xFFFFFFu)|((r[0x58]&255u)<<24u);
+        // Lighting is ambient-only: the per-channel products depend solely on
+        // the material, so keep the ambient/emission factors out of the loop.
+        unsigned ambient_factor[4]{},emission[4]{};
+        const bool lit_vertex=lighting && color_type && (r[0x53]&1u);
+        if(lighting){
+            const unsigned ambient=(r[0x5C]&0xFFFFFFu)|((r[0x5D]&255u)<<24u);
+            for(unsigned k=0;k<4;++k){ambient_factor[k]=(((ambient>>(k*8u))&255u)*2u+1u);emission[k]=k==3?0u:(r[0x54]>>(k*8u))&255u;}
         }
-        // Complete geometry validation/clipping before any framebuffer mutation.
-        auto& indexed=geo.indexed;const bool flat_shading=!(r[0x50]&1u);
-        const unsigned triangles=kind==3?count/3:count-2;
-        auto& projected_status=geo.projected;if(!through && projection_cache_enabled_)projected_status.assign(count,0);
-        const auto project_original=[&](unsigned index){
-            auto& status=projected_status[index];
-            if(!status){++geo.projections;status=NativeGeometry::project(state,vertices[index])?1u:2u;}
-            return status==1u;
+        const auto lit=[&](unsigned material){
+            unsigned out=0;
+            for(unsigned k=0;k<4;++k){const unsigned product=(((material>>(k*8u))&255u)*2u+1u)*ambient_factor[k]>>10u;out|=std::min(product+emission[k],255u)<<(k*8u);}
+            return out;
         };
-        indexed.reserve(triangles*(through?1u:2u));
-        for(unsigned n=0;n<triangles;++n){
-            unsigned ia=kind==3?n*3u:kind==5?0u:n,ib=kind==3?n*3u+1u:n+1u,ic=kind==3?n*3u+2u:n+2u;
-            const unsigned color=flat_shading?ic:FlatGeometry::kOwnColors;
-            if(!through && !(NativeGeometry::finite(vertices[ia].clip) && NativeGeometry::finite(vertices[ib].clip) && NativeGeometry::finite(vertices[ic].clip))){++geo.nonfinite;continue;}
-            if(kind==4 && (n&1u))std::swap(ia,ib);
-            if(through){indexed.push_back({ia,ib,ic,color});continue;}
-            // A strip/fan reuses vertices across triangles. Cache only their
-            // viewport conversion for this draw, retaining the exact operation
-            // order and provoking color. Near/eye crossings use full clipping.
-            const auto in_front=[](const Vertex& v){return v.clip[3]>0 && v.clip[2]>=-v.clip[3];};
-            const auto beyond=[](const Vertex& v){return v.clip[2]>v.clip[3];};
-            if(projection_cache_enabled_ && in_front(vertices[ia]) && in_front(vertices[ib]) && in_front(vertices[ic])){
-                if(beyond(vertices[ia]) && beyond(vertices[ib]) && beyond(vertices[ic]))continue;
-                bool inside=project_original(ia);inside=project_original(ib) && inside;inside=project_original(ic) && inside;
-                if(inside)indexed.push_back({ia,ib,ic,color});continue;
+        unsigned color_mode=0,const_color=constant_color;
+        if(lighting){
+            if(lit_vertex)color_mode=color_type==7?4:color_type==4?1:color_type==5?2:3;
+            else const_color=lit(constant_color);
+        }else if(color_type)color_mode=color_type==7?4:color_type==4?1:color_type==5?2:3;
+        const std::array<double,4> const_color_d{double(const_color&255u),double((const_color>>8u)&255u),double((const_color>>16u)&255u),double(const_color>>24u)};
+        if(raw){
+            auto fetch=[&]<bool ThroughMode,unsigned ColorMode,unsigned UvMode>(){
+                // Copy per-draw invariants into locals so the loop does not reload
+                // captured references through memory after every vector write.
+                const unsigned base_address=state.vertex_address,stride=vertex_stride,count_local=count;
+                const unsigned col_offset=color_offset,pos_offset=position_offset,uv_off=uv_offset;
+                const unsigned wc=weight_count,wt=weight_type;
+                const double us=u_scale,uo=u_offset,vs=v_scale,vo=v_offset,um=u_mult,vm=v_mult;
+                const bool lv=lit_vertex;
+                const unsigned af[4]{ambient_factor[0],ambient_factor[1],ambient_factor[2],ambient_factor[3]};
+                const unsigned em[4]{emission[0],emission[1],emission[2],emission[3]};
+                const std::uint8_t* rp=raw;
+                const NativeGeometry::DrawTransform* xf=matrices?&*matrices:nullptr;
+                auto& out=vertices;
+                for(unsigned n=0;n<count_local;++n){
+                    const auto address=base_address+n*stride;
+                    const auto o=static_cast<std::size_t>(address-base_address);
+                    Vertex& vertex=out.emplace_back();
+                    if constexpr(ColorMode==0)vertex.color=const_color_d;
+                    else {
+                        const unsigned raw_color=ColorMode==4?read32(rp,o+col_offset):NativeTexture::decode_color(read16(rp,o+col_offset),ColorMode-1u);
+                        unsigned color=raw_color;
+                        if(lv){
+                            unsigned lit=0;
+                            for(unsigned k=0;k<4;++k){const unsigned product=(((raw_color>>(k*8u))&255u)*2u+1u)*af[k]>>10u;lit|=std::min(product+em[k],255u)<<(k*8u);}
+                            color=lit;
+                        }
+                        for(unsigned i=0;i<4;++i)vertex.color[i]=(color>>(i*8u))&255u;
+                    }
+                    if constexpr(ThroughMode){
+                        vertex.x=static_cast<std::int16_t>(read16(rp,o+pos_offset))*16;
+                        vertex.y=static_cast<std::int16_t>(read16(rp,o+pos_offset+2u))*16;
+                        vertex.z=read16(rp,o+pos_offset+4u);
+                    }else{
+                        std::array<double,4> position{std::bit_cast<float>(read32(rp,o+pos_offset)),std::bit_cast<float>(read32(rp,o+pos_offset+4u)),std::bit_cast<float>(read32(rp,o+pos_offset+8u)),0.0};
+                        if(wc){
+                            std::array<double,8> weights;
+                            if(wt==1)for(unsigned k=0;k<wc;++k)weights[k]=read8(rp,o+k)/128.0;
+                            else if(wt==2)for(unsigned k=0;k<wc;++k)weights[k]=read16(rp,o+k*2u)/32768.0;
+                            else for(unsigned k=0;k<wc;++k)weights[k]=std::bit_cast<float>(read32(rp,o+k*4u));
+                            const auto weight_span=std::span(weights).first(wc);
+                            position=wt==3?xf->skin(position,weight_span):xf->skin_finite(position,weight_span);
+                        }
+                        vertex.clip=xf->transform(position);
+                    }
+                    double u=0.0,v=0.0;
+                    if constexpr(UvMode==1){u=read8(rp,o+uv_off);v=read8(rp,o+uv_off+1u);}
+                    else if constexpr(UvMode==2){u=read16(rp,o+uv_off);v=read16(rp,o+uv_off+2u);}
+                    else if constexpr(UvMode==3){u=std::bit_cast<float>(read32(rp,o+uv_off));v=std::bit_cast<float>(read32(rp,o+uv_off+4u));}
+                    if constexpr(!ThroughMode){
+                        if constexpr(UvMode==1){u/=128.0;v/=128.0;}
+                        else if constexpr(UvMode==2){u/=32768.0;v/=32768.0;}
+                        u=(u*us+uo)*um;v=(v*vs+vo)*vm;
+                    }
+                    vertex.u=u;vertex.v=v;
+                    if(!std::isfinite(u) || !std::isfinite(v))throw std::runtime_error("Nonfinite GE texture coordinate");
+                    if constexpr(ThroughMode)bounded_through_uv=bounded_through_uv && std::abs(u)<100000.0 && std::abs(v)<100000.0;
+                }
+            };
+            const auto with_uv=[&]<bool ThroughMode,unsigned ColorMode>(){
+                switch(uv_type){case 0:fetch.template operator()<ThroughMode,ColorMode,0>();break;case 1:fetch.template operator()<ThroughMode,ColorMode,1>();break;case 2:fetch.template operator()<ThroughMode,ColorMode,2>();break;default:fetch.template operator()<ThroughMode,ColorMode,3>();break;}
+            };
+            const auto with_color=[&]<bool ThroughMode>(){
+                switch(color_mode){case 0:with_uv.template operator()<ThroughMode,0>();break;case 1:with_uv.template operator()<ThroughMode,1>();break;case 2:with_uv.template operator()<ThroughMode,2>();break;case 3:with_uv.template operator()<ThroughMode,3>();break;default:with_uv.template operator()<ThroughMode,4>();break;}
+            };
+            if(through)with_color.template operator()<true>();else with_color.template operator()<false>();
+        }else{
+            // Checked NativeMemoryView fallback (diagnostic direct_vertex_reads=false).
+            const auto checked8=[&](std::size_t o){return vertex_data->load8(o);};
+            const auto checked16=[&](std::size_t o){return vertex_data->load16(o);};
+            const auto checked32=[&](std::size_t o){return vertex_data->load32(o);};
+            for(unsigned n=0;n<count;++n){
+                const auto address=state.vertex_address+n*vertex_stride;
+                const auto o=static_cast<std::size_t>(address-state.vertex_address);
+                Vertex& vertex=vertices.emplace_back();
+                if(color_mode==0)vertex.color=const_color_d;
+                else{
+                    const unsigned raw_color=color_mode==4?checked32(o+color_offset):NativeTexture::decode_color(checked16(o+color_offset),color_mode-1u);
+                    const unsigned color=lit_vertex?lit(raw_color):raw_color;
+                    for(unsigned i=0;i<4;++i)vertex.color[i]=(color>>(i*8u))&255u;
+                }
+                if(through){
+                    vertex.x=static_cast<std::int16_t>(checked16(o+position_offset))*16;
+                    vertex.y=static_cast<std::int16_t>(checked16(o+position_offset+2u))*16;
+                    vertex.z=checked16(o+position_offset+4u);
+                }else{
+                    std::array<double,4> position{std::bit_cast<float>(checked32(o+position_offset)),std::bit_cast<float>(checked32(o+position_offset+4u)),std::bit_cast<float>(checked32(o+position_offset+8u)),0.0};
+                    if(weight_count){
+                        std::array<double,8> weights;
+                        if(weight_type==1)for(unsigned k=0;k<weight_count;++k)weights[k]=checked8(o+k)/128.0;
+                        else if(weight_type==2)for(unsigned k=0;k<weight_count;++k)weights[k]=checked16(o+k*2u)/32768.0;
+                        else for(unsigned k=0;k<weight_count;++k)weights[k]=std::bit_cast<float>(checked32(o+k*4u));
+                        const auto weight_span=std::span(weights).first(weight_count);
+                        position=weight_type==3?matrices->skin(position,weight_span):matrices->skin_finite(position,weight_span);
+                    }
+                    vertex.clip=matrices->transform(position);
+                }
+                double u=0.0,v=0.0;
+                if(uv_type==1){u=checked8(o+uv_offset);v=checked8(o+uv_offset+1u);}
+                else if(uv_type==2){u=checked16(o+uv_offset);v=checked16(o+uv_offset+2u);}
+                else if(uv_type==3){u=std::bit_cast<float>(checked32(o+uv_offset));v=std::bit_cast<float>(checked32(o+uv_offset+4u));}
+                if(!through){
+                    if(uv_type==1){u/=128.0;v/=128.0;}else if(uv_type==2){u/=32768.0;v/=32768.0;}
+                    u=(u*u_scale+u_offset)*u_mult;v=(v*v_scale+v_offset)*v_mult;
+                }
+                vertex.u=u;vertex.v=v;
+                if(!std::isfinite(u) || !std::isfinite(v))throw std::runtime_error("Nonfinite GE texture coordinate");
+                if(through)bounded_through_uv=bounded_through_uv && std::abs(u)<100000.0 && std::abs(v)<100000.0;
             }
-            auto a=vertices[ia],b=vertices[ib],c=vertices[ic];
-            if(flat_shading)a.color=b.color=c.color;
-            auto polygon=NativeGeometry::clip_triangle(state,a,b,c);bool inside=true;
-            for(auto& vertex:polygon){++geo.projections;inside=NativeGeometry::project(state,vertex) && inside;}
-            if(!inside || polygon.size()<3)continue;
-            const auto first=static_cast<unsigned>(vertices.size());vertices.insert(vertices.end(),polygon.begin(),polygon.end());
-            for(unsigned i=1;i+1<polygon.size();++i)indexed.push_back({first,first+i,first+i+1,FlatGeometry::kOwnColors});
         }
+        build_flat_indexed(state,vertices,through,kind,count,geo);
         geo.vertex_stride=vertex_stride;geo.bounded_through_uv=bounded_through_uv;geo.ok=true;
         if(!gpu_jobs){geo.expand();return;}
         // GPU jobs: the same triangle setup as the CPU path's prepare_triangle,
         // without its fixed-point form (the backend derives it from each job).
-        const int left=std::max(r[0xD4]&1023u,r[0x15]&1023u),top=std::max((r[0xD4]>>10u)&1023u,(r[0x15]>>10u)&1023u);
-        const int right=std::min(r[0xD5]&1023u,r[0x16]&1023u)+1,bottom=std::min((r[0xD5]>>10u)&1023u,(r[0x16]>>10u)&1023u)+1;
-        const auto edge=[](const Vertex& a,const Vertex& b,int x,int y){return static_cast<std::int64_t>(b.x-a.x)*(y-a.y)-static_cast<std::int64_t>(b.y-a.y)*(x-a.x);};
-        const auto inclusive=[](const Vertex& a,const Vertex& b){return b.y<a.y || (b.y==a.y && b.x>a.x);};
-        auto& jobs=geo.jobs;jobs.reserve(indexed.size());
-        int x0=right,y0=bottom,x1=left,y1=top;
-        for(const auto& triangle:indexed){
-            const Vertex* v[3]={&vertices[triangle.a],&vertices[triangle.b],&vertices[triangle.c]};
-            auto area=edge(*v[0],*v[1],v[2]->x,v[2]->y);if(!area)continue;
-            if((r[0x1D]&1u) && ((area>0)!=((r[0x9B]&1u)!=0)))continue;
-            if(area<0){std::swap(v[1],v[2]);area=-area;}
-            const auto& a=*v[0];const auto& b=*v[1];const auto& c=*v[2];
-            // Rounding outwards to whole pixels; coordinates have 4 fractional bits.
-            const int pl=std::max(left,std::min({a.x,b.x,c.x})>>4),pr=std::min(right,(std::max({a.x,b.x,c.x})+15)>>4);
-            const int pt=std::max(top,std::min({a.y,b.y,c.y})>>4),pb=std::min(bottom,(std::max({a.y,b.y,c.y})+15)>>4);
-            if(pl>=pr || pt>=pb)continue;
-            const bool flat=triangle.color!=FlatGeometry::kOwnColors;const auto* flat_source=flat?&vertices[triangle.color].color:nullptr;
-            const auto color_of=[&](unsigned n)->const std::array<double,4>&{return flat?*flat_source:v[n]->color;};
-            const bool constant_color=flat || (a.color==b.color && b.color==c.color),constant_depth=a.z==b.z && b.z==c.z;
-            std::uint32_t flat_color=0;for(unsigned n=0;n<4;++n)flat_color|=static_cast<unsigned>(color_of(0)[n])<<(n*8u);
-            bool linear=false;
-            if(textured){
-                const bool minified=r[0xC6]&1u,magnified=r[0xC6]&0x100u;linear=minified;
-                if(minified!=magnified){
-                    const double determinant=area/16.0;
-                    const auto dx=[&](double au,double bu,double cu){return ((bu-au)*(c.y-a.y)-(cu-au)*(b.y-a.y))/determinant;};
-                    const auto dy=[&](double au,double bu,double cu){return ((b.x-a.x)*(cu-au)-(c.x-a.x)*(bu-au))/determinant;};
-                    const auto scale=std::max({std::abs(dx(a.u,b.u,c.u)),std::abs(dy(a.u,b.u,c.u)),std::abs(dx(a.v,b.v,c.v)),std::abs(dy(a.v,b.v,c.v))});
-                    linear=scale>1.0?minified:magnified;
-                }
-            }
-            const bool include_a=inclusive(a,b),include_b=inclusive(b,c),include_c=inclusive(c,a);
-            auto& job=jobs.emplace_back();job.xy={a.x,a.y,b.x,b.y,c.x,c.y};
-            for(unsigned n=0;n<3;++n){const auto& src=*v[n];const auto& color=color_of(n);for(unsigned k=0;k<4;++k)job.attributes[n*8+k]=color[k];job.attributes[n*8+4]=src.u;job.attributes[n*8+5]=src.v;job.attributes[n*8+6]=src.q;job.attributes[n*8+7]=src.z;}
-            const unsigned flags=unsigned(linear)|(unsigned(constant_color)<<1)|(unsigned(constant_depth)<<2)|(unsigned(include_a)<<3)|(unsigned(include_b)<<4)|(unsigned(include_c)<<5);
-            bool narrow=pr<=512 && pb<=512;for(auto value:job.xy)narrow=narrow && value>=-8192 && value<=8191;
-            job.state={unsigned(pl),unsigned(pt),unsigned(pr),unsigned(pb),flags,flat_color,unsigned(narrow),0};
-            x0=std::min(x0,pl);y0=std::min(y0,pt);x1=std::max(x1,pr);y1=std::max(y1,pb);
-        }
-        geo.x0=x0;geo.y0=y0;geo.x1=x1;geo.y1=y1;geo.jobs_ready=true;
-        if(gpu_raster_ && !gpu_raster_->wants_encoded_jobs())return;
-        // Validated and encoded here (worker threads), copied as is by the backend.
-        geo.encoded.resize(jobs.size()*kFixedJobWords);const bool perspective=textured && !through;
-        // A job the backend would reject drops the encoding: the backend then
-        // validates again and reports it, only if this draw takes the GPU path.
-        try{for(std::size_t n=0;n<jobs.size();++n){validate_raster_job(jobs[n],textured,unsigned(x0),unsigned(y0),unsigned(x1),unsigned(y1));write_fixed_job(geo.encoded.data()+n*kFixedJobWords,jobs[n],perspective);}}
-        catch(const std::exception&){geo.encoded.clear();}
+        build_flat_jobs(state,vertices,geo.indexed,through,textured,geo);
         return;
     }
     bool draw_flat_triangles(GeState& state,unsigned kind,unsigned count,FlatGeometry* prebuilt=nullptr){

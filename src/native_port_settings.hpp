@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +25,8 @@ inline std::optional<std::string> read_port_setting(const std::filesystem::path&
 // keys and their order. As in read_port_setting, the first occurrence wins.
 using PortSettings = std::map<std::string,std::string>;
 inline bool write_port_settings(const std::filesystem::path& file,PortSettings changes){
+    // The game, its window and the app save from different threads.
+    static std::mutex writing;const std::lock_guard lock(writing);
     std::vector<std::string> lines;
     std::error_code error;
     {std::ifstream input(file);std::string line;

@@ -12,6 +12,11 @@ evidencias están en [ROADMAP.md](ROADMAP.md); aquí solo se organiza el trabajo
 Una tarea de Cloud se reclama abriendo un PR en borrador con su identificador
 en el título; se cierra actualizando esta tabla en el mismo PR.
 
+## Última versión: 0.8.0
+
+Publicada el 20 de diciembre de 2026. Cambios en las
+[notas](RELEASE_0.8.0.md).
+
 ## P0 — Publicación y seguridad
 
 | ID | Tarea | Quién | Estado |
@@ -75,3 +80,10 @@ en el título; se cierra actualizando esta tabla en el mismo PR.
 | U-4 | Revisión en NVIDIA RTX 5050 | pendiente |
 | U-5 | Sesiones largas jugadas; revisión visual de la interfaz nítida | pendiente |
 | U-6 | Confirmar jugando a mano la 0.7.0 en el Galaxy S24 Ultra: incidencia de Humming Bird de 0.6.0 (no se reproduce en las grabaciones completas de 0.7.0; no darla por cerrada) y revisión manual de la tarjeta «Tension Up!»/«Tension Down», fundidos y esperas a 60/120 FPS. Medido con el binario final en un Galaxy S24 Ultra (4× fija, objetivo 120 FPS, sin resolución adaptable, sin jugar a mano): Sunday Siesta 120,02 FPS y Humming Bird 120,10 FPS de media en pantalla, 15 y 4 fotogramas retrasados de unos 15.000 y máximo 16,6 ms. La actualización desde la 0.6.1 ya se comprobó en un Galaxy S24 Ultra con una copia de la app con otro identificador: conservó partida, ISO importada, ajustes y caché; preparar de nuevo recompiló 5 de 137 unidades en unos 25 s y el juego arrancó; una preparación completa con la 0.6.1 tardó unos 6 min 34 s. Faltan otros móviles, jugar a mano y la preparación desde cero con la 0.7.0 | pendiente |
+
+### Tirón al entrar por primera vez en una canción (Android)
+
+El usuario notó un tirón al empezar *Sweet Bitter Beauty Song* en el S24 Ultra, solo la
+primera vez (20 de diciembre, 0.8.0). Hipótesis sin medir: una canalización de Vulkan que
+no se prepara al arrancar (`ensure_pipeline` en `src/native_vulkan_graphics.hpp`; la lista
+previa no incluye todas las combinaciones de `key()`). Medir con la caché vacía.

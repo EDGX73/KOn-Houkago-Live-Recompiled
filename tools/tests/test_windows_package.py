@@ -19,8 +19,12 @@ class WindowsPackageTest(unittest.TestCase):
         self.package.mkdir()
         (self.package / "config").mkdir()
         (self.package / "manifest.json").write_text(json.dumps({"version": "1", "toolchain": "dev"}))
+        (self.package / "novedades.md").write_text("## English\n\n- Change\n", encoding="utf-8")
         self.launcher = self.package / f"{release.NAME}.exe"
         self.launcher.write_bytes(b"old")
+
+    def test_release_notes_file_is_accepted(self):
+        release.check_output(self.package)
 
     def test_used_installation_is_preserved(self):
         release.check_output(self.package)

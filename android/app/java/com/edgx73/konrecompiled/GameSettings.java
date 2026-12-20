@@ -182,19 +182,19 @@ final class GameSettings {
             String key = item.getKey(), value = item.getValue();
             if (key == null || key.isEmpty() || key.indexOf('=') >= 0
                     || key.indexOf('\n') >= 0 || key.indexOf('\r') >= 0) {
-                throw new IOException("clave de ajuste no válida");
+                throw new IOException(UiText.tr("clave de ajuste no válida", "invalid setting key"));
             }
             if (value == null || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
-                throw new IOException("valor de ajuste no válido");
+                throw new IOException(UiText.tr("valor de ajuste no válido", "invalid setting value"));
             }
             if (LANGUAGE.equals(key) && !hasDisc(root,value)) {
-                throw new IOException("idioma no instalado");
+                throw new IOException(UiText.tr("idioma no instalado", "language not installed"));
             }
         }
         final File target = file(root);
         final File parent = target.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("no se pudo crear config/");
+            throw new IOException(UiText.tr("no se pudo crear config/", "could not create config/"));
         }
         final List<String> lines = new ArrayList<>();
         if (target.isFile()) {

@@ -4,9 +4,19 @@
 #include "native_gpu_raster.hpp"
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 namespace kon {
+#ifdef __ANDROID__
+// What the window presenter needs to draw with this device (Vulkan handles).
+struct NativeVulkanShare {
+    void *instance=nullptr,*physical=nullptr,*device=nullptr,*queue=nullptr,*buffer=nullptr; // buffer: holds the finished images
+    const void* mapped=nullptr;unsigned family=0;void* instance_proc=nullptr;
+    std::mutex* queue_mutex=nullptr; // held by every submission and presentation
+    explicit operator bool()const{return queue_mutex!=nullptr;}
+};
+#endif
 class NativeVulkanClear final : public NativeGpuClear, public NativeGpuTriangles, public NativeGpuRaster {
 public:
     struct Timings {
@@ -50,6 +60,9 @@ public:
     std::uint64_t submissions()const;
     const Timings& timings()const;
     unsigned memory_flags()const;
+#ifdef __ANDROID__
+    NativeVulkanShare share()const; // empty when this device cannot present
+#endif
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

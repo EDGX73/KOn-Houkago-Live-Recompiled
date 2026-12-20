@@ -49,7 +49,8 @@ final class GamePack {
                     File file = next.toFile();
                     boolean valid = name.equals(ELF) ? ELF_SHA256.equals(TuCache.sha256(file))
                             : matchesAbi(file, abi);
-                    if (!valid || !file.setReadOnly()) throw new IOException("Recurso no válido: " + name);
+                    if (!valid || !file.setReadOnly()) throw new IOException(
+                            UiText.tr("Recurso no válido: " + name, "Invalid asset: " + name));
                     changed = true;
                 }
             }
@@ -61,19 +62,22 @@ final class GamePack {
         for (String candidate : candidates) {
             if ("arm64-v8a".equals(candidate) || "x86_64".equals(candidate)) return candidate;
         }
-        throw new IllegalStateException("ABI no soportada: " + String.join(",", candidates));
+        throw new IllegalStateException(UiText.tr("ABI no soportada: " + String.join(",", candidates),
+                "Unsupported ABI: " + String.join(",", candidates)));
     }
 
     static synchronized void installBuilt(File root, File source, String abi, String metadata)
             throws IOException {
-        if (!matchesAbi(source, abi)) throw new IOException("Falta el módulo enlazado para " + abi);
+        if (!matchesAbi(source, abi)) throw new IOException(
+                UiText.tr("Falta el módulo enlazado para " + abi, "Missing linked module for " + abi));
         try (InstallTransaction tx = transaction(root)) {
             Path incoming = tx.staging();
             Path module = incoming.resolve(MODULE);
             Files.createDirectories(module.getParent());
             Files.copy(source.toPath(), module);
             Files.write(incoming.resolve(METADATA), metadata.getBytes(StandardCharsets.UTF_8));
-            if (!module.toFile().setReadOnly()) throw new IOException("No se pudo proteger el módulo.");
+            if (!module.toFile().setReadOnly()) throw new IOException(
+                    UiText.tr("No se pudo proteger el módulo.", "Could not protect the module."));
             tx.commit();
         }
         // A leftover build intermediate may be reused or removed by the next build.
@@ -88,25 +92,32 @@ final class GamePack {
             try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(input))) {
                 int count = 0;
                 for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
-                    if (++count > 32) throw new IOException("Demasiadas entradas en el paquete.");
+                    if (++count > 32) throw new IOException(
+                            UiText.tr("Demasiadas entradas en el paquete.", "Too many entries in the package."));
                     if (entry.isDirectory()) continue;
                     String name = new File(entry.getName()).getName();
                     if ("libkon_game.so".equals(name)) copy(zip, module.toPath(), 128L << 20);
                     else if ("pkon.elf".equals(name)) copy(zip, elf.toPath(), 16L << 20);
-                    else throw new IOException("Archivo inesperado en el paquete de juego.");
+                    else throw new IOException(
+                            UiText.tr("Archivo inesperado en el paquete de juego.",
+                                    "Unexpected file in the game package."));
                 }
             }
             if (!module.isFile() || !elf.isFile()) {
-                throw new IOException("El paquete debe contener libkon_game.so y pkon.elf.");
+                throw new IOException(UiText.tr("El paquete debe contener libkon_game.so y pkon.elf.",
+                        "The package must contain libkon_game.so and pkon.elf."));
             }
             if (module.length() < (1L << 20) || !matchesAbi(module, abi)) {
-                throw new IOException("El módulo de juego no corresponde a " + abi + ".");
+                throw new IOException(UiText.tr("El módulo de juego no corresponde a " + abi + ".",
+                        "The game module does not match " + abi + "."));
             }
             if (!ELF_SHA256.equals(TuCache.sha256(elf))) {
-                throw new IOException("El ejecutable no corresponde a ULJM05709.");
+                throw new IOException(UiText.tr("El ejecutable no corresponde a ULJM05709.",
+                        "The executable does not match ULJM05709."));
             }
             if (!module.setReadOnly() || !elf.setReadOnly()) {
-                throw new IOException("No se pudo proteger el módulo y el ejecutable.");
+                throw new IOException(UiText.tr("No se pudo proteger el módulo y el ejecutable.",
+                        "Could not protect the module and the executable."));
             }
             tx.commit(METADATA);
             return 2;
@@ -126,12 +137,15 @@ final class GamePack {
 
     private static void copy(InputStream input, Path file, long limit) throws IOException {
         Files.createDirectories(file.getParent());
-        if (Files.exists(file)) throw new IOException("Archivo repetido en el paquete de juego.");
+        if (Files.exists(file)) throw new IOException(
+                UiText.tr("Archivo repetido en el paquete de juego.",
+                        "Duplicate file in the game package."));
         try (OutputStream out = Files.newOutputStream(file, StandardOpenOption.CREATE_NEW)) {
             byte[] buffer = new byte[65536];
             for (int n; (n = input.read(buffer)) != -1;) {
                 limit -= n;
-                if (limit < 0) throw new IOException("Entrada del paquete demasiado grande.");
+                if (limit < 0) throw new IOException(
+                        UiText.tr("Entrada del paquete demasiado grande.", "Package entry too large."));
                 out.write(buffer, 0, n);
             }
         }

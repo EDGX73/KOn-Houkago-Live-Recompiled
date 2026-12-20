@@ -10,6 +10,14 @@
 #if defined(KON_HAS_NATIVE_VULKAN) && defined(_WIN32)
 #include "native_vulkan_present.hpp"
 #endif
+#ifdef _WIN32
+#include "native_menu_windows.hpp"
+#include "native_stats_windows.hpp"
+#include "bug_report_windows.hpp"
+#include "session_log.hpp"
+#else
+#include "native_stats.hpp"
+#endif
 #ifdef __ANDROID__
 #include <iostream>
 #endif
@@ -72,6 +80,10 @@ public:
     static std::atomic<int>& fps_size(){static std::atomic<int> value{int(FpsSize::Small)};return value;}
     static std::atomic<int>& fps_style(){static std::atomic<int> value{int(FpsStyle::Clean)};return value;}
     static std::function<void(bool)>& fps_toggled(){static std::function<void(bool)> f;return f;}
+    // In-game menu: where its settings are saved, and the folder with the last failure report.
+    static std::function<void(const std::string&,const std::string&)>& save_setting(){static std::function<void(const std::string&,const std::string&)> f;return f;}
+    static std::filesystem::path& root_folder(){static std::filesystem::path path;return path;}
+    void request_menu(){if(const auto w=window_.load())PostMessageW(w,WM_APP+4,0,0);}
     std::string presenter_name()const{std::lock_guard lock(mutex_);return presenter_name_;}
     // Borderless full screen on the window's monitor (any thread).
     bool fullscreen()const{return fullscreen_.load();}
@@ -170,7 +182,7 @@ private:
         const auto px=[dpi](int v){return MulDiv(v,int(dpi),96);};
         const int width=px(460),height=px(150);
         RECT game{};GetWindowRect(parent,&game);
-        text_box_=CreateWindowExW(WS_EX_TOPMOST|WS_EX_DLGMODALFRAME,L"KonTextInput",L"Teclado de la PSP",WS_POPUP|WS_CAPTION|WS_SYSMENU,
+        text_box_=CreateWindowExW(WS_EX_TOPMOST|WS_EX_DLGMODALFRAME,L"KonTextInput",tr(L"Teclado de la PSP",L"PSP keyboard"),WS_POPUP|WS_CAPTION|WS_SYSMENU,
             (game.left+game.right-width)/2,(game.top+game.bottom-height)/2,width,height,parent,nullptr,instance,this);
         if(!text_box_){std::lock_guard lock(mutex_);text_result_=TextInput{initial,false};return;}
         RECT client{};GetClientRect(text_box_,&client);
@@ -179,11 +191,11 @@ private:
             const auto control=CreateWindowExW(std::wcscmp(type,L"EDIT")==0?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,x,y,w,h,text_box_,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,nullptr);
             SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(text_font_),TRUE);return control;};
         const int margin=px(12),inner=client.right-2*margin;
-        make(L"STATIC",description.empty()?L"Escribe el texto:":description.c_str(),SS_LEFT|SS_NOPREFIX,margin,px(10),inner,px(22),0);
+        make(L"STATIC",description.empty()?tr(L"Escribe el texto:",L"Type the text:"):description.c_str(),SS_LEFT|SS_NOPREFIX,margin,px(10),inner,px(22),0);
         text_edit_=make(L"EDIT",initial.c_str(),ES_AUTOHSCROLL|WS_TABSTOP,margin,px(38),inner,px(28),100);
         if(limit)SendMessageW(text_edit_,EM_SETLIMITTEXT,limit,0);
-        make(L"BUTTON",L"Aceptar (Intro)",BS_DEFPUSHBUTTON|WS_TABSTOP,client.right-margin-px(250),client.bottom-px(42),px(130),px(30),IDOK);
-        make(L"BUTTON",L"Cancelar (Esc)",BS_PUSHBUTTON|WS_TABSTOP,client.right-margin-px(112),client.bottom-px(42),px(112),px(30),IDCANCEL);
+        make(L"BUTTON",tr(L"Aceptar (Intro)",L"Accept (Enter)"),BS_DEFPUSHBUTTON|WS_TABSTOP,client.right-margin-px(250),client.bottom-px(42),px(130),px(30),IDOK);
+        make(L"BUTTON",tr(L"Cancelar (Esc)",L"Cancel (Esc)"),BS_PUSHBUTTON|WS_TABSTOP,client.right-margin-px(112),client.bottom-px(42),px(112),px(30),IDCANCEL);
         const auto previous=SetWindowLongPtrW(text_edit_,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(edit_procedure));SetPropW(text_edit_,L"KonPrevious",reinterpret_cast<HANDLE>(previous));
         EnableWindow(parent,FALSE);ShowWindow(text_box_,SW_SHOW);SetForegroundWindow(text_box_);SetFocus(text_edit_);SendMessageW(text_edit_,EM_SETSEL,0,-1);
     }
@@ -200,7 +212,7 @@ private:
     HWND online_box_=nullptr,online_status_=nullptr,online_edit_=nullptr;HFONT online_font_=nullptr; // presentation thread
     std::wstring online_call(OnlineAction action,const std::wstring& text={}){
         OnlineHandler handler;{std::lock_guard lock(mutex_);handler=online_handler_;}
-        return handler?handler(action,text):std::wstring(L"El modo online no está disponible en esta ejecución.");
+        return handler?handler(action,text):std::wstring(tr(L"El modo online no está disponible en esta ejecución.",L"Online play is not available in this session."));
     }
     void open_online(HWND parent){
         if(online_box_){ShowWindow(online_box_,SW_SHOW);SetForegroundWindow(online_box_);return;}
@@ -210,7 +222,7 @@ private:
         if(const auto get=reinterpret_cast<GetDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow")))dpi=std::max(96u,get(parent));
         const auto px=[dpi](int v){return MulDiv(v,int(dpi),96);};
         const int width=px(560),height=px(430);RECT game{};GetWindowRect(parent,&game);
-        online_box_=CreateWindowExW(WS_EX_TOPMOST|WS_EX_DLGMODALFRAME,L"KonOnline",L"Jugar online (F8) - v" KON_VERSION_WIDE,WS_POPUP|WS_CAPTION|WS_SYSMENU,
+        online_box_=CreateWindowExW(WS_EX_TOPMOST|WS_EX_DLGMODALFRAME,L"KonOnline",tr(L"Jugar online (F8) - v" KON_VERSION_WIDE,L"Online play (F8) - v" KON_VERSION_WIDE),WS_POPUP|WS_CAPTION|WS_SYSMENU,
             (game.left+game.right-width)/2,(game.top+game.bottom-height)/2,width,height,parent,nullptr,instance,this);
         if(!online_box_)return;
         RECT client{};GetClientRect(online_box_,&client);
@@ -219,13 +231,13 @@ private:
             const auto control=CreateWindowExW(std::wcscmp(type,L"EDIT")==0?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,x,y,w,h,online_box_,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,nullptr);
             SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(online_font_),TRUE);return control;};
         const int m=px(12),inner=client.right-2*m;
-        make(L"STATIC",L"Crea una sala y pasa el código a tu amigo; tu amigo lo escribe abajo y pulsa Unirse. Después entrad los dos en つうしん! (Local) dentro del juego: uno crea la banda y el otro se une.",SS_LEFT,m,px(8),inner,px(60),0);
-        make(L"BUTTON",L"Crear sala",BS_PUSHBUTTON|WS_TABSTOP,m,px(74),px(150),px(30),301);
-        make(L"BUTTON",L"Copiar código",BS_PUSHBUTTON|WS_TABSTOP,m+px(160),px(74),px(150),px(30),304);
-        make(L"BUTTON",L"Salir de la sala",BS_PUSHBUTTON|WS_TABSTOP,m+px(320),px(74),inner-px(320),px(30),305);
-        make(L"STATIC",L"Código de la sala de tu amigo:",SS_LEFT,m,px(116),inner,px(22),0);
+        make(L"STATIC",tr(L"Crea una sala y pasa el código a tu amigo; tu amigo lo escribe abajo y pulsa Unirse. Después entrad los dos en つうしん! (Local) dentro del juego: uno crea la banda y el otro se une.",L"Create a room and send the code to your friend, who types it below and presses Join. Then both of you open つうしん! (Local) in the game: one creates the band and the other joins."),SS_LEFT,m,px(8),inner,px(60),0);
+        make(L"BUTTON",tr(L"Crear sala",L"Create room"),BS_PUSHBUTTON|WS_TABSTOP,m,px(74),px(150),px(30),301);
+        make(L"BUTTON",tr(L"Copiar código",L"Copy code"),BS_PUSHBUTTON|WS_TABSTOP,m+px(160),px(74),px(150),px(30),304);
+        make(L"BUTTON",tr(L"Salir de la sala",L"Leave room"),BS_PUSHBUTTON|WS_TABSTOP,m+px(320),px(74),inner-px(320),px(30),305);
+        make(L"STATIC",tr(L"Código de la sala de tu amigo:",L"Your friend's room code:"),SS_LEFT,m,px(116),inner,px(22),0);
         online_edit_=make(L"EDIT",L"",ES_AUTOHSCROLL|ES_UPPERCASE|WS_TABSTOP,m,px(140),inner-px(130),px(28),302);
-        make(L"BUTTON",L"Unirse",BS_DEFPUSHBUTTON|WS_TABSTOP,client.right-m-px(120),px(139),px(120),px(30),303);
+        make(L"BUTTON",tr(L"Unirse",L"Join"),BS_DEFPUSHBUTTON|WS_TABSTOP,client.right-m-px(120),px(139),px(120),px(30),303);
         online_status_=make(L"STATIC",L"",SS_LEFT|SS_NOPREFIX,m,px(182),inner,client.bottom-px(190),306);
         refresh_online();SetTimer(online_box_,1,1000,nullptr);
         ShowWindow(online_box_,SW_SHOW);SetForegroundWindow(online_box_);SetFocus(online_edit_);
@@ -284,9 +296,56 @@ private:
     std::vector<std::uint32_t> incoming_;unsigned incoming_width_=480,incoming_height_=272; // guarded by mutex_
     std::uint64_t incoming_input_us_=0;Latency latency_;Compose incoming_compose_; // guarded by mutex_
     // Owned by the presentation thread only.
-    std::vector<std::uint32_t> pixels_;unsigned width_=480,height_=272;bool show_controls_=false;
+    std::vector<std::uint32_t> pixels_;unsigned width_=480,height_=272;
     std::uint64_t fps_frames_=0;std::chrono::steady_clock::time_point fps_started_=std::chrono::steady_clock::now();
-    wchar_t fps_text_[64]=L"-- FPS";
+    std::wstring fps_text_=L"-- FPS";double fps_shown_=-1.0;WindowsStats stats_;
+    static bool show_stats(){return show_fps().load(std::memory_order_relaxed) || stats_mask().load(std::memory_order_relaxed);}
+    WindowsGameMenu menu_;std::uint32_t menu_pad_=0;std::uint64_t menu_repeat_=0; // presentation thread
+    void refresh_stats_text(){fps_text_=stats_.text(stats_mask().load(),show_fps().load(),fps_shown_);}
+    void open_menu(HWND hwnd){
+        if(menu_.visible() || (hidden() && !std::getenv("KON_TEST_MENU")) || text_box_)return;
+        auto& h=menu_.hooks;
+        h.save=save_setting();h.show_fps=&show_fps();h.position=&fps_position();h.size=&fps_size();h.style=&fps_style();
+        h.fullscreen=[this]{return fullscreen_.load();};h.set_fullscreen=[this,hwnd](bool on){apply_fullscreen(hwnd,on);};
+        h.online=[this,hwnd]{open_online(hwnd);};
+        h.report=[this,hwnd]{show_bug_report(hwnd,root_folder(),presenter_name());};
+        // The game reads video_auto from settings.ini when the menu closes.
+        h.auto_video=nullptr;h.set_auto_video=nullptr;
+        if(GameMenu::instance().auto_available){h.auto_video=[]{return GameMenu::instance().auto_video.load();};
+        h.set_auto_video=[](bool on){GameMenu::instance().auto_video=on;if(!save_setting())return;save_setting()("video_auto",on?"1":"0");
+            if(on){save_setting()("auto_fps","0");save_setting()("auto_scale","0");}};}
+        h.exit=[hwnd]{PostMessageW(hwnd,WM_CLOSE,0,0);};
+        h.changed=[this,hwnd]{refresh_stats_text();InvalidateRect(hwnd,nullptr,FALSE);};
+        menu_pad_=GamepadHub::instance().read().buttons|~0u;menu_repeat_=0;keyboard_.lose_focus();
+        menu_.open();SetTimer(hwnd,2,16,nullptr);
+    }
+    // Controllers are polled while the menu is open: the game may be stopped.
+    void menu_tick(HWND hwnd){
+        const auto now=GetTickCount64();menu_.tick(now);
+        if(!menu_.visible()){KillTimer(hwnd,2);return;}
+        if(!focused())return;
+        const auto pad=GamepadHub::instance().read();
+        std::uint32_t buttons=pad.buttons;
+        using namespace psp_button;
+        if(pad.y<64)buttons|=up;if(pad.y>192)buttons|=down;if(pad.x<64)buttons|=left;if(pad.x>192)buttons|=right;
+        const auto pressed=buttons&~menu_pad_,directions=std::uint32_t(up|down|left|right);
+        const bool repeat=(buttons&directions) && (buttons&directions)==(menu_pad_&directions) && menu_repeat_ && now>=menu_repeat_;
+        if(pressed&directions)menu_repeat_=now+400;else if(repeat)menu_repeat_=now+110;else if(!(buttons&directions))menu_repeat_=0;
+        menu_pad_=buttons;
+        const auto act=pressed|(repeat?buttons&directions:0u);
+        if(act&up)menu_.key(WindowsGameMenu::Up,now);if(act&down)menu_.key(WindowsGameMenu::Down,now);
+        if(act&left)menu_.key(WindowsGameMenu::Left,now);if(act&right)menu_.key(WindowsGameMenu::Right,now);
+        if(pressed&circle)menu_.key(WindowsGameMenu::Accept,now);else if(pressed&cross)menu_.key(WindowsGameMenu::Back,now);
+    }
+    // The picture keeps its shape inside the window, as the presenters draw it.
+    POINT image_point(HWND hwnd,LPARAM l)const{
+        RECT client{};GetClientRect(hwnd,&client);const int x=int(short(LOWORD(l))),y=int(short(HIWORD(l)));
+        const bool gdi=menu_target_.cx==client.right && menu_target_.cy==client.bottom;
+        if(gdi || !menu_target_.cx || !menu_target_.cy)return {x,y};
+        const double scale=std::min(double(client.right)/menu_target_.cx,double(client.bottom)/menu_target_.cy);if(scale<=0)return {-1,-1};
+        return {LONG((x-(client.right-menu_target_.cx*scale)/2)/scale),LONG((y-(client.bottom-menu_target_.cy*scale)/2)/scale)};
+    }
+    SIZE menu_target_{};
     HDC paint_dc_=nullptr;HBITMAP paint_bitmap_=nullptr;HGDIOBJ paint_previous_=nullptr;
     int paint_width_=0,paint_height_=0;
 #ifdef KON_HAS_NATIVE_VULKAN
@@ -309,35 +368,23 @@ private:
         else enlarge_scanout_2x(pixels_.data(),width_,height_,compose_bits_);
         draw_overlay(compose_dc_,width,height,compose_bits_);GdiFlush();
         try{vulkan_->present(compose_bits_,unsigned(width),unsigned(height),true);return true;}
-        catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";return false;}
+        catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());return false;}
     }
 #endif
     // Overlay boxes copied onto an image. The layout scales with the target:
     // the original fixed 372x248 bitmap left 5 px text at 1088p.
     HDC overlay_dc_=nullptr;HBITMAP overlay_bitmap_=nullptr;HGDIOBJ overlay_previous_=nullptr;std::uint32_t* overlay_bits_=nullptr;
-    int overlay_width_=0,overlay_height_=0;HFONT overlay_font_=nullptr;int overlay_font_height_=0;
+    int overlay_width_=0,overlay_height_=0;
     HFONT fps_font_=nullptr;int fps_font_height_=0;
     bool direct_frame_=false; // the last frame went straight to the Vulkan upload memory
     struct OverlayRects{RECT fps{};RECT help{};};
-    static const wchar_t* overlay_line(int index){
-        static const wchar_t* lines[]{L"CONTROLES PSP - F1: mostrar / ocultar",L"Flechas: cruceta   |   Stick: I arriba, K abajo, J izquierda, L derecha",L"S: Triángulo    X: Círculo",L"Z: Cruz         A: Cuadrado",L"Q: L            W: R",L"Enter: START    Retroceso: SELECT",L"Cruz (Z) y Círculo (X): confirmar / volver; lo indica el juego.",L"F11 o Alt+Intro: pantalla completa",L"F8: jugar online (crear sala o unirse con un código)",L"F3: mostrar / ocultar los FPS",L"La ventana debe tener el foco.",L"K-On! Houkago Live!! Recompiled v" KON_VERSION_WIDE};
-        return index>=0 && index<12?lines[index]:L"";
-    }
-    static std::wstring overlay_text(){std::wstring text;for(int i=0;i<12;++i){if(i)text+=L'\n';text+=overlay_line(i);}return text;}
     static double overlay_scale(int width,int height){return std::max(1.0,std::min(width/480.0,height/272.0));}
-    static int overlay_font_px(double scale,int height){return std::max(11,std::min(int(11*scale),int(height/18)));}
     static int fps_font_px(double scale){
         switch(static_cast<FpsSize>(fps_size().load(std::memory_order_relaxed))){
         case FpsSize::Medium: return std::clamp(int(7.0*scale),15,34);
         case FpsSize::Large:  return std::clamp(int(9.5*scale),19,44);
         default:              return std::clamp(int(5.0*scale),12,24);
         }
-    }
-    HFONT overlay_font(int height){
-        if(overlay_font_ && overlay_font_height_==height)return overlay_font_;
-        if(overlay_font_){DeleteObject(overlay_font_);overlay_font_=nullptr;}
-        overlay_font_=CreateFontW(-height,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-        overlay_font_height_=height;return overlay_font_;
     }
     HFONT fps_font(int height){
         if(fps_font_ && fps_font_height_==height)return fps_font_;
@@ -379,8 +426,6 @@ private:
     }
     OverlayRects overlay_layout(HDC dc,int width,int height){
         const double scale=overlay_scale(width,height);
-        const int margin=std::max(4,int(8*scale)),pad=std::max(4,int(8*scale));
-        const int font=overlay_font_px(scale,height);
         const int fps_px=fps_font_px(scale);
         const bool pill=static_cast<FpsStyle>(fps_style().load(std::memory_order_relaxed))==FpsStyle::Pill;
         const int pad_x=pill?std::max(8,fps_px/2):std::max(4,fps_px/4);
@@ -388,7 +433,7 @@ private:
         RECT fps_calc{0,0,0,0};
         const auto fhandle=fps_font(fps_px);
         const auto prev_f=fhandle?SelectObject(dc,fhandle):nullptr;
-        DrawTextW(dc,fps_text_,-1,&fps_calc,DT_CALCRECT|DT_SINGLELINE|DT_NOPREFIX);
+        DrawTextW(dc,fps_text_.c_str(),-1,&fps_calc,DT_CALCRECT|DT_NOPREFIX);
         if(prev_f)SelectObject(dc,prev_f);
         const int fps_w=std::min(width-8,std::max<int>(int(fps_calc.right)+2*pad_x+2,fps_px*4));
         const int fps_h=std::min(height-8,std::max<int>(int(fps_calc.bottom)+2*pad_y+2,fps_px+2*pad_y));
@@ -400,23 +445,14 @@ private:
         if(pos==FpsPosition::BottomLeft || pos==FpsPosition::BottomRight)fy=std::max(4,height-inset-fps_h);
         OverlayRects rects;
         rects.fps={fx,fy,std::min(width,fx+fps_w),std::min(height,fy+fps_h)};
-        const int help_top=(pos==FpsPosition::TopLeft && show_fps().load())?rects.fps.bottom+std::max(4,int(6*scale)):margin;
-        const int panel_w=std::min(width-2*margin,std::max(int(372*scale),width*3/5));
-        RECT calc{0,0,panel_w-2*pad,0};
-        const auto font_handle=overlay_font(font);
-        const auto old_font=font_handle?SelectObject(dc,font_handle):nullptr; // measured with the final font
-        const auto text=overlay_text();
-        DrawTextW(dc,text.c_str(),-1,&calc,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
-        if(old_font)SelectObject(dc,old_font);
-        const int panel_h=std::max(font,int(std::min<long>(height-help_top-margin,calc.bottom+2*pad)));
-        rects.help={margin,help_top,margin+panel_w,help_top+panel_h};
+        if(menu_.visible())rects.help=menu_.layout(width,height);
         return rects;
     }
     OverlayRects draw_overlay(HDC dc,int width,int height,std::uint32_t* bits=nullptr){
         SetBkMode(dc,TRANSPARENT);
-        const double scale=overlay_scale(width,height);const int font=overlay_font_px(scale,height),pad=std::max(4,int(8*scale));
+        const double scale=overlay_scale(width,height);
         const auto rects=overlay_layout(dc,width,height);
-        if(show_fps().load()){
+        if(show_stats()){
             const int fps_px=fps_font_px(scale);
             const bool pill=static_cast<FpsStyle>(fps_style().load(std::memory_order_relaxed))==FpsStyle::Pill;
             if(pill){
@@ -433,27 +469,20 @@ private:
             const auto face=fps_font(fps_px);
             const auto previous=face?SelectObject(dc,face):nullptr;
             RECT text=rects.fps;
+            {const int pad_x=pill?std::max(8,fps_px/2):std::max(4,fps_px/4),pad_y=pill?std::max(4,fps_px/4):std::max(3,fps_px/6);InflateRect(&text,-pad_x,-pad_y);}
+            const bool right=(fps_position().load(std::memory_order_relaxed)&1)!=0;const UINT align=(right?DT_RIGHT:DT_LEFT)|DT_TOP|DT_NOPREFIX;
             if(!pill){
                 SetTextColor(dc,RGB(18,16,28));
                 for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x)if(x||y){
                     RECT shadow=text;OffsetRect(&shadow,x,y);
-                    DrawTextW(dc,fps_text_,-1,&shadow,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+                    DrawTextW(dc,fps_text_.c_str(),-1,&shadow,align);
                 }
             }
             SetTextColor(dc,RGB(255,255,255));
-            DrawTextW(dc,fps_text_,-1,&text,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+            DrawTextW(dc,fps_text_.c_str(),-1,&text,align);
             if(previous)SelectObject(dc,previous);
         }
-        const auto old_font=overlay_font(font)?SelectObject(dc,overlay_font_):nullptr;
-        if(show_controls_){
-            FillRect(dc,&rects.help,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            FrameRect(dc,&rects.help,static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
-            RECT area=rects.help;area.left+=pad;area.top+=pad;area.right-=pad;area.bottom-=pad;
-            SetTextColor(dc,RGB(255,255,255));
-            const auto text=overlay_text();
-            DrawTextW(dc,text.c_str(),-1,&area,DT_LEFT|DT_TOP|DT_WORDBREAK|DT_NOPREFIX);
-        }
-        if(old_font)SelectObject(dc,old_font);
+        if(menu_.visible()){menu_target_={width,height};menu_.draw(dc,width,height);}
         return rects;
     }
     void release_overlay(){
@@ -461,7 +490,6 @@ private:
         if(overlay_bitmap_)DeleteObject(overlay_bitmap_);
         if(overlay_dc_)DeleteDC(overlay_dc_);
         overlay_dc_=nullptr;overlay_bitmap_=nullptr;overlay_previous_=nullptr;overlay_bits_=nullptr;overlay_width_=overlay_height_=0;
-        if(overlay_font_){DeleteObject(overlay_font_);overlay_font_=nullptr;overlay_font_height_=0;}
         if(fps_font_){DeleteObject(fps_font_);fps_font_=nullptr;fps_font_height_=0;}
     }
     struct CleanBackup {
@@ -491,7 +519,7 @@ private:
         if(fresh || int(width)!=overlay_width_ || int(height)!=overlay_height_){clean_fps_.pixels.clear();clean_help_.pixels.clear();}
         clean_help_.restore(image,width);
         clean_fps_.restore(image,width);
-        if(!show_fps().load() && !show_controls_)return;
+        if(!show_stats() && !menu_.visible())return;
         if(int(width)!=overlay_width_ || int(height)!=overlay_height_){
             release_overlay();
             BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=int(width);info.bmiHeader.biHeight=-int(height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
@@ -502,18 +530,18 @@ private:
         }
         if(!overlay_bits_)return;
         // Seed the transparent text/pill with the current scene. Keep separate
-        // clean copies for FPS and F1 help so opposite corners never copy full frames.
+        // clean copies for the statistics and the menu so opposite corners never copy full frames.
         const auto layout=overlay_layout(overlay_dc_,int(width),int(height));
-        if(show_fps().load())clean_fps_.save_and_seed(image,overlay_bits_,width,height,layout.fps);
-        if(show_controls_)clean_help_.save_and_seed(image,overlay_bits_,width,height,layout.help);
+        if(show_stats())clean_fps_.save_and_seed(image,overlay_bits_,width,height,layout.fps);
+        if(menu_.visible())clean_help_.save_and_seed(image,overlay_bits_,width,height,layout.help);
         const auto rects=draw_overlay(overlay_dc_,int(width),int(height),overlay_bits_);GdiFlush();
         const auto copy=[&](const RECT& r){
             const int left=std::max<long>(0,r.left),top=std::max<long>(0,r.top);
             const int right=std::min<long>(long(width),r.right),bottom=std::min<long>(long(height),r.bottom);
             for(int y=top;y<bottom;++y)if(right>left)std::memcpy(image+std::size_t(y)*width+left,overlay_bits_+std::size_t(y)*width+left,std::size_t(right-left)*4u);
         };
-        if(show_fps().load())copy(rects.fps);
-        if(show_controls_)copy(rects.help);
+        if(show_stats())copy(rects.fps);
+        if(menu_.visible())copy(rects.help);
     }
     void run(){
         const auto instance=GetModuleHandleW(nullptr);
@@ -536,7 +564,7 @@ private:
 #ifdef KON_HAS_NATIVE_VULKAN
         if(created && !gdi_only()){
             try{vulkan_=std::make_unique<NativeVulkanPresenter>(created,preferred_adapter());std::lock_guard lock(mutex_);presenter_name_="vulkan:"+vulkan_->adapter()+":"+vulkan_->present_mode();}
-            catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan unavailable: ")+error.what()+")";}
+            catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan unavailable: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_unavailable reason=")+error.what());}
         }
 #endif
         if(created && start_fullscreen())apply_fullscreen(created,true);
@@ -552,10 +580,11 @@ private:
     void update_fps(HWND hwnd){
         const auto now=std::chrono::steady_clock::now();const auto seconds=std::chrono::duration<double>(now-fps_started_).count();
         const auto frames=frames_submitted_.load(std::memory_order_relaxed);const auto fps=(frames-fps_frames_)/seconds;fps_frames_=frames;fps_started_=now;
-        std::swprintf(fps_text_,64,L"%.1f FPS",fps);
+        fps_shown_=fps;if(const auto mask=stats_mask().load())stats_.sample(mask,preferred_adapter());
+        refresh_stats_text();
         // Rendered resolution: the size of the frames being shown (272p original, 272p x N enlarged).
         wchar_t title[200];std::swprintf(title,200,L"K-On! Houkago Live!! Recompiled " KON_VERSION_WIDE L" | FPS: %.1f | %ux%u (%up)",fps,width_,height_,height_);SetWindowTextW(hwnd,title);
-        if(show_fps().load() && !IsIconic(hwnd)){
+        if(show_stats() && !IsIconic(hwnd)){
             InvalidateRect(hwnd,nullptr,FALSE);
         }
     }
@@ -577,22 +606,34 @@ private:
         NativeWindow* self=reinterpret_cast<NativeWindow*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
         if(message==WM_NCCREATE){self=static_cast<NativeWindow*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}
         if(self && (message==WM_CLOSE || message==WM_APP+1)){self->closed_=true;self->finish_text_input(false);self->close_online();KillTimer(hwnd,1);self->window_=nullptr;DestroyWindow(hwnd);PostQuitMessage(0);return 0;}
-        if(self && message==WM_TIMER){self->update_fps(hwnd);return 0;}
+        if(self && message==WM_TIMER){if(w==2)self->menu_tick(hwnd);else self->update_fps(hwnd);return 0;}
         // Controllers other than XInput (PlayStation, Nintendo, generic HID), and their arrival/removal.
         if(message==WM_INPUT){GamepadHub::instance().handle_input(reinterpret_cast<HRAWINPUT>(l));return DefWindowProcW(hwnd,message,w,l);}
         if(message==WM_INPUT_DEVICE_CHANGE){GamepadHub::instance().device_changed(w,reinterpret_cast<HANDLE>(l));return 0;}
+        if(message==WM_ACTIVATEAPP){kon::session_log().write(w?"window active":"window inactive");return 0;}
         // Full screen: F11 or Alt+Enter at any time, or the Settings Video row.
         if(self && message==WM_APP+2){self->apply_fullscreen(hwnd,w!=0);return 0;}
         if(self && message==WM_APP+3){self->open_text_input(hwnd);return 0;}
+        if(self && message==WM_APP+4){self->open_menu(hwnd);return 0;}
+        if(self && self->menu_.visible() && (message==WM_LBUTTONDOWN || message==WM_MOUSEMOVE)){const auto p=self->image_point(hwnd,l);self->menu_.pointer(p.x,p.y,message==WM_LBUTTONDOWN,GetTickCount64());return 0;}
         if(self && message==WM_SYSKEYDOWN && w==VK_RETURN && !(l&(1ll<<30))){self->apply_fullscreen(hwnd,!self->fullscreen_.load());return 0;}
         if(self && message==WM_KEYDOWN && w==VK_F11){if(!(l&(1ll<<30)))self->apply_fullscreen(hwnd,!self->fullscreen_.load());return 0;}
 #ifdef KON_HAS_NATIVE_VULKAN
         if(self && message==WM_SIZE && self->vulkan_)self->vulkan_->resized();
 #endif
         if(self && message==WM_KEYDOWN){
-            if(w==VK_F1 && !(l&(1ll<<30))){self->show_controls_=!self->show_controls_;InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+            if(w==VK_F1 && !(l&(1ll<<30))){if(self->menu_.visible())self->menu_.resume(GetTickCount64());else self->open_menu(hwnd);return 0;}
+            if(self->menu_.visible() && w!=VK_F3 && w!=VK_F8){ // the menu has the keyboard
+                const auto now=GetTickCount64();const bool held=(l&(1ll<<30))!=0;
+                switch(w){
+                case VK_UP:self->menu_.key(WindowsGameMenu::Up,now);break;case VK_DOWN:self->menu_.key(WindowsGameMenu::Down,now);break;
+                case VK_LEFT:if(!held)self->menu_.key(WindowsGameMenu::Left,now);break;case VK_RIGHT:if(!held)self->menu_.key(WindowsGameMenu::Right,now);break;
+                case VK_RETURN:case VK_SPACE:if(!held)self->menu_.key(WindowsGameMenu::Accept,now);break;case VK_ESCAPE:case VK_BACK:if(!held)self->menu_.key(WindowsGameMenu::Back,now);break;
+                default:break;}
+                return 0;
+            }
             if(w==VK_F8 && !(l&(1ll<<30))){self->open_online(hwnd);return 0;}
-            if(w==VK_F3 && !(l&(1ll<<30))){const bool on=!show_fps().load();show_fps()=on;if(fps_toggled())fps_toggled()(on);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+            if(w==VK_F3 && !(l&(1ll<<30))){const bool on=!show_fps().load();show_fps()=on;if(fps_toggled())fps_toggled()(on);self->refresh_stats_text();InvalidateRect(hwnd,nullptr,FALSE);return 0;}
             self->keyboard_.down(static_cast<unsigned>(w),(l&(1ll<<30))!=0);GamepadHub::instance().note_keyboard();
         }
         if(self && message==WM_KILLFOCUS)self->keyboard_.lose_focus();
@@ -625,7 +666,7 @@ private:
                         vulkan_retry=!shown;
                     }
                 }
-            }catch(const std::exception& error){self->vulkan_.reset();std::lock_guard lock(self->mutex_);self->presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";}
+            }catch(const std::exception& error){self->vulkan_.reset();std::lock_guard lock(self->mutex_);self->presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());}
             if(vulkan_retry){InvalidateRect(hwnd,nullptr,FALSE);EndPaint(hwnd,&paint);return 0;}
 #endif
             if(compose){self->pixels_.resize(std::size_t(self->width_)*self->height_);compose(self->pixels_.data());}
@@ -742,6 +783,7 @@ public:
     std::uint32_t consume_key_presses(){return window_?window_->consume_key_presses():0;}
     std::uint32_t peek_key_presses(){return window_?window_->peek_key_presses():0;}
     void acknowledge_key_presses(std::uint32_t delivered){if(window_)window_->acknowledge_key_presses(delivered);}
+    void request_menu(){if(window_)window_->request_menu();}
     // On-screen keyboard; without a window the original text is kept at once.
     void begin_text_input(std::wstring description,std::wstring initial,unsigned limit){
         if(window_)window_->begin_text_input(std::move(description),std::move(initial),limit);else no_window_text_=NativeWindow::TextInput{std::move(initial),false};}
@@ -764,6 +806,7 @@ public:
         const bool capture=capture_dir && start>=next_present_capture_;
         unsigned scale=1;NativeWindow::Compose compose;
         if(hires_source_)if(const auto view=hires_source_(buffer.address,buffer.stride))if((compose=hires_compose(buffer,view)))scale=view.scale;
+        StatsValues::instance().width.store(width_*scale,std::memory_order_relaxed);StatsValues::instance().height.store(height_*scale,std::memory_order_relaxed);
         if(scale>1){
             ++hires_presents_;
             // The window thread copies the enlarged image when it paints: the
@@ -850,6 +893,7 @@ public:
             // Enlarged samples are BGRA on Windows and already RGBA on Android.
             const ScanoutTarget clean{target.pixels,pitch,target.rgba!=view.rgba};
             if(!changed){
+                if(target.direct && target.rgba==view.rgba){*target.direct={samples,source};return;}
                 for(unsigned y=0;y<height*n;++y)
                     clean.copy_row(clean.pixels+std::size_t(y)*pitch,samples+std::size_t(y)*source,wide);
                 return;

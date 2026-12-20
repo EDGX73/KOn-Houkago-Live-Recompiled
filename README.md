@@ -23,13 +23,14 @@ resulting ISO. If it still fails, report the exact error, app version and
 patch method without uploading game files.
 Updates install themselves from this repository's releases.*
 
-Versión actual **0.7.0 beta**. Notas completas en
-[docs/RELEASE_0.7.0.md](docs/RELEASE_0.7.0.md) e historial en
+Versión actual **0.8.0 beta**. Notas completas en
+[docs/RELEASE_0.8.0.md](docs/RELEASE_0.8.0.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
-La 0.7.0 mejora el rendimiento en Android a 4× y corrige la duración de
-animaciones y transiciones a 60 y 120 FPS. En Android, pulsa **Preparar juego**
-una vez después de actualizar.
+La 0.8.0 añade el menú durante la partida, estadísticas en pantalla, la
+interfaz en español e inglés, el aviso de versión nueva y sus novedades, el
+informe de fallos y la calidad automática de vídeo. En Android, si la
+aplicación lo pide tras actualizar, pulsa **Preparar juego**.
 
 ## ¿Qué archivo elijo?
 
@@ -51,7 +52,7 @@ exacto. No adjuntes el juego ni los archivos extraídos.
 
 ## Descargar y jugar en Android (ARM64)
 
-1. Descarga `KOn-Houkago-Live-Recompiled-0.7.0-android.apk` desde la
+1. Descarga `KOn-Houkago-Live-Recompiled-0.8.0-android.apk` desde la
    [última release](../../releases/latest) e instálala (si ya tenías una versión anterior,
    instálala encima sin desinstalar para conservar tus datos y partidas).
 2. Pulsa **Elegir ISO…** y selecciona la imagen de PSP indicada arriba.
@@ -61,8 +62,12 @@ exacto. No adjuntes el juego ni los archivos extraídos.
    `game.kon` generado en tu PC con esa misma ISO.
 4. Pulsa **Jugar**. No compartas tu ISO ni el módulo generado.
 
-Para probar **60 FPS**, empieza en **Automático** a **2×** (o **1×** si notas
-tirones). Si Vulkan da problemas, selecciona el motor por CPU. En **Ajustes**
+En Android, deja marcado **Automático (recomendado)**: usa los hercios de la
+pantalla y la máxima resolución que vaya fluida. Si prefieres fijar 60 FPS,
+elige 60 y 2× (o 1× si notas tirones). Si Vulkan da problemas, selecciona el
+motor por CPU. Si Android limita la pantalla a 60 Hz, la app lo avisa: activa
+la opción de pantalla fluida (Smooth Display) en los ajustes del sistema. En la
+AYN Thor se llama «Pantalla fluida» y está en Ajustes > Pantalla. En **Ajustes**
 puedes personalizar el contador de FPS (posición, tamaño y fondo); en
 **Controles** puedes probar varias pulsaciones a la vez, ajustar el tamaño, la
 altura y la opacidad del diseño táctil o configurar un mando físico.
@@ -79,12 +84,15 @@ altura y la opacidad del diseño táctil o configurar un mando físico.
 4. Después prepara el juego para tu PC: traduce y compila su código. Tarda
    unos minutos y solo pasa la primera vez y tras cada actualización.
 5. Elige FPS, resolución, contador de FPS, audio y controles antes de pulsar
-   **Jugar**. Para saltarte el lanzador y usar los ajustes guardados, añade
-   `--quick-play`.
+   **Jugar**, o deja marcado **Automático (recomendado)** para que use los
+   hercios del monitor y la mayor resolución fluida. Para saltarte el lanzador
+   y usar los ajustes guardados, añade `--quick-play`.
 
 Al abrirlo mira si hay una versión nueva en las releases de este repositorio y
 pregunta si actualizar (descarga solo lo que cambia; tus partidas se
-conservan). `updates=0` en `config/settings.ini` lo desactiva.
+conservan). Tras actualizar, el lanzador se abre de nuevo; pulsa
+**Preparar y jugar** y solo recompila lo necesario. `updates=0` en
+`config/settings.ini` lo desactiva.
 
 Requisitos: Windows 10 u 11 de 64 bits, una GPU con Vulkan y unos 4 GB libres.
 
@@ -94,6 +102,10 @@ Requisitos: Windows 10 u 11 de 64 bits, una GPU con Vulkan y unos 4 GB libres.
   resolución interna hasta 1088p; interfaz 2D nítida (las texturas 3D siguen a
   resolución original; G-1 pendiente).
 - Japonés e inglés seleccionables en Ajustes.
+- Interfaz en español o inglés; menú durante la partida (F1 o Start + Select),
+  estadísticas en pantalla e informe de fallos con vista previa.
+- Calidad automática de vídeo: mide el refresco real de la pantalla y el
+  rendimiento para ajustar FPS y resolución.
 - Mandos de Xbox, PlayStation, Switch Pro y genéricos, con los iconos del
   botón en menús, notas y ayuda (quedan pantallas por cubrir: historia y otros
   modos); teclado y reasignación de botones.
@@ -108,7 +120,7 @@ el [roadmap](docs/ROADMAP.md) para lo comprobado y lo pendiente.
 ## Mandos y teclado
 
 Teclado: flechas, Z (✕), X (○), A (□), S (△), Q/W (L/R), Intro (START),
-Retroceso (SELECT). F1: ayuda. F3: mostrar/ocultar FPS. F8: jugar online.
+Retroceso (SELECT). F1 o START + SELECT un segundo: menú de la partida. F3: mostrar/ocultar FPS. F8: jugar online.
 F11 o Alt+Intro: pantalla completa. Mandos: Xbox y compatibles (XInput),
 DualShock 4 y DualSense, Switch Pro y mandos genéricos HID/DirectInput,
 conectables en caliente. En mandos de Xbox, A y B siguen la posición de ○ y

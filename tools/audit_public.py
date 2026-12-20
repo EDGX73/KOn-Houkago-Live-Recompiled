@@ -56,6 +56,8 @@ RULES = {
 # Release package: every program or library must be one of these parts
 # (pattern on its path inside the package, size limit or None). The game built
 # by the developer weighs ~38 MB; the launcher ~1 MB.
+# Release notes shipped as novedades.md in the Windows package are plain
+# Markdown text and are audited like any other text file.
 RELEASE_BINARIES = [('*K-On Houkago Live Recompiled.exe', 8 << 20), ('*recomp/psp_recomp.exe', 8 << 20),
                     ('*recomp/lib/lib*.a', 16 << 20), ('*recomp/app.res', 1 << 20), ('*recomp/zig/*', None),
                     ('*recomp/python/*', None), ('*third_party/ffmpeg/bin/*.dll', None), ('*tools/pspdecrypt.exe', 8 << 20),

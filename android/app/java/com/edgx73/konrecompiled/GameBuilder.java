@@ -207,7 +207,8 @@ final class GameBuilder {
 
     void run(Listener listener) {
         if (!RUNNING.compareAndSet(false, true)) {
-            throw new IllegalStateException("Ya hay una preparación en curso");
+            throw new IllegalStateException(UiText.tr("Ya hay una preparación en curso",
+                    "A preparation is already running"));
         }
         this.listener = listener;
         final BuildStatus status = new BuildStatus();
@@ -217,7 +218,8 @@ final class GameBuilder {
             ensureDirectories();
             cancelFlag.delete();
 
-            publish(status, BuildStatus.PHASE_TOOLCHAIN, 0, 0, "Preparando el toolchain…");
+            publish(status, BuildStatus.PHASE_TOOLCHAIN, 0, 0,
+                    UiText.tr("Preparando el toolchain…", "Preparing the toolchain…"));
             ensureToolchain(status);
 
             final File elf = new File(gameRoot, "analysis/executables/pkon.elf");
@@ -228,10 +230,12 @@ final class GameBuilder {
             linkModule(status);
             installModule(status, elfSha);
 
-            publish(status, BuildStatus.PHASE_DONE, 1, 1, "Juego preparado");
+            publish(status, BuildStatus.PHASE_DONE, 1, 1,
+                    UiText.tr("Juego preparado", "Game prepared"));
         } catch (CancelledException error) {
             BuildStatus.appendLog(logFile, "\ncancelado\n");
-            publish(status, BuildStatus.PHASE_CANCELLED, status.done, status.total, "Cancelado");
+            publish(status, BuildStatus.PHASE_CANCELLED, status.done, status.total,
+                    UiText.tr("Cancelado", "Cancelled"));
         } catch (Exception error) {
             final String detail = describe(error);
             BuildStatus.appendLog(logFile, "\nerror: " + detail + "\n");
@@ -260,7 +264,8 @@ final class GameBuilder {
         for (File dir : new File[]{cache, corpus, objects, modules,
                 new File(gameRoot, "analysis/executables"), new File(cache, "tmp"), tuCache}) {
             if (!dir.isDirectory() && !dir.mkdirs()) {
-                throw new IOException("no se pudo crear " + dir);
+                throw new IOException(UiText.tr("no se pudo crear " + dir,
+                        "could not create " + dir));
             }
         }
     }
@@ -293,14 +298,16 @@ final class GameBuilder {
             // Legacy flat installation (no assets and no id): files/toolchain/.
             final File flat = base;
             if (!toolchainLooksComplete(flat)) {
-                throw new IOException("faltan los binarios del toolchain en esta APK");
+                throw new IOException(UiText.tr("faltan los binarios del toolchain en esta APK",
+                        "the toolchain binaries are missing in this APK"));
             }
             selected = flat;
         }
 
         toolsDir = selected;
         if (!toolchainLooksComplete(toolsDir)) {
-            throw new IOException("toolchain incompleto en " + toolsDir);
+            throw new IOException(UiText.tr("toolchain incompleto en " + toolsDir,
+                    "incomplete toolchain in " + toolsDir));
         }
         toolchainId = readText(new File(toolsDir, "toolchain_id.txt")).trim();
         if (toolchainId.isEmpty()) {
@@ -308,7 +315,8 @@ final class GameBuilder {
         }
         final String missing = missingBinaries(context);
         if (missing != null) {
-            throw new IOException("faltan ejecutables en lib/: " + missing);
+            throw new IOException(UiText.tr("faltan ejecutables en lib/: " + missing,
+                    "missing executables in lib/: " + missing));
         }
         // Fails fast (and shows the exact exit code) when the compiler cannot run
         // in the app sandbox, instead of failing later in the first unit.
@@ -359,12 +367,14 @@ final class GameBuilder {
         final String[] children = assets.list(path);
         if (children == null || children.length == 0) {
             if (!target.isDirectory() && !target.mkdirs()) {
-                throw new IOException("no se pudo crear " + target);
+                throw new IOException(UiText.tr("no se pudo crear " + target,
+                        "could not create " + target));
             }
             return;
         }
         if (!target.isDirectory() && !target.mkdirs()) {
-            throw new IOException("no se pudo crear " + target);
+            throw new IOException(UiText.tr("no se pudo crear " + target,
+                        "could not create " + target));
         }
         for (String child : children) {
             final String assetPath = path + "/" + child;
@@ -389,19 +399,22 @@ final class GameBuilder {
 
     private String prepareElf(BuildStatus status, File elf) throws Exception {
         if (elf.isFile() && ELF_SHA256.equalsIgnoreCase(sha256(elf))) {
-            publish(status, BuildStatus.PHASE_DECRYPT, 1, 1, "pkon.elf ya descifrado");
+            publish(status, BuildStatus.PHASE_DECRYPT, 1, 1,
+                    UiText.tr("pkon.elf ya descifrado", "pkon.elf already decrypted"));
             return ELF_SHA256;
         }
         final List<File> candidates = findEbootCandidates();
         if (candidates.isEmpty()) {
-            throw new IOException("falta la ISO: elige tu ISO/CSO de PSP (ULJM05709) primero");
+            throw new IOException(UiText.tr(
+                    "falta la ISO: elige tu ISO/CSO de PSP (ULJM05709) primero",
+                    "ISO missing: choose your PSP ISO/CSO (ULJM05709) first"));
         }
         final File part = new File(elf.getPath() + ".part");
         String lastHash = "";
         for (File eboot : candidates) {
             final long total = Math.max(1L, eboot.length());
             publish(status, BuildStatus.PHASE_DECRYPT, 0, (int) Math.min(Integer.MAX_VALUE, total),
-                    "Descifrando " + eboot.getName());
+                    UiText.tr("Descifrando " + eboot.getName(), "Decrypting " + eboot.getName()));
             part.delete();
             if (ELF_SHA256.equalsIgnoreCase(sha256(eboot))) {
                 copyFile(eboot, part);
@@ -424,15 +437,19 @@ final class GameBuilder {
             if (ELF_SHA256.equalsIgnoreCase(hash)) {
                 TuCache.atomicMove(part, elf);
                 publish(status, BuildStatus.PHASE_DECRYPT, (int) Math.min(Integer.MAX_VALUE, total),
-                        (int) Math.min(Integer.MAX_VALUE, total), "pkon.elf verificado");
+                        (int) Math.min(Integer.MAX_VALUE, total),
+                        UiText.tr("pkon.elf verificado", "pkon.elf verified"));
                 return ELF_SHA256;
             }
             part.delete();
         }
         throw new IOException(
-                "el ejecutable descifrado no corresponde a K-On! Houkago Live!! de PSP (ULJM05709)"
+                UiText.tr("el ejecutable descifrado no corresponde a K-On! Houkago Live!! de PSP (ULJM05709)",
+                        "the decrypted executable does not match K-On! Houkago Live!! for PSP (ULJM05709)")
                 + (lastHash.isEmpty() ? "" : " (SHA-256 " + lastHash + ")")
-                + ". Usa una ISO/CSO japonesa limpia de PSP (ULJM05709) o el parche inglés de PSP (no la versión HD de PS3).");
+                + UiText.tr(
+                        ". Usa una ISO/CSO japonesa limpia de PSP (ULJM05709) o el parche inglés de PSP (no la versión HD de PS3).",
+                        ". Use a clean Japanese PSP ISO/CSO (ULJM05709) or the English PSP patch (not the PS3 HD version)."));
     }
 
     private List<File> findEbootCandidates() {
@@ -454,19 +471,22 @@ final class GameBuilder {
     private void prepareCorpus(BuildStatus status, File elf, String elfSha) throws Exception {
         final String identity = CorpusPatch.identity(elfSha, sha256(binary("libkon_psprecomp.so")), LOGIC_PATCH_VERSION);
         if (isCorpusCurrent(identity)) {
-            publish(status, BuildStatus.PHASE_CODEGEN, 1, 1, "código ya traducido");
+            publish(status, BuildStatus.PHASE_CODEGEN, 1, 1,
+                    UiText.tr("código ya traducido", "code already translated"));
             return;
         }
         final File staging = new File(cache, "corpus.nuevo");
         deleteTree(staging);
-        publish(status, BuildStatus.PHASE_CODEGEN, 0, 0, "Traduciendo el código del juego");
+        publish(status, BuildStatus.PHASE_CODEGEN, 0, 0,
+                UiText.tr("Traduciendo el código del juego", "Translating the game code"));
 
         final AtomicBoolean finished = new AtomicBoolean(false);
         final Thread watcher = new Thread(() -> {
             while (!finished.get()) {
                 final int count = countGenerated(staging);
                 publish(status, BuildStatus.PHASE_CODEGEN, count, 0,
-                        "Traduciendo el código del juego (" + count + " unidades)");
+                        UiText.tr("Traduciendo el código del juego (" + count + " unidades)",
+                                "Translating the game code (" + count + " units)"));
                 sleep(500);
             }
         }, "kon-codegen-progress");
@@ -488,21 +508,25 @@ final class GameBuilder {
 
         final String report = readText(new File(staging, "auto_codegen_report.json"));
         if (!report.contains("\"import_wrappers\": 238")) {
-            throw new IOException("la traducción no es la esperada (import_wrappers != 238)");
+            throw new IOException(UiText.tr(
+                    "la traducción no es la esperada (import_wrappers != 238)",
+                    "the translation is not the expected one (import_wrappers != 238)"));
         }
         CorpusPatch.patchThenInstall(
-                () -> runProcess("parche logic rate", new String[]{
+                () -> runProcess(UiText.tr("parche logic rate", "logic rate patch"), new String[]{
                         binary("libkon_logicpatch.so").getAbsolutePath(), staging.getAbsolutePath()}, env(), status),
                 () -> {
                     writeText(new File(staging, ".identity"), identity);
                     deleteTree(corpus);
                     if (!staging.renameTo(corpus)) {
-                        throw new IOException("no se pudo instalar el corpus generado");
+                        throw new IOException(UiText.tr("no se pudo instalar el corpus generado",
+                                "could not install the generated corpus"));
                     }
                 });
         final int units = countGenerated(corpus);
         publish(status, BuildStatus.PHASE_CODEGEN, units, units,
-                "Código traducido (" + units + " unidades)");
+                UiText.tr("Código traducido (" + units + " unidades)",
+                        "Code translated (" + units + " units)"));
     }
 
     private boolean isCorpusCurrent(String identity) {
@@ -535,7 +559,8 @@ final class GameBuilder {
         final int jobs = autoJobs();
         final long started = System.currentTimeMillis();
         publish(status, BuildStatus.PHASE_COMPILE, 0, sources.size(),
-                "Compilando (0/" + sources.size() + ")");
+                UiText.tr("Compilando (0/" + sources.size() + ")",
+                        "Compiling (0/" + sources.size() + ")"));
 
         final AtomicInteger done = new AtomicInteger(0);
         final AtomicInteger failed = new AtomicInteger(0);
@@ -562,7 +587,8 @@ final class GameBuilder {
                             cached.incrementAndGet();
                             final int progress = done.incrementAndGet();
                             publish(status, BuildStatus.PHASE_COMPILE, progress, sources.size(),
-                                    "Compilando (" + progress + "/" + sources.size() + ", caché)");
+                                    UiText.tr("Compilando (" + progress + "/" + sources.size() + ", caché)",
+                                            "Compiling (" + progress + "/" + sources.size() + ", cached)"));
                             logUnitProgress(source.getName(), progress, sources.size(), "cached");
                             return;
                         }
@@ -581,7 +607,8 @@ final class GameBuilder {
                         command.add(objectTmp.getAbsolutePath());
                         runProcess("compile " + stem, command.toArray(new String[0]), env(), status);
                         if (!objectTmp.isFile() || objectTmp.length() == 0) {
-                            throw new IOException("no se generó " + object.getName());
+                            throw new IOException(UiText.tr("no se generó " + object.getName(),
+                                    "not generated: " + object.getName()));
                         }
                         TuCache.atomicMove(objectTmp, object);
                         objectTmp = null;
@@ -596,7 +623,8 @@ final class GameBuilder {
                         compiled.incrementAndGet();
                         final int progress = done.incrementAndGet();
                         publish(status, BuildStatus.PHASE_COMPILE, progress, sources.size(),
-                                "Compilando (" + progress + "/" + sources.size() + ")");
+                                UiText.tr("Compilando (" + progress + "/" + sources.size() + ")",
+                                        "Compiling (" + progress + "/" + sources.size() + ")"));
                         logUnitProgress(source.getName(), progress, sources.size(), "compiled");
                     } catch (CancelledException error) {
                         // cancel() already reported the final state
@@ -627,10 +655,13 @@ final class GameBuilder {
             throw new CancelledException();
         }
         if (failed.get() != 0) {
-            throw new IOException(failure[0] == null ? "la compilación ha fallado" : failure[0]);
+            throw new IOException(failure[0] == null
+                    ? UiText.tr("la compilación ha fallado", "the build failed") : failure[0]);
         }
         if (done.get() < sources.size()) {
-            throw new IOException("faltan unidades compiladas (" + done.get() + "/" + sources.size() + ")");
+            throw new IOException(UiText.tr(
+                    "faltan unidades compiladas (" + done.get() + "/" + sources.size() + ")",
+                    "missing compiled units (" + done.get() + "/" + sources.size() + ")"));
         }
         final long elapsed = (System.currentTimeMillis() - started) / 1000L;
         BuildStatus.appendLog(logFile, "result compiled=" + compiled.get()
@@ -638,7 +669,8 @@ final class GameBuilder {
                 + " total=" + sources.size() + " jobs=" + jobs
                 + " elapsed_s=" + elapsed + "\n");
         publish(status, BuildStatus.PHASE_COMPILE, sources.size(), sources.size(),
-                "Compilado (" + compiled.get() + " nuevas, " + cached.get() + " en caché)");
+                UiText.tr("Compilado (" + compiled.get() + " nuevas, " + cached.get() + " en caché)",
+                        "Compiled (" + compiled.get() + " new, " + cached.get() + " cached)"));
     }
 
     private void logUnitProgress(String unit, int done, int total, String status) {
@@ -656,12 +688,14 @@ final class GameBuilder {
         final File[] generated = corpus.listFiles((parent, name) -> name.startsWith("generated_")
                 && name.endsWith(".cpp"));
         if (generated == null || generated.length == 0) {
-            throw new IOException("el corpus generado está vacío");
+            throw new IOException(UiText.tr("el corpus generado está vacío",
+                    "the generated corpus is empty"));
         }
         Collections.addAll(sources, generated);
         final File[] core = new File(toolsDir, "psprecomp/src").listFiles((parent, name) -> name.endsWith(".cpp"));
         if (core == null || core.length < 8) {
-            throw new IOException("faltan las fuentes de psprecomp_core");
+            throw new IOException(UiText.tr("faltan las fuentes de psprecomp_core",
+                    "missing psprecomp_core sources"));
         }
         Collections.addAll(sources, core);
         sources.add(new File(toolsDir, "host_symbols.cpp"));
@@ -700,12 +734,15 @@ final class GameBuilder {
     // ------------------------------------------------------------------- link
 
     private void linkModule(BuildStatus status) throws Exception {
-        publish(status, BuildStatus.PHASE_LINK, 0, 1, "Enlazando el módulo");
+        publish(status, BuildStatus.PHASE_LINK, 0, 1,
+                UiText.tr("Enlazando el módulo", "Linking the module"));
         final List<File> objectsToLink = new ArrayList<>();
         for (File source : unitSources()) {
             final File object = new File(objects, stem(source) + ".o");
             if (!object.isFile()) {
-                throw new IOException("falta el objeto " + object.getName() + " (vuelve a compilar)");
+                throw new IOException(UiText.tr(
+                        "falta el objeto " + object.getName() + " (vuelve a compilar)",
+                        "missing object " + object.getName() + " (compile again)"));
             }
             objectsToLink.add(object);
         }
@@ -747,15 +784,19 @@ final class GameBuilder {
         runProcess("link", command.toArray(new String[0]), env(), status);
 
         if (!output.isFile() || output.length() < 1024L * 1024L || !isElfForAbi(output)) {
-            throw new IOException("el enlace no produjo un módulo válido para " + arch);
+            throw new IOException(UiText.tr(
+                    "el enlace no produjo un módulo válido para " + arch,
+                    "the link did not produce a valid module for " + arch));
         }
-        publish(status, BuildStatus.PHASE_LINK, 1, 1, "Módulo enlazado");
+        publish(status, BuildStatus.PHASE_LINK, 1, 1,
+                UiText.tr("Módulo enlazado", "Module linked"));
     }
 
     // ---------------------------------------------------------------- install
 
     private void installModule(BuildStatus status, String elfSha) throws Exception {
-        publish(status, BuildStatus.PHASE_INSTALL, 0, 1, "Instalando el módulo");
+        publish(status, BuildStatus.PHASE_INSTALL, 0, 1,
+                UiText.tr("Instalando el módulo", "Installing the module"));
         final File source = new File(cache, "libkon_game.so.part");
 
         final JSONObject metadata = new JSONObject();
@@ -767,7 +808,8 @@ final class GameBuilder {
         metadata.put("fps_patch", true);
         metadata.put("fps_patch_version", LOGIC_PATCH_VERSION);
         GamePack.installBuilt(gameRoot, source, abi, metadata.toString(2));
-        publish(status, BuildStatus.PHASE_INSTALL, 1, 1, "Módulo instalado");
+        publish(status, BuildStatus.PHASE_INSTALL, 1, 1,
+                UiText.tr("Módulo instalado", "Module installed"));
     }
 
     // --------------------------------------------------------------- process
@@ -775,7 +817,8 @@ final class GameBuilder {
     private File binary(String name) throws IOException {
         final File file = new File(context.getApplicationInfo().nativeLibraryDir, name);
         if (!file.isFile()) {
-            throw new IOException("falta " + name + " en nativeLibraryDir");
+            throw new IOException(UiText.tr("falta " + name + " en nativeLibraryDir",
+                    "missing " + name + " in nativeLibraryDir"));
         }
         return file;
     }
@@ -829,7 +872,9 @@ final class GameBuilder {
                 throw new CancelledException();
             }
             if (code != 0) {
-                throw new IOException(label + " terminó con código " + code + " (ver compilacion.log)");
+                throw new IOException(UiText.tr(
+                        label + " terminó con código " + code + " (ver compilacion.log)",
+                        label + " exited with code " + code + " (see compilacion.log)"));
             }
         } finally {
             active.remove(process);
@@ -934,7 +979,8 @@ final class GameBuilder {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (Exception error) {
-            throw new IllegalStateException("SHA-256 no disponible", error);
+            throw new IllegalStateException(UiText.tr("SHA-256 no disponible",
+                    "SHA-256 not available"), error);
         }
     }
 
@@ -966,7 +1012,8 @@ final class GameBuilder {
     private static void writeText(File file, String text) throws IOException {
         final File parent = file.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("no se pudo crear " + parent);
+            throw new IOException(UiText.tr("no se pudo crear " + parent,
+                    "could not create " + parent));
         }
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));

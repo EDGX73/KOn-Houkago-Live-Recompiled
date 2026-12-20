@@ -59,7 +59,8 @@ final class InstallTransaction implements AutoCloseable {
         if (Files.notExists(work, LinkOption.NOFOLLOW_LINKS)) return;
         Path marker = work.resolve("kon-transaction");
         if (!Files.isDirectory(work, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Directorio temporal desconocido: " + work);
+            throw new IOException(UiText.tr("Directorio temporal desconocido: " + work,
+                    "Unknown temporary directory: " + work));
         }
         if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
             // A crash between creating the workspace and writing its marker
@@ -68,7 +69,8 @@ final class InstallTransaction implements AutoCloseable {
             try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(work)) {
                 empty = !entries.iterator().hasNext();
             }
-            if (!empty) throw new IOException("Directorio temporal desconocido: " + work);
+            if (!empty) throw new IOException(UiText.tr("Directorio temporal desconocido: " + work,
+                    "Unknown temporary directory: " + work));
             Files.delete(work);
             return;
         }
@@ -87,7 +89,8 @@ final class InstallTransaction implements AutoCloseable {
                 if (hadOld) Files.move(old, current);
             }
         } else if (!Files.isRegularFile(committed, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("No se pudo verificar la instalación.");
+            throw new IOException(UiText.tr("No se pudo verificar la instalación.",
+                    "Could not verify the installation."));
         }
         // Keep the commit marker until every rollback record has gone.
         deleteTree(work.resolve("old"));

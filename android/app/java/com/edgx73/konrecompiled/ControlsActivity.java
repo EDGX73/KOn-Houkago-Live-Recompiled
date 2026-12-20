@@ -1,6 +1,5 @@
 package com.edgx73.konrecompiled;
 
-import android.app.Activity;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.content.SharedPreferences;
@@ -25,7 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Separate touch layout and physical controller settings. */
-public final class ControlsActivity extends Activity {
+public final class ControlsActivity extends LocalizedActivity {
     private static final int COLOR_PRIMARY = 0xFF880E4F;
     private static final int COLOR_TEXT = 0xFF2B2B2B;
     private static final int COLOR_MUTED = 0xFF666666;

@@ -95,8 +95,9 @@ public:
         const auto played=position_high_+position;
         return std::min(played,submitted_);
     }
+    // The in-game menu stops the music at once, with its queued blocks kept.
+    void set_paused(bool paused){if(device_){if(paused)waveOutPause(device_);else waveOutRestart(device_);}}
     // Stops playback; buffers stay alive until the driver has relinquished them.
-    void set_paused(bool){}
     void stop(){waveOutReset(device_);for(auto& b:queue_)waveOutUnprepareHeader(device_,&b->header,sizeof(WAVEHDR));}
 private:
     struct Buffer {WAVEHDR header{};std::vector<std::int16_t> samples;std::atomic<bool> done{false};};
@@ -116,18 +117,16 @@ public:
     PcmOutput(const PcmOutput&)=delete;PcmOutput& operator=(const PcmOutput&)=delete;
     bool is_open()const{return stream_!=nullptr || fallback_;}
     void open(){
-        AAudioStreamBuilder* builder=nullptr;
-        if(AAudio_createStreamBuilder(&builder)!=AAUDIO_OK || !builder)throw std::runtime_error("AAudio builder");
-        AAudioStreamBuilder_setDirection(builder,AAUDIO_DIRECTION_OUTPUT);
-        AAudioStreamBuilder_setPerformanceMode(builder,AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-        AAudioStreamBuilder_setSharingMode(builder,AAUDIO_SHARING_MODE_SHARED);
-        AAudioStreamBuilder_setFormat(builder,AAUDIO_FORMAT_PCM_I16);
-        AAudioStreamBuilder_setChannelCount(builder,2);
-        AAudioStreamBuilder_setSampleRate(builder,44100);
-        AAudioStreamBuilder_setBufferCapacityInFrames(builder,2048);
-        const auto result=AAudioStreamBuilder_openStream(builder,&stream_);
-        AAudioStreamBuilder_delete(builder);
-        if(result!=AAUDIO_OK || !stream_){fallback_=true;open_=true;return;}
+        // The mixer keeps two 1024-frame blocks ahead. A fast path may hand out
+        // half of its capacity by default (S24 Ultra, Android 17: 1068 of 2116
+        // frames), which one block fills: it then ran dry before the next one.
+        // Ask for room for both blocks, then for more capacity, and only as a
+        // last resort take the normal path and its extra latency.
+        open_stream(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,kAheadFrames);
+        if(stream_ && !grow_buffer())open_stream(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,2*kAheadFrames);
+        if(stream_ && !grow_buffer()){open_stream(AAUDIO_PERFORMANCE_MODE_NONE,kAheadFrames);if(stream_)grow_buffer();}
+        if(!stream_){fallback_=true;open_=true;return;}
+        __android_log_print(ANDROID_LOG_INFO,"kon","native_audio_stream buffer=%d/%d burst=%d mode=%d",AAudioStream_getBufferSizeInFrames(stream_),AAudioStream_getBufferCapacityInFrames(stream_),AAudioStream_getFramesPerBurst(stream_),AAudioStream_getPerformanceMode(stream_));
         if(AAudioStream_requestStart(stream_)!=AAUDIO_OK){AAudioStream_close(stream_);stream_=nullptr;fallback_=true;open_=true;return;}
     }
     void submit(std::span<const std::int16_t> samples){
@@ -197,7 +196,27 @@ public:
         }
     }
     void stop(){if(stream_)AAudioStream_requestStop(stream_);}
+    int xruns()const{return stream_?AAudioStream_getXRunCount(stream_):0;}
 private:
+    static constexpr std::int32_t kAheadFrames=2048;
+    void open_stream(aaudio_performance_mode_t mode,std::int32_t capacity){
+        if(stream_){AAudioStream_close(stream_);stream_=nullptr;}
+        AAudioStreamBuilder* builder=nullptr;
+        if(AAudio_createStreamBuilder(&builder)!=AAUDIO_OK || !builder)throw std::runtime_error("AAudio builder");
+        AAudioStreamBuilder_setDirection(builder,AAUDIO_DIRECTION_OUTPUT);
+        AAudioStreamBuilder_setPerformanceMode(builder,mode);
+        AAudioStreamBuilder_setSharingMode(builder,AAUDIO_SHARING_MODE_SHARED);
+        AAudioStreamBuilder_setFormat(builder,AAUDIO_FORMAT_PCM_I16);
+        AAudioStreamBuilder_setChannelCount(builder,2);
+        AAudioStreamBuilder_setSampleRate(builder,44100);
+        AAudioStreamBuilder_setBufferCapacityInFrames(builder,capacity);
+        if(AAudioStreamBuilder_openStream(builder,&stream_)!=AAUDIO_OK)stream_=nullptr;
+        AAudioStreamBuilder_delete(builder);
+    }
+    bool grow_buffer(){
+        if(AAudioStream_getBufferSizeInFrames(stream_)>=kAheadFrames)return true;
+        return AAudioStream_setBufferSizeInFrames(stream_,kAheadFrames+AAudioStream_getFramesPerBurst(stream_))>=kAheadFrames;
+    }
     void note_write_failure(std::int32_t error){
         ++failed_writes_;++write_errors_;
         if(failed_writes_==1 || failed_writes_%64==0)

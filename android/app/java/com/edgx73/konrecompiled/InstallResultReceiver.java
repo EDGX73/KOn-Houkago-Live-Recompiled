@@ -7,7 +7,7 @@ import android.content.pm.PackageInstaller;
 import android.widget.Toast;
 
 /**
- * Receives PackageInstaller's result and reports it in Spanish.
+ * Receives PackageInstaller's result and reports it in the current app language.
  *
  * <p>For STATUS_PENDING_USER_ACTION Android includes the system confirmation
  * intent in EXTRA_INTENT; it must be started from here.
@@ -20,6 +20,7 @@ public final class InstallResultReceiver extends BroadcastReceiver {
         if (intent == null || !ACTION.equals(intent.getAction())) {
             return;
         }
+        final Context localized = LocalizedActivity.wrap(context);
         final int status = intent.getIntExtra(
                 PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         final String detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
@@ -32,43 +33,43 @@ public final class InstallResultReceiver extends BroadcastReceiver {
                     try {
                         context.startActivity(confirmation);
                     } catch (RuntimeException error) {
-                        toast(context, "No se pudo abrir el instalador del sistema.");
+                        toast(localized, localized.getString(R.string.install_result_open_failed));
                     }
                 } else {
-                    toast(context, "El instalador del sistema no devolvió el diálogo de confirmación.");
+                    toast(localized, localized.getString(R.string.install_result_no_confirmation));
                 }
                 break;
             }
             case PackageInstaller.STATUS_SUCCESS:
-                toast(context, "Actualización instalada. Abre de nuevo K-On! Hokago Live!! Recompiled.");
+                toast(localized, localized.getString(R.string.install_result_success));
                 break;
             case PackageInstaller.STATUS_FAILURE_ABORTED:
-                toast(context, "Instalación cancelada.");
+                toast(localized, localized.getString(R.string.install_result_cancelled));
                 break;
             case PackageInstaller.STATUS_FAILURE_BLOCKED:
-                toast(context, "El sistema bloqueó la instalación. Revisa el permiso para instalar apps desconocidas.");
+                toast(localized, localized.getString(R.string.install_result_blocked));
                 break;
             case PackageInstaller.STATUS_FAILURE_CONFLICT:
-                toast(context, "El APK entra en conflicto con la app instalada (firma o versión distinta).");
+                toast(localized, localized.getString(R.string.install_result_conflict));
                 break;
             case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
-                toast(context, "La actualización no es compatible con este dispositivo.");
+                toast(localized, localized.getString(R.string.install_result_incompatible));
                 break;
             case PackageInstaller.STATUS_FAILURE_INVALID:
-                toast(context, "El APK de la actualización no es válido.");
+                toast(localized, localized.getString(R.string.install_result_invalid));
                 break;
             case PackageInstaller.STATUS_FAILURE_STORAGE:
-                toast(context, "No hay espacio suficiente para instalar la actualización.");
+                toast(localized, localized.getString(R.string.install_result_storage));
                 break;
             case PackageInstaller.STATUS_FAILURE:
             default:
-                toast(context, "No se pudo instalar la actualización"
+                toast(localized, localized.getString(R.string.install_result_failed)
                         + (detail == null || detail.isEmpty() ? "." : ": " + detail));
                 break;
         }
     }
 
     private static void toast(Context context, String text) {
-        Toast.makeText(context.getApplicationContext(), text, Toast.LENGTH_LONG).show();
+        Toast.makeText(context, text, Toast.LENGTH_LONG).show();
     }
 }

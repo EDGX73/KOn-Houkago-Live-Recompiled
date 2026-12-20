@@ -13,7 +13,7 @@ import android.widget.ScrollView;
 /** Native launcher surfaces. All gradients and paths are local, with no background render loop. */
 final class Glass {
     static final int INK=0xff291c45, MUTED=0xff625777, BERRY=0xffac185a;
-    static final int PLAY=0, SLIDERS=1, PAD=2, DISC=3, SAVE=4, UPDATE=5, HELP=6, DOWN=7, UP=8;
+    static final int PLAY=0, SLIDERS=1, PAD=2, DISC=3, SAVE=4, UPDATE=5, HELP=6, DOWN=7, UP=8,NEWS=9,BUG=10;
     private static int dp(View v, int n) { return Math.round(v.getResources().getDisplayMetrics().density*n); }
     static void backdrop(View v) {
         v.setBackground(new Aurora());
@@ -64,12 +64,35 @@ final class Glass {
         @Override public int getOpacity(){return PixelFormat.OPAQUE;}
     }
     static GradientDrawable surface(View v,int radius,boolean accent) {
+        return surface(v,radius,accent,false);
+    }
+    static GradientDrawable surface(View v,int radius,boolean accent,boolean focused) {
         GradientDrawable g=new GradientDrawable(GradientDrawable.Orientation.TL_BR,
             accent?new int[]{0xffda286e,0xffc81c67,0xff9f2588}
                   :new int[]{0xf4ffffff,0xbffffaff,0xaaffffff});
         g.setCornerRadius(dp(v,radius));
-        g.setStroke(Math.max(1,dp(v,1)),accent?0x66ffffff:0xf0ffffff);
+        g.setStroke(Math.max(focused?2:1,dp(v,focused?3:1)),
+                focused?(accent?0xffffffff:0xffda286e):(accent?0x66ffffff:0xf0ffffff));
         return g;
+    }
+    static StateListDrawable surfaceStates(View v,int radius,boolean accent) {
+        StateListDrawable states=new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},surface(v,radius,accent,true));
+        states.addState(new int[]{-android.R.attr.state_enabled},surface(v,radius,accent,false));
+        states.addState(new int[0],surface(v,radius,accent,false));
+        return states;
+    }
+    static void styleCheck(android.widget.CheckBox box) {
+        box.setFocusable(true);
+        StateListDrawable states=new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},surface(box,14,false,true));
+        states.addState(new int[0],new ColorDrawable(0x00000000));
+        box.setBackground(states);
+        int pad=dp(box,10);
+        box.setPadding(pad,dp(box,7),pad,dp(box,7));
+        box.setTextSize(16);
+        box.setTextColor(INK);
+        box.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
     }
     static LinearLayout panel(LinearLayout parent,int gap,int padding) {
         LinearLayout box=new LinearLayout(parent.getContext());
@@ -86,10 +109,12 @@ final class Glass {
     }
     static void style(Button b,boolean primary) {
         b.setAllCaps(false);
+        b.setSingleLine(false);
         b.setStateListAnimator(null);
         b.setBackgroundTintList(null);
+        b.setFocusable(true);
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(primary?0x50ffffff:0x1aba4684),
-                surface(b,primary?21:18,primary),null));
+                surfaceStates(b,primary?21:18,primary),null));
         b.setTextSize(primary?20:16);
         b.setTextColor(new ColorStateList(new int[][]{{-android.R.attr.state_enabled},{}},
                 new int[]{primary?0xafffffff:0x88625874,primary?Color.WHITE:INK}));
@@ -146,6 +171,11 @@ final class Glass {
             case HELP:
                 c.drawCircle(12,12,9,p);t.moveTo(9,9);t.cubicTo(9,5,16,5,15,10);
                 t.cubicTo(15,12,12,11,12,14);c.drawPath(t,p);c.drawPoint(12,17,p);break;
+            case NEWS:
+                c.drawRoundRect(4,3,20,21,2,2,p);c.drawLine(8,8,16,8,p);c.drawLine(8,12,16,12,p);c.drawLine(8,16,13,16,p);break;
+            case BUG:
+                c.drawOval(7,8,17,21,p);c.drawLine(12,9,12,20,p);c.drawArc(8.5f,4,15.5f,11,180,180,false,p);
+                for(int i=0;i<3;i++){float y=11+3.5f*i,o=(i-1)*2;c.drawLine(7.2f,y,3,y+o,p);c.drawLine(16.8f,y,21,y+o,p);}break;
             default:
                 if(id==UP)c.rotate(180,12,12);
                 t.moveTo(7,10);t.lineTo(12,15);t.lineTo(17,10);c.drawPath(t,p);

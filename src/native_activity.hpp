@@ -32,6 +32,7 @@ public:
     // Called once per song when the results screen is loaded (result.bin), for
     // diagnostics that stop the runtime there (--stop-on-result).
     std::function<void()> on_results;
+    bool in_song()const{return mode_==Mode::Song;}
     void on_member(std::string name){
         for(auto& c:name)if(c=='\\')c='/';
         const auto slash=name.rfind('/');const std::string file=slash==std::string::npos?name:name.substr(slash+1);

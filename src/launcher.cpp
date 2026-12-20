@@ -14,9 +14,11 @@
 #include "native_build.hpp"
 #include "native_install.hpp"
 #include "native_update.hpp"
+#include "ui_text.hpp"
 #include "update_dialog.hpp"
 #include <cstdio>
 #include <future>
+#include <optional>
 #include <thread>
 #include <iostream>
 #include <string>
@@ -24,6 +26,45 @@
 
 namespace {
 bool console_open = false;
+kon::UiLanguage system_ui_language() {
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_SPANISH
+        ? kon::UiLanguage::Spanish : kon::UiLanguage::English;
+}
+bool ask_ui_language(const std::filesystem::path& root, kon::UiLanguage system) {
+    enum : int { kSpanishButton = 101, kEnglishButton = 102 };
+    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    const TASKDIALOG_BUTTON buttons[] = {
+        {kSpanishButton, L"Español"},
+        {kEnglishButton, L"English"},
+    };
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof config;
+    config.hInstance = GetModuleHandleW(nullptr);
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    config.pszWindowTitle = L"K-On! Houkago Live!! Recompiled";
+    config.pszMainIcon = TD_INFORMATION_ICON;
+    config.pszMainInstruction = L"Elige el idioma de la aplicación / Choose the app language";
+    config.pszContent = L"El idioma del juego se elige aparte, en los ajustes del lanzador.\n"
+                        L"The game language is chosen separately in the launcher settings.";
+    config.cButtons = 2;
+    config.pButtons = buttons;
+    config.nDefaultButton = system == kon::UiLanguage::Spanish ? kSpanishButton : kEnglishButton;
+    int chosen = 0;
+    std::optional<kon::UiLanguage> picked;
+    if (TaskDialogIndirect(&config, &chosen, nullptr, nullptr) == S_OK) {
+        if (chosen == kSpanishButton) picked = kon::UiLanguage::Spanish;
+        else if (chosen == kEnglishButton) picked = kon::UiLanguage::English;
+    }
+    if (!picked) {
+        // Closed without choosing: follow the system language and do not save.
+        kon::ui_language().store(system, std::memory_order_relaxed);
+        return false;
+    }
+    kon::ui_language().store(*picked, std::memory_order_relaxed);
+    kon::write_port_setting(root / "config" / "settings.ini", kon::kUiLanguageKey, kon::ui_language_id(*picked));
+    return true;
+}
 void open_console() {
     if (console_open) return;
     console_open = true;
@@ -40,7 +81,7 @@ void open_console() {
     std::cout << "K-On! Houkago Live!! Recompiled " KON_VERSION_STRING "\n\n";
 }
 void wait_key() {
-    std::cout << "\nPulsa Intro para cerrar." << std::flush;
+    std::cout << "\n" << kon::tr("Pulsa Intro para cerrar.", "Press Enter to close.") << std::flush;
     std::string line;
     std::getline(std::cin, line);
 }
@@ -59,7 +100,9 @@ void restart_launcher(const std::filesystem::path& root, int argc, wchar_t** arg
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, root.wstring().c_str(), &si, &pi))
-        throw std::runtime_error("Se instaló la actualización, pero no se pudo reiniciar el lanzador. Ábrelo de nuevo desde la carpeta del juego");
+        throw std::runtime_error(kon::tr(
+            "Se instaló la actualización, pero no se pudo reiniciar el lanzador. Ábrelo de nuevo desde la carpeta del juego",
+            "The update was installed, but the launcher could not be restarted. Open it again from the game folder"));
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 }
@@ -117,6 +160,11 @@ int wmain(int argc, wchar_t** argv) {
             root = root.parent_path().parent_path();
         }
     }
+    const auto system_language = system_ui_language();
+    std::optional<kon::UiLanguage> saved_ui_language;
+    if (const auto saved = kon::read_port_setting(root / "config" / "settings.ini", kon::kUiLanguageKey))
+        saved_ui_language = kon::parse_ui_language(*saved);
+    kon::ui_language().store(saved_ui_language.value_or(system_language), std::memory_order_relaxed);
 
     std::vector<std::filesystem::path> isos;
     std::vector<std::wstring> game_args;
@@ -136,6 +184,8 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (_wgetenv(L"KON_GAME_EXTRA_ARGS") != nullptr) quick_play = true;
+    if (!saved_ui_language && launch && !quick_play && !check_updates)
+        ask_ui_language(root, system_language);
 
     try {
         {
@@ -161,16 +211,19 @@ int wmain(int argc, wchar_t** argv) {
         if (launch && offer_update_headless(root, argc, argv)) return 0;
         if (!std::filesystem::is_regular_file(build.elf()) || !kon::installed_content_available(root) || !isos.empty()) {
             open_console();
-            std::cout << "Instalación: solo necesitas tu ISO de K-On! Houkago Live!! (japonesa o la traducción inglesa).\n";
+            std::cout << kon::tr("Instalación: solo necesitas tu ISO de K-On! Houkago Live!! (japonesa o la traducción inglesa).\n",
+                "Installation: you only need your K-On! Houkago Live!! ISO (Japanese or the English translation).\n");
             if (kon::install_from_isos(root, isos)) { wait_key(); return 1; }
         }
         if (rebuild) std::filesystem::remove(build.cache() / "built_with.txt");
         if (build.has_toolkit() && !build.up_to_date()) {
             open_console();
-            std::cout << "\nPreparando el juego para tu PC. Solo pasa la primera vez y tras una actualización.\n" << std::flush;
+            std::cout << "\n" << kon::tr("Preparando el juego para tu PC. Solo pasa la primera vez y tras una actualización.\n",
+                "Preparing the game for your PC. Only happens the first time and after an update.\n") << std::flush;
             const auto start = GetTickCount64();
             build.build();
-            std::cout << "\nJuego listo en " << (GetTickCount64() - start + 500) / 1000 << " s.\n" << std::flush;
+            std::cout << "\n" << kon::tr("Juego listo en ", "Game ready in ") << (GetTickCount64() - start + 500) / 1000
+                      << kon::tr(" s.\n", " s.\n") << std::flush;
         }
         if (!launch) return 0;
         const auto exe = kon::launcher_ui_detail::resolve_game_executable(root, build);
@@ -181,7 +234,7 @@ int wmain(int argc, wchar_t** argv) {
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, root.wstring().c_str(), &si, &pi))
-            throw std::runtime_error("No se pudo abrir el juego");
+            throw std::runtime_error(kon::tr("No se pudo abrir el juego", "Could not open the game"));
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return 0;

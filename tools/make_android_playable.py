@@ -92,6 +92,7 @@ def build(args: argparse.Namespace) -> int:
     resources = base.stage_resources(BUILD, icon)
     manifest = base.stage_manifest(BUILD, version_name, version_code)
     licenses = base.stage_licenses(BUILD)
+    base.stage_release_notes(BUILD, version_name, licenses)
     compiled = BUILD / "resources.zip"
     base.run([tools.aapt2, "compile", "--dir", resources, "-o", compiled])
     base_apk = BUILD / "base.apk"

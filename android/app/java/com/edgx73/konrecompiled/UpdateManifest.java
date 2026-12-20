@@ -41,22 +41,28 @@ final class UpdateManifest {
         final long size = object.optLong("size", -1L);
 
         if (versionCode <= 0) {
-            throw new IOException("el manifiesto no declara versionCode");
+            throw new IOException(UiText.tr("el manifiesto no declara versionCode",
+                    "the manifest does not declare versionCode"));
         }
         if (versionName.isEmpty()) {
-            throw new IOException("el manifiesto no declara versionName");
+            throw new IOException(UiText.tr("el manifiesto no declara versionName",
+                    "the manifest does not declare versionName"));
         }
         if (applicationId.isEmpty()) {
-            throw new IOException("el manifiesto no declara applicationId");
+            throw new IOException(UiText.tr("el manifiesto no declara applicationId",
+                    "the manifest does not declare applicationId"));
         }
         if (!sha256.matches("[0-9a-f]{64}")) {
-            throw new IOException("el manifiesto no declara un SHA-256 válido");
+            throw new IOException(UiText.tr("el manifiesto no declara un SHA-256 válido",
+                    "the manifest does not declare a valid SHA-256"));
         }
         if (!signature.isEmpty() && !signature.matches("[0-9a-f]{64}")) {
-            throw new IOException("el manifiesto no declara una firma válida");
+            throw new IOException(UiText.tr("el manifiesto no declara una firma válida",
+                    "the manifest does not declare a valid signature"));
         }
         if (size <= 0) {
-            throw new IOException("el manifiesto no declara el tamaño del APK");
+            throw new IOException(UiText.tr("el manifiesto no declara el tamaño del APK",
+                    "the manifest does not declare the APK size"));
         }
         return new UpdateManifest(versionCode, versionName, applicationId, sha256, signature, size);
     }

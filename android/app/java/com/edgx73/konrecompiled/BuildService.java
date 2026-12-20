@@ -45,6 +45,11 @@ public final class BuildService extends Service {
     }
 
     @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(LocalizedActivity.wrap(base));
+    }
+
+    @Override
     public void onCreate() {
         super.onCreate();
         final NotificationManager manager = getSystemService(NotificationManager.class);

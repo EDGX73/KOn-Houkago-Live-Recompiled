@@ -1,6 +1,7 @@
 #pragma once
 #include "psprecomp/sha256.hpp"
 #include "cpk_index.hpp"
+#include "ui_text.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -20,10 +21,15 @@ struct FileIdentity { const char* path; std::uint64_t size; const char* sha256; 
 
 enum class DiscKind { Japanese, English };
 
-inline constexpr const char* kCompatibleRomsHint =
+inline const char* compatible_roms_hint() {
+    return tr(
     "ROM compatible: ISO o CSO de PSP de K-On! Houkago Live!! (ULJM05709), "
     "japonesa original o parcheada al inglés para PSP (xdelta o instalador de Frain_Breeze). "
-    "No sirve la versión HD de PS3 (BLJM60472/NPJB40002).";
+    "No sirve la versión HD de PS3 (BLJM60472/NPJB40002).",
+        "Compatible ROM: PSP ISO or CSO of K-On! Houkago Live!! (ULJM05709), "
+        "original Japanese or patched to English for PSP (xdelta or Frain_Breeze's installer). "
+        "The PS3 HD version (BLJM60472/NPJB40002) does not work.");
+}
 
 inline bool ascii_iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
@@ -263,23 +269,29 @@ inline bool normalize_verified_executable(const std::filesystem::path& source,
 // from the first 16 bytes of a file so the user gets actionable guidance.
 inline std::string detect_unsupported_container(std::string_view head) {
     if (head.size() >= 4 && std::memcmp(head.data(), "PK\x03\x04", 4) == 0) {
-        return "Has seleccionado un archivo .zip sin descomprimir. Descomprime primero el .zip para obtener el archivo .iso o .cso de PSP (ULJM05709) y vuelve a intentarlo.";
+        return tr("Has seleccionado un archivo .zip sin descomprimir. Descomprime primero el .zip para obtener el archivo .iso o .cso de PSP (ULJM05709) y vuelve a intentarlo.",
+            "You chose a .zip file. Extract it first to get the PSP .iso or .cso file (ULJM05709) and try again.");
     }
     if (head.size() >= 6 && std::memcmp(head.data(), "7z\xBC\xAF\x27\x1C", 6) == 0) {
-        return "Has seleccionado un archivo .7z comprimido. Descomprímelo primero con 7-Zip o WinRAR para obtener el .iso o .cso de PSP (ULJM05709).";
+        return tr("Has seleccionado un archivo .7z comprimido. Descomprímelo primero con 7-Zip o WinRAR para obtener el .iso o .cso de PSP (ULJM05709).",
+            "You chose a compressed .7z file. Extract it first with 7-Zip or WinRAR to get the PSP .iso or .cso file (ULJM05709).");
     }
     if (head.size() >= 4 && std::memcmp(head.data(), "Rar!", 4) == 0) {
-        return "Has seleccionado un archivo .rar comprimido. Descomprímelo primero para obtener el archivo .iso o .cso de PSP (ULJM05709).";
+        return tr("Has seleccionado un archivo .rar comprimido. Descomprímelo primero para obtener el archivo .iso o .cso de PSP (ULJM05709).",
+            "You chose a compressed .rar file. Extract it first to get the PSP .iso or .cso file (ULJM05709).");
     }
     if (head.size() >= 3 && static_cast<unsigned char>(head[0]) == 0xD6u
         && static_cast<unsigned char>(head[1]) == 0xC3u && static_cast<unsigned char>(head[2]) == 0xC4u) {
-        return "Has seleccionado un archivo de parche .xdelta, no una ISO del juego. Aplica primero ese parche sobre tu ISO japonesa limpia de PSP (ULJM05709) con xdelta UI y selecciona la ISO resultante.";
+        return tr("Has seleccionado un archivo de parche .xdelta, no una ISO del juego. Aplica primero ese parche sobre tu ISO japonesa limpia de PSP (ULJM05709) con xdelta UI y selecciona la ISO resultante.",
+            "You chose an .xdelta patch, not an ISO of the game. Apply the patch to your clean Japanese PSP ISO (ULJM05709) with xdelta UI first, then choose the resulting ISO.");
     }
     if (head.size() >= 4 && std::memcmp(head.data(), "\x00" "PBP", 4) == 0) {
-        return "Has seleccionado un archivo EBOOT.PBP, que no está soportado directamente. Necesitas la imagen de disco .iso o .cso de PSP de K-On! Houkago Live!! (ULJM05709).";
+        return tr("Has seleccionado un archivo EBOOT.PBP, que no está soportado directamente. Necesitas la imagen de disco .iso o .cso de PSP de K-On! Houkago Live!! (ULJM05709).",
+            "You chose an EBOOT.PBP file, which is not supported. You need the PSP .iso or .cso disc image of K-On! Houkago Live!! (ULJM05709).");
     }
     if (head.size() >= 4 && std::memcmp(head.data(), "ZISO", 4) == 0) {
-        return "Has seleccionado una imagen comprimida ZSO/ZISO (LZ4). Descomprímela a .iso o .cso estándar antes de instalarla.";
+        return tr("Has seleccionado una imagen comprimida ZSO/ZISO (LZ4). Descomprímela a .iso o .cso estándar antes de instalarla.",
+            "You chose a compressed ZSO/ZISO (LZ4) image. Convert it to a standard .iso or .cso before installing it.");
     }
     return {};
 }
@@ -381,7 +393,7 @@ inline const char* disc_language(DiscKind kind) noexcept {
 }
 
 inline const char* disc_label(DiscKind kind) noexcept {
-    return kind == DiscKind::Japanese ? "japonesa" : "inglesa";
+    return kind == DiscKind::Japanese ? tr("japonesa", "Japanese") : tr("inglesa", "English");
 }
 
 inline std::string describe_disc_problem(const std::filesystem::path& root, DiscKind kind, bool allow_resigned_eboot = false) {
@@ -395,20 +407,26 @@ inline std::string describe_disc_problem(const std::filesystem::path& root, Disc
         }
     }
     if (!exec_ok) {
-        return "El EBOOT.BIN de esta ISO no coincide con K-On! Houkago Live!! de PSP (ULJM05709). "
-               "Si usas un parche inglés, aplícalo sobre una ISO japonesa limpia de PSP (ULJM05709) con la versión PSP del parche de Frain_Breeze (no la versión HD de PS3).";
+        return tr("El EBOOT.BIN de esta ISO no coincide con K-On! Houkago Live!! de PSP (ULJM05709). "
+               "Si usas un parche inglés, aplícalo sobre una ISO japonesa limpia de PSP (ULJM05709) con la versión PSP del parche de Frain_Breeze (no la versión HD de PS3).",
+               "The EBOOT.BIN in this ISO does not match K-On! Houkago Live!! for PSP (ULJM05709). "
+               "If you use an English patch, apply the PSP version of Frain_Breeze's patch (not the PS3 HD one) to a clean Japanese PSP ISO (ULJM05709).");
     }
     if (!valid_kon_snd_cpk(root / "PSP_GAME/USRDIR/snd.cpk")) {
-        return "snd.cpk no es un archivo de sonido válido de K-On! Houkago Live!! (ULJM05709): la ISO está dañada o incompleta. Vuelve a volcar tu ISO de PSP.";
+        return tr("snd.cpk no es un archivo de sonido válido de K-On! Houkago Live!! (ULJM05709): la ISO está dañada o incompleta. Vuelve a volcar tu ISO de PSP.",
+            "snd.cpk is not a valid sound file of K-On! Houkago Live!! (ULJM05709): the ISO is damaged or incomplete. Dump your PSP disc again.");
     }
     if (kind == DiscKind::Japanese) {
         if (!matches(root, jp_std) && !valid_kon_std_cpk(root / "PSP_GAME/USRDIR/std.cpk")) {
-            return "std.cpk no coincide con el disco japonés original ULJM05709 (ISO dañada o incompleta). Vuelve a volcar tu ISO de PSP.";
+            return tr("std.cpk no coincide con el disco japonés original ULJM05709 (ISO dañada o incompleta). Vuelve a volcar tu ISO de PSP.",
+            "std.cpk does not match the original Japanese disc ULJM05709 (damaged or incomplete ISO). Dump your PSP disc again.");
         }
     } else {
         if (!valid_kon_std_cpk(root / "PSP_GAME/USRDIR/std.cpk")) {
-            return "std.cpk no es un archivo CPK válido de K-On! Houkago Live!! (ISO dañada, truncada o de otra versión). "
-                   "Asegúrate de usar la ISO de PSP ULJM05709 (no la versión HD de PS3) y de que el parcheador haya terminado sin cortes.";
+            return tr("std.cpk no es un archivo CPK válido de K-On! Houkago Live!! (ISO dañada, truncada o de otra versión). "
+                   "Asegúrate de usar la ISO de PSP ULJM05709 (no la versión HD de PS3) y de que el parcheador haya terminado sin cortes.",
+                   "std.cpk is not a valid CPK file of K-On! Houkago Live!! (damaged, truncated or different version). "
+                   "Use the PSP ISO ULJM05709 (not the PS3 HD version) and check that the patcher finished without interruptions.");
         }
     }
     return {};
@@ -422,7 +440,7 @@ inline bool valid_disc(const std::filesystem::path& root, DiscKind kind) {
 // handles jp/ containing only the sound bank after an English-only installation.
 inline void publish(const std::filesystem::path& staging,const std::filesystem::path& target){
     namespace fs=std::filesystem;
-    if(!fs::exists(staging))throw std::runtime_error("Falta la extracción preparada");
+    if(!fs::exists(staging))throw std::runtime_error(tr("Falta la extracción preparada","The prepared extraction is missing"));
     auto backup=target;
     backup+=".previous-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const bool previous=fs::exists(target);

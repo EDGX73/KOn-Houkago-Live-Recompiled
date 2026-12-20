@@ -108,7 +108,7 @@ y redactaba `SHA256SUMS.txt` a mano.
    incluye runtime, toolchain, avisos y fuentes correspondientes, pero **sin
    datos ni código del juego** (nada de ISO, EBOOT, CPK, corpus, `pkon.elf`,
    `libkon_game.so`, partidas ni claves). Para la 0.7.0 (ARM64,
-   `versionCode` 700 por defecto):
+   `versionCode` 800 por defecto):
 
    ```powershell
    python tools\make_android_public.py --abis arm64-v8a `

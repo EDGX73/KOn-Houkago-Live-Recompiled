@@ -157,7 +157,8 @@ final class TuCache {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (java.security.NoSuchAlgorithmException error) {
-            throw new IllegalStateException("SHA-256 no disponible", error);
+            throw new IllegalStateException(UiText.tr("SHA-256 no disponible",
+                    "SHA-256 not available"), error);
         }
     }
 

@@ -28,8 +28,15 @@
 #include "native_logic_rate.hpp"
 #include "native_renderer_state.hpp"
 #include "native_video_settings.hpp"
+#include "native_game_menu.hpp"
+#include "native_auto_video.hpp"
+#include "native_stats.hpp"
+#include "ui_text.hpp"
 #include "native_settings_fps.hpp"
 #include "native_port_settings.hpp"
+#include "session_log.hpp"
+#include <cctype>
+#include <iomanip>
 #include "host_headphones.hpp"
 #include "control_replay.hpp"
 #include "cpk_index.hpp"
@@ -42,6 +49,7 @@
 #ifdef __ANDROID__
 #include "../android/game_module_abi.hpp"
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 #include <array>
 #include <unordered_map>
@@ -85,6 +93,57 @@ namespace psprecomp {
 void set_runtime_post_import_hook(void (*hook)(Runtime&,AllegrexContext&)) noexcept;
 }
 namespace {
+std::string session_local_time_text(){
+    const auto now=std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local,&now);
+#else
+    localtime_r(&now,&local);
+#endif
+    char when[32]{};std::strftime(when,sizeof when,"%Y-%m-%d %H:%M:%S",&local);return when;
+}
+std::string session_os_text(){
+#ifdef _WIN32
+    OSVERSIONINFOW version{};version.dwOSVersionInfoSize=sizeof version;GetVersionExW(&version);
+    return "platform=windows version="+std::to_string(version.dwMajorVersion)+"."+std::to_string(version.dwMinorVersion)+" build="+std::to_string(version.dwBuildNumber);
+#elif defined(__ANDROID__)
+    char release[PROP_VALUE_MAX]{},sdk[PROP_VALUE_MAX]{};
+    __system_property_get("ro.build.version.release",release);__system_property_get("ro.build.version.sdk",sdk);
+    return "platform=android release="+std::string(release[0]?release:"unknown")+" sdk="+std::string(sdk[0]?sdk:"unknown");
+#else
+    return "platform=unknown";
+#endif
+}
+unsigned session_process_memory_mb(){
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if(K32GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof counters))return unsigned(counters.WorkingSetSize>>20);
+#elif defined(__ANDROID__)
+    std::ifstream input("/proc/self/statm");
+    unsigned long total=0,resident=0;
+    if(input>>total>>resident){const long page=sysconf(_SC_PAGESIZE);if(page>0)return unsigned((double(resident)*double(page))/(1024.0*1024.0));}
+#endif
+    return 0;
+}
+std::optional<double> session_gpu_temperature(const std::string& adapter){
+#ifdef _WIN32
+    return kon::WindowsStats::gpu_temperature(adapter);
+#else
+    (void)adapter;return std::nullopt;
+#endif
+}
+std::string session_error_category(const std::string& message){
+    std::string lower;lower.reserve(message.size());
+    for(const char c:message)lower+=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto has=[&](const char* text){return lower.find(text)!=std::string::npos;};
+    if(has("audio") || has("pcm") || has("atrac") || has("mixer") || has("waveout"))return "audio";
+    if(has("vulkan") || has("gpu") || has("swapchain"))return "vulkan";
+    if(has("present"))return "presenter";
+    if(has("network") || has("adhoc") || has("upnp") || has("net_"))return "network";
+    if(has("render") || has("ge ") || has("framebuffer"))return "renderer";
+    return {};
+}
 constexpr std::uint32_t kReturnPc=0x08000100u;
 constexpr std::uint32_t kSettingsFpsScratch=0x08400000u; // kernel RAM, outside the game's partition
 constexpr const char* kElfHash="eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1";
@@ -113,35 +172,101 @@ struct DiagnosticCalls : std::vector<std::string> {
         "DcacheWritebackRange ", "DcacheWritebackInvalidateRange ",
         "ReferSemaStatus ", "CtrlPeekBufferPositive ", "DisplayWaitVblankStartMultiCB ",
         "CancelSema ", "SleepThread ", "WakeupThread ", "AtracDecodeOriginal "};
-    std::array<std::uint64_t,sampled_prefixes.size()> seen{},omitted{};
+    enum Prefix : unsigned {
+        Schedule, Wait, AudioOutput, AtracService, CtrlReadBuffer, GeListFinished, GeFinishCallback,
+        DisplaySetFrameBuffer, GeListArgs, GeEnqueue, DcacheWritebackRange, DcacheWritebackInvalidateRange,
+        ReferSemaStatus, CtrlPeekBuffer, DisplayWaitVblankMulti, CancelSema, SleepThread, WakeupThread,
+        AtracDecodeOriginal, Unsampled=sampled_prefixes.size()};
+    static constexpr unsigned kMaxArgs=5;
+    std::array<std::atomic<std::uint64_t>,sampled_prefixes.size()> seen{},omitted{};
     mutable std::mutex mutex_;
+    DiagnosticCalls(){for(auto& v:seen)v.store(0,std::memory_order_relaxed);for(auto& v:omitted)v.store(0,std::memory_order_relaxed);}
+    static bool result_error(std::uint32_t value){return (value&0xF0000000u)==0x80000000u;}
+    static std::string format_message(const char* format,const std::array<std::uint64_t,kMaxArgs>& args,std::string_view text){
+        if(!format)return std::string(text);
+        std::string out;out.reserve(text.size()+64);unsigned arg=0;
+        for(const char* p=format;*p;){
+            if(*p!='%'){out.push_back(*p++);continue;}
+            const char token=*++p;if(!token)break;++p;
+            if(token=='u')out+=std::to_string(args[arg++]);
+            else if(token=='d')out+=std::to_string(std::bit_cast<std::int64_t>(args[arg++]));
+            else if(token=='x')out+=psprecomp::hex32(static_cast<std::uint32_t>(args[arg++]));
+            else if(token=='s')out+=text;
+            else{out.push_back('%');out.push_back(token);}
+        }
+        return out;
+    }
+    struct RecentEntry {
+        const char* format=nullptr;
+        std::array<std::uint64_t,kMaxArgs> args{};
+        std::string text;
+        std::string render() const{return DiagnosticCalls::format_message(format,args,text);}
+    };
     void push_back(std::string message){
         std::lock_guard lock(mutex_);
         if(!stream){std::vector<std::string>::push_back(std::move(message));return;}
         // Bound repetitive disk diagnostics; preserve errors and the first
         // 64 observations, then emit powers of two with exact aggregate counts.
         for(unsigned n=0;n<sampled_prefixes.size();++n)if(message.starts_with(sampled_prefixes[n])){
-            const auto count=++seen[n];
+            const auto count=seen[n].fetch_add(1,std::memory_order_relaxed)+1;
             const bool error=message.find("result=0x8")!=std::string::npos;
-            if(!trace_all && !error && count>64 && (count&(count-1u))){++omitted[n];return;}
+            if(!trace_all && !error && count>64 && (count&(count-1u))){omitted[n].fetch_add(1,std::memory_order_relaxed);return;}
             break;
         }
         *stream<<"HLE: "<<message<<'\n';
-        recent_[recent_next_++%recent_.size()]=std::move(message);
+        auto& entry=recent_[recent_next_++%recent_.size()];entry.format=nullptr;entry.text=std::move(message);
+    }
+    template<class... Args>
+    static std::array<std::uint64_t,kMaxArgs> pack_args(Args... args){
+        std::array<std::uint64_t,kMaxArgs> values{};unsigned n=0;
+        ((values[n++]=static_cast<std::uint64_t>(args)),...);(void)n;return values;
+    }
+    bool sampled_out(Prefix prefix,bool error){
+        if(prefix==Unsampled)return false;
+        const auto count=seen[prefix].fetch_add(1,std::memory_order_relaxed)+1;
+        if(!trace_all && !error && count>64 && (count&(count-1u))){omitted[prefix].fetch_add(1,std::memory_order_relaxed);return true;}
+        return false;
+    }
+    void emit(const char* format,const std::array<std::uint64_t,kMaxArgs>& args,std::string_view text){
+        auto message=format_message(format,args,text);
+        std::lock_guard lock(mutex_);
+        *stream<<"HLE: "<<message<<'\n';
+        auto& entry=recent_[recent_next_++%recent_.size()];entry.format=format;entry.args=args;entry.text.assign(text);
+    }
+    // Format only when the sampling rule records the line; most hot calls skip it.
+    template<class... Args>
+    void sample(Prefix prefix,const char* format,bool error,Args... args){
+        static_assert(sizeof...(Args)<=kMaxArgs);
+        if(!stream){auto message=format_message(format,pack_args(args...),{});std::lock_guard lock(mutex_);std::vector<std::string>::push_back(std::move(message));return;}
+        if(sampled_out(prefix,error))return;
+        emit(format,pack_args(args...),{});
+    }
+    template<class... Args>
+    void sample_text(Prefix prefix,const char* format,bool error,std::string_view text,Args... args){
+        static_assert(sizeof...(Args)<=kMaxArgs);
+        if(!stream){auto message=format_message(format,pack_args(args...),text);std::lock_guard lock(mutex_);std::vector<std::string>::push_back(std::move(message));return;}
+        if(sampled_out(prefix,error))return;
+        emit(format,pack_args(args...),text);
+    }
+    template<class F>
+    void sample_lazy(Prefix prefix,const char* format,bool error,F&& provider){
+        if(!stream){auto message=format_message(format,provider(),{});std::lock_guard lock(mutex_);std::vector<std::string>::push_back(std::move(message));return;}
+        if(sampled_out(prefix,error))return;
+        emit(format,provider(),{});
     }
     // Last calls, oldest first (streamed runs keep only these in memory).
     std::vector<std::string> recent(std::size_t count) const{
         std::lock_guard lock(mutex_);
         std::vector<std::string> out;
         if(!stream){for(auto n=size()>count?size()-count:0;n<size();++n)out.push_back((*this)[n]);return out;}
-        const auto have=std::min<std::size_t>({count,recent_next_,recent_.size()});
-        for(auto n=recent_next_-have;n<recent_next_;++n)out.push_back(recent_[n%recent_.size()]);
+        const auto have=std::min<std::size_t>({count,recent_next_,recent_.size()});out.reserve(have);
+        for(auto n=recent_next_-have;n<recent_next_;++n)out.push_back(recent_[n%recent_.size()].render());
         return out;
     }
-    std::array<std::string,160> recent_;std::size_t recent_next_=0;
+    std::array<RecentEntry,160> recent_;std::size_t recent_next_=0;
     void summarize(std::ostream& output) const {
         std::lock_guard lock(mutex_);
-        for(unsigned n=0;n<seen.size();++n)if(seen[n])output<<"native_hle_diagnostics prefix=\""<<sampled_prefixes[n]<<"\" observed="<<seen[n]<<" omitted="<<omitted[n]<<'\n';
+        for(unsigned n=0;n<seen.size();++n){const auto observed=seen[n].load(std::memory_order_relaxed);if(observed)output<<"native_hle_diagnostics prefix=\""<<sampled_prefixes[n]<<"\" observed="<<observed<<" omitted="<<omitted[n].load(std::memory_order_relaxed)<<'\n';}
     }
 };
 struct DiagnosticRedirect {
@@ -166,6 +291,9 @@ public:
     DiagnosticCalls calls;
     bool stop_after_visible_frame=false;
     bool trace_render=false;
+    std::uint64_t ready_epoch_=0;
+    struct TimeoutCandidate {Thread* thread;unsigned flags;};
+    std::vector<TimeoutCandidate> timeout_candidates_;
     std::uint64_t runtime_limit_us=0;
     // --stop-on-result[=ms]: stop the runtime this long after the results screen
     // is loaded (native_activity.hpp on_results). --hold-on-stop keeps it visible.
@@ -220,6 +348,7 @@ public:
         }else{pad=kon::read_host_pad(display_.focused());pad.buttons|=display_.peek_key_presses();}
         // Settings screen FPS row: Left/Right choose the rate (not seen by the game).
         const auto unfiltered=pad.buttons;
+        if(menu_buttons_.filter(pad,kon::NativeWindow::host_us(),kon::GameMenu::instance().open.load(std::memory_order_relaxed)))display_.request_menu();
         const auto changed=settings_fps_?settings_fps_->filter(pad.buttons):0u;
         // Keyboard presses stay latched until the game reads them; those the
         // Video row keeps from the game are delivered here, so the next press counts.
@@ -239,12 +368,26 @@ public:
             settings_fps_=std::make_unique<kon::NativeSettingsFps>(rt.memory(),kSettingsFpsScratch,kon::NativeSettingsFps::kScratchBytes);
     }
     std::unique_ptr<kon::NativeSettingsFps> settings_fps_;
+    kon::MenuButtons menu_buttons_;kon::StatsSampler stats_sampler_;
+    // The in-game menu stops the game, except in local or online play, where
+    // the other consoles go on and a stopped one would lose the connection.
+    bool held_by_host(){
+        auto& menu=kon::GameMenu::instance();
+        menu.in_song.store(activity_.in_song(),std::memory_order_relaxed);
+        menu.network.store(adhocctl_initialized_ || adhoc_initialized_,std::memory_order_relaxed);
+#ifdef __ANDROID__
+        if(!display_.focused())return true;
+#endif
+        return menu.open.load() && !menu.network.load(std::memory_order_relaxed);
+    }
     std::filesystem::path port_settings_path;
     std::filesystem::path port_settings_file()const{return port_settings_path.empty()?content_.root()/"config"/"settings.ini":port_settings_path;}
     void apply_fps_choice(){
         const auto fps=settings_fps_->rate();logic_rate.set_target(fps);
+        if(auto_video_on){auto_video_on=false;kon::GameMenu::instance().auto_video=false;kon::write_port_setting(port_settings_file(),"video_auto","0");}
         const bool saved=kon::write_port_setting(port_settings_file(),"logic_fps",std::to_string(fps));
         calls.push_back("SettingsFps rate="+std::to_string(fps)+" saved="+std::to_string(saved));
+        kon::session_log().write("setting logic_fps="+std::to_string(fps)+" saved="+std::to_string(saved));
     }
     // Android video settings (GameActivity.nativeSetVideo -> kon::request_video):
     // applied at the next logic frame. The PC frame-rate patch only works when
@@ -252,15 +395,35 @@ public:
     // built on the phone links its own copy (android/host_symbols.cpp, 30 FPS), so
     // raising the rate there would run the game at 2x speed. KON_ANDROID_LOGIC_RATE
     // forces it for an explicit test once G-CG has fixed the module.
+    // On Android the app has already saved the choice; writing it again from
+    // this thread could undo what it saves next.
+    bool save_video_setting(const char* key,const std::string& value){
+#ifdef __ANDROID__
+        (void)key;(void)value;return true;
+#else
+        return kon::write_port_setting(port_settings_file(),key,value);
+#endif
+    }
     void apply_video_request(){
         kon::VideoRequest request;
         if(!kon::take_video_request(request))return;
+        // Automatic quality chooses these two itself (see auto_video_frame).
+        if(auto_video_on){request.fps=request.scale=0;}
+        {
+            std::string changes;
+            const auto add=[&](const std::string& text){if(!changes.empty())changes+=' ';changes+=text;};
+            if(request.scale)add("scale="+std::to_string(request.scale));
+            if(request.show_fps>=0)add("show_fps="+std::to_string(request.show_fps));
+            if(request.fullscreen>=0)add("fullscreen="+std::to_string(request.fullscreen));
+            if(request.fps)add("fps="+std::to_string(request.fps));
+            if(!changes.empty())kon::session_log().write("setting video "+changes);
+        }
         if(request.scale){
             if(gpu_raster_backend_){
                 const auto scale=std::clamp(request.scale,1u,4u);
                 adaptive_scale.reset(scale);
-                renderer_.request_internal_scale(scale);
-                const bool saved=kon::write_port_setting(port_settings_file(),"internal_scale",std::to_string(scale));
+                renderer_.request_internal_scale(scale);kon::GameMenu::instance().scale=scale;
+                const bool saved=save_video_setting("internal_scale",std::to_string(scale));
                 calls.push_back("VideoSettings internal_scale="+std::to_string(scale)+" saved="+std::to_string(saved));
             }else{
                 static bool told=false;
@@ -269,7 +432,7 @@ public:
         }
         if(request.show_fps>=0){
             kon::NativeWindow::show_fps()=request.show_fps!=0;
-            kon::write_port_setting(port_settings_file(),"show_fps",request.show_fps?"1":"0");
+            save_video_setting("show_fps",request.show_fps?"1":"0");
             calls.push_back("VideoSettings show_fps="+std::to_string(request.show_fps));
         }
         if(request.fullscreen>=0){
@@ -288,14 +451,86 @@ public:
             }
             if(!gpu_raster_backend_ && fps>60){static bool told60=false;if(!told60){told60=true;std::cout<<"video_settings_fps_clamped="<<fps<<" max=60 reason=cpu_renderer\n";}fps=60;}
 #endif
-            logic_rate.set_target(fps);
+            logic_rate.set_target(fps);kon::GameMenu::instance().fps=fps;
 #ifdef __ANDROID__
             kon::android_window::set_target_fps(fps);
 #endif
             std::cout<<"logic_rate_fps="<<fps<<'\n';
-            kon::write_port_setting(port_settings_file(),"logic_fps",std::to_string(fps));
+            save_video_setting("logic_fps",std::to_string(fps));
             calls.push_back("VideoSettings logic_fps="+std::to_string(fps));
         }
+    }
+    // Automatic quality (docs/AUTOAJUSTE.md). `auto_video_allowed` is false in
+    // tests with explicit rates and in builds without the Vulkan rasterizer.
+    kon::AutoVideo auto_video;bool auto_video_allowed=false,auto_video_on=false;unsigned menu_closed_=0;
+    static bool auto_video_saved(const std::filesystem::path& file){
+        if(const auto mode=kon::read_port_setting(file,"video_auto");mode && !mode->empty())return *mode=="1";
+        return !kon::read_port_setting(file,"logic_fps") && !kon::read_port_setting(file,"internal_scale");
+    }
+    static unsigned saved_number(const std::filesystem::path& file,const char* key){
+        const auto saved=kon::read_port_setting(file,key);if(!saved)return 0;
+        try{return unsigned(std::stoul(*saved));}catch(const std::exception&){return 0;}
+    }
+    // Refresh rate and height of the screen: the app writes them on Android.
+    void start_auto_video(){
+        const auto file=port_settings_file();unsigned hz=saved_number(file,"screen_hz"),height=saved_number(file,"screen_height");
+#ifdef _WIN32
+        hz=height=0;DEVMODEW mode{};mode.dmSize=sizeof(mode);
+        if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&mode)){height=mode.dmPelsHeight;hz=mode.dmDisplayFrequency>1?mode.dmDisplayFrequency:0;}
+#endif
+        auto_video.start(hz?hz:60u,height?height:1080u,{saved_number(file,"auto_fps"),saved_number(file,"auto_scale"),saved_number(file,"auto_hz"),saved_number(file,"auto_tries")});
+        auto_video_on=true;kon::GameMenu::instance().auto_video=true;
+    }
+    void apply_auto_video(const char* reason){
+        const auto choice=auto_video.choice();
+        logic_rate.set_target(choice.fps);renderer_.request_internal_scale(choice.scale);
+        kon::GameMenu::instance().fps=choice.fps;kon::GameMenu::instance().scale=choice.scale;
+        if(settings_fps_){settings_fps_->set_rate(choice.fps);settings_fps_->set_scale(choice.scale);}
+#ifdef __ANDROID__
+        kon::android_window::set_target_fps(choice.fps);
+        __android_log_print(ANDROID_LOG_INFO,"kon","auto_video=%u/%ux screen=%u reason=%s delivered=%.2f late=%.2f",choice.fps,choice.scale,auto_video.hz(),reason,auto_video.measured_rate(),auto_video.measured_late());
+#endif
+        std::cout<<"auto_video fps="<<choice.fps<<" scale="<<choice.scale<<" screen_hz="<<auto_video.hz()<<" reason="<<reason<<" delivered="<<auto_video.measured_rate()<<" late="<<auto_video.measured_late()<<'\n';
+        {
+            char line[256];
+            std::snprintf(line,sizeof line,"auto_video fps=%u scale=%u screen_hz=%u reason=%s delivered=%.2f late=%.2f",choice.fps,choice.scale,auto_video.hz(),reason,auto_video.measured_rate(),auto_video.measured_late());
+            kon::session_log().write(line);
+        }
+        save_auto_video();
+    }
+    void save_auto_video(){
+        const auto choice=auto_video.choice();
+        kon::PortSettings changes{{"video_auto","1"},{"logic_fps",std::to_string(choice.fps)},{"internal_scale",std::to_string(choice.scale)}};
+        if(auto_video.take_learned()){
+            const auto learned=auto_video.learned();
+            changes["auto_fps"]=std::to_string(learned.fps);changes["auto_scale"]=std::to_string(learned.scale);
+            changes["auto_hz"]=std::to_string(learned.hz);changes["auto_tries"]=std::to_string(learned.tries);
+        }
+        kon::write_port_settings(port_settings_file(),changes);
+    }
+    // The menu saves its choice in settings.ini: read it when the menu closes.
+    void follow_video_mode(){
+        const auto closed=kon::GameMenu::instance().closed.load();
+        if(closed==menu_closed_ || !auto_video_allowed)return;
+        menu_closed_=closed;
+        const auto file=port_settings_file();const bool on=auto_video_saved(file);
+        if(on && (!auto_video_on || !saved_number(file,"auto_fps"))){
+            const auto before=auto_video.choice();const bool was_on=auto_video_on;
+            if(was_on && auto_video.learned().fps==0)return; // nothing learned yet: already at the top
+            start_auto_video();if(!was_on || !(before==auto_video.choice()))apply_auto_video("menu");
+        }else if(!on && auto_video_on){
+            auto_video_on=false;kon::GameMenu::instance().auto_video=false;
+            kon::session_log().write("auto_video off reason=menu");
+            kon::request_video({.fps=saved_number(file,"logic_fps"),.scale=saved_number(file,"internal_scale")});
+        }
+    }
+    void auto_video_frame(std::uint64_t now,std::uint64_t work_us){
+        if(!auto_video_on || kon::GameMenu::instance().open.load())return;
+#ifdef __ANDROID__
+        if(auto_video.panel(kon::platform::DisplayPhase::instance().period_us.load(std::memory_order_relaxed),now)){kon::write_port_setting(port_settings_file(),"panel_hz",std::to_string(auto_video.hz()));apply_auto_video("panel");return;}
+#endif
+        if(auto_video.frame(now,work_us,adaptive_in_3d))apply_auto_video("slow");
+        else if(auto_video.learned_pending())save_auto_video();
     }
     // Diagnostic (KON_SCALE_SCHEDULE="ms:scale,ms:scale,..."): requests
     // internal scales at those run times, as the Settings row does.
@@ -315,6 +550,7 @@ public:
         const bool full=settings_fps_->fullscreen();display_.set_fullscreen(full);
         const bool saved=kon::write_port_setting(port_settings_file(),"fullscreen",full?"1":"0");
         calls.push_back("SettingsScreen fullscreen="+std::to_string(full)+" saved="+std::to_string(saved));
+        kon::session_log().write(std::string("setting fullscreen=")+(full?"1":"0")+" saved="+std::to_string(saved));
     }
     bool window_fullscreen_=false;
     // Ad hoc multiplayer state (handlers registered by the game, pending
@@ -377,7 +613,8 @@ public:
         if(action==A::Host){
             if(!net.online_host(kOnlinePort)){
                 std::lock_guard lock(online_mutex_);
-                online_note_="No se pudo crear la sala: el puerto TCP 41700 puede estar ocupado por otra instancia del juego, o no hay red. Ciérrala o comprueba la conexión y vuelve a intentarlo.";
+                online_note_=kon::tr("No se pudo crear la sala: el puerto TCP 41700 puede estar ocupado por otra instancia del juego, o no hay red. Ciérrala o comprueba la conexión y vuelve a intentarlo.","The room could not be created: TCP port 41700 may be in use by another copy of the game, or there is no network. Close it or check the connection and try again.");
+                kon::session_log().write("warning network host_failed port=41700");
                 return {};
             }
             std::lock_guard lock(online_mutex_);
@@ -386,22 +623,25 @@ public:
             if(!upnp_busy_ && !(upnp_ && upnp_->mapped) && !std::getenv("KON_ONLINE_NO_UPNP")){
                 upnp_busy_=true;if(upnp_thread_.joinable())upnp_thread_.join();
                 upnp_thread_=std::thread([this]{auto m=std::make_unique<kon::UpnpMapping>(kon::UpnpMapping::open(kOnlinePort));
-                    std::lock_guard l(online_mutex_);calls.push_back("OnlineUpnp mapped="+std::to_string(m->mapped)+" external="+m->external_ip+" error="+m->error);upnp_=std::move(m);upnp_busy_=false;});
+                    std::lock_guard l(online_mutex_);calls.push_back("OnlineUpnp mapped="+std::to_string(m->mapped)+" external="+m->external_ip+" error="+m->error);
+                    if(m->mapped)kon::session_log().write("network upnp mapped=1");
+                    else{kon::session_log().write("warning network upnp mapped=0");if(!m->error.empty())kon::session_log().once("network_upnp_error","warning network upnp reason=router_or_offline");}
+                    upnp_=std::move(m);upnp_busy_=false;});
             }
-            calls.push_back("OnlineHost port="+std::to_string(kOnlinePort));return {};
+            calls.push_back("OnlineHost port="+std::to_string(kOnlinePort));kon::session_log().write("network host_started port="+std::to_string(kOnlinePort));return {};
         }
         if(action==A::Join){
-            if(narrow(text).empty()){std::lock_guard lock(online_mutex_);online_note_="Escribe el código de la sala de tu amigo.";return {};}
+            if(narrow(text).empty()){std::lock_guard lock(online_mutex_);online_note_=kon::tr("Escribe el código de la sala de tu amigo.","Enter your friend's room code.");return {};}
             const auto room=kon::parse_room_code(narrow(text));
-            if(!room){std::lock_guard lock(online_mutex_);online_note_="Ese código no es válido: debe tener 10 o 29 letras y números (o dirección:puerto).";return {};}
+            if(!room){std::lock_guard lock(online_mutex_);online_note_=kon::tr("Ese código no es válido: debe tener 10 o 29 letras y números (o dirección:puerto).","That code is not valid: it must have 10 or 29 letters and digits (or address:port).");kon::session_log().write("warning network join_code_invalid");return {};}
             {std::lock_guard lock(online_mutex_);online_note_.clear();}
             net.online_join(room->host,room->port);std::lock_guard lock(online_mutex_);online_hosting_=false;online_joined_=narrow(text);
-            calls.push_back("OnlineJoin host="+room->host+" port="+std::to_string(room->port));return {};
+            calls.push_back("OnlineJoin host="+room->host+" port="+std::to_string(room->port));kon::session_log().write("network join_started port="+std::to_string(room->port));return {};
         }
-        if(action==A::Leave){net.online_leave();std::lock_guard lock(online_mutex_);online_hosting_=false;online_joined_.clear();online_note_.clear();if(upnp_)upnp_->close();calls.push_back("OnlineLeave");return {};}
+        if(action==A::Leave){net.online_leave();std::lock_guard lock(online_mutex_);online_hosting_=false;online_joined_.clear();online_note_.clear();if(upnp_)upnp_->close();calls.push_back("OnlineLeave");kon::session_log().write("network leave");return {};}
         if(action==A::Code){
             {std::lock_guard lock(online_mutex_);
-             if(!online_hosting_){online_note_="Crea una sala antes de copiar el código.";return {};}
+             if(!online_hosting_){online_note_=kon::tr("Crea una sala antes de copiar el código.","Create a room before copying the code.");return {};}
              online_note_.clear();}
             const auto codes=room_codes();
             return wide(!codes.internet.empty()?codes.internet:!codes.vpn.empty()?codes.vpn.front().second:!codes.ipv6.empty()?codes.ipv6:codes.lan);
@@ -411,25 +651,25 @@ public:
         const auto state=net.online();std::string out;bool hosting,busy;std::string joined;kon::UpnpMapping upnp_view;
         {std::lock_guard lock(online_mutex_);hosting=online_hosting_;busy=upnp_busy_;joined=online_joined_;if(upnp_){upnp_view.mapped=upnp_->mapped;upnp_view.external_ip=upnp_->external_ip;upnp_view.error=upnp_->error;}}
         if(hosting && state.hosting){
-            out="Sala creada (puerto TCP "+std::to_string(kOnlinePort)+"). Jugadores: "+std::to_string(state.players)+".\r\n";
-            if(busy)out+="Pidiendo al router que abra el puerto (UPnP)...\r\n";
-            if(!codes.internet.empty())out+="Código para tu amigo (Internet): "+codes.internet+"\r\n";
+            out=std::string(kon::tr("Sala creada (puerto TCP ","Room created (TCP port "))+std::to_string(kOnlinePort)+kon::tr("). Jugadores: ","). Players: ")+std::to_string(state.players)+".\r\n";
+            if(busy)out+=kon::tr("Pidiendo al router que abra el puerto (UPnP)...\r\n","Asking the router to open the port (UPnP)...\r\n");
+            if(!codes.internet.empty())out+=kon::tr("Código para tu amigo (Internet): ","Code for your friend (Internet): ")+codes.internet+"\r\n";
             else if(!busy){
                 const bool cgnat=upnp_view.mapped && kon::private_ipv4(upnp_view.external_ip);
-                if(cgnat)out+="Tu conexión no tiene IP pública propia (CG-NAT): desde fuera no se puede entrar directamente a tu sala.\r\n";
-                else{out+="El router no abrió el puerto";if(!upnp_view.error.empty())out+=" ("+upnp_view.error+")";
-                    out+=". Se puede abrir a mano el puerto TCP "+std::to_string(kOnlinePort)+" en el router.\r\n";}
+                if(cgnat)out+=kon::tr("Tu conexión no tiene IP pública propia (CG-NAT): desde fuera no se puede entrar directamente a tu sala.\r\n","Your connection has no public IP of its own (CG-NAT): nobody outside can join your room directly.\r\n");
+                else{out+=kon::tr("El router no abrió el puerto","The router did not open the port");if(!upnp_view.error.empty())out+=" ("+upnp_view.error+")";
+                    out+=kon::tr(". Se puede abrir a mano el puerto TCP ",". You can open it by hand: TCP port ")+std::to_string(kOnlinePort)+kon::tr(" en el router.\r\n"," on the router.\r\n");}
             }
-            for(const auto& [name,code]:codes.vpn)out+="Código por "+name+" (tu amigo conectado a tu red de "+name+"): "+code+"\r\n";
-            if(!codes.ipv6.empty())out+="Código IPv6: "+codes.ipv6+"\r\n";
-            if(!codes.lan.empty())out+="Código solo para tu misma casa (wifi o cable): "+codes.lan+"\r\n";
-            if(codes.internet.empty() && codes.vpn.empty() && !busy)out+="Para jugar con alguien de fuera: que cree la sala tu amigo (si su conexión no tiene CG-NAT), o usad los dos Radmin VPN (gratis) y volved a crear la sala.\r\n";
-            out+="«Copiar código» copia el primero. Windows puede pedir permiso al Cortafuegos: acéptalo.";
+            for(const auto& [name,code]:codes.vpn)out+=kon::tr("Código por ","Code through ")+name+kon::tr(" (tu amigo conectado a tu red de "," (your friend connected to your network in ")+name+"): "+code+"\r\n";
+            if(!codes.ipv6.empty())out+=kon::tr("Código IPv6: ","IPv6 code: ")+codes.ipv6+"\r\n";
+            if(!codes.lan.empty())out+=kon::tr("Código solo para tu misma casa (wifi o cable): ","Code for your own home only (Wi-Fi or cable): ")+codes.lan+"\r\n";
+            if(codes.internet.empty() && codes.vpn.empty() && !busy)out+=kon::tr("Para jugar con alguien de fuera: que cree la sala tu amigo (si su conexión no tiene CG-NAT), o usad los dos Radmin VPN (gratis) y volved a crear la sala.\r\n","To play with someone outside: let your friend create the room (if their connection has no CG-NAT), or both use Radmin VPN (free) and create the room again.\r\n");
+            out+=kon::tr("«Copiar código» copia el primero. Windows puede pedir permiso al Cortafuegos: acéptalo.","“Copy code” copies the first one. Windows may ask for firewall permission: accept it.");
         }else if(!joined.empty()){
-            if(state.linked)out="Conectado a la sala. Jugadores: "+std::to_string(state.players)+".\r\nEntra en つうしん! (Local) y únete a la banda de tu amigo.";
-            else out="Conectando a la sala "+joined+"...\r\n"+(state.error.empty()?std::string{}:"Último intento: "+state.error+".\r\nComprueba el código y que tu amigo tenga la sala abierta.");
+            if(state.linked)out=std::string(kon::tr("Conectado a la sala. Jugadores: ","Connected to the room. Players: "))+std::to_string(state.players)+kon::tr(".\r\nEntra en つうしん! (Local) y únete a la banda de tu amigo.",".\r\nGo to つうしん! (Local) and join your friend's band.");
+            else out=kon::tr("Conectando a la sala ","Connecting to room ")+joined+"...\r\n"+(state.error.empty()?std::string{}:kon::tr("Último intento: ","Last attempt: ")+state.error+kon::tr(".\r\nComprueba el código y que tu amigo tenga la sala abierta.",".\r\nCheck the code and that your friend has the room open."));
         }else{
-            out="No estás en ninguna sala.";
+            out=kon::tr("No estás en ninguna sala.","You are not in any room.");
             std::lock_guard lock(online_mutex_);if(!online_note_.empty())out+="\r\n"+online_note_;
         }
         return wide(out);
@@ -489,7 +729,8 @@ public:
     void follow_window_screen_mode(){
         const bool full=display_.fullscreen();if(full==window_fullscreen_)return;window_fullscreen_=full;
         if(settings_fps_)settings_fps_->set_fullscreen(full);
-        kon::write_port_setting(port_settings_file(),"fullscreen",full?"1":"0");
+        const bool saved=kon::write_port_setting(port_settings_file(),"fullscreen",full?"1":"0");
+        kon::session_log().write(std::string("setting fullscreen=")+(full?"1":"0")+" saved="+std::to_string(saved));
     }
     // Internal resolution chosen in Settings: applied by the render thread
     // between batches, saved for the next start.
@@ -497,6 +738,7 @@ public:
         const auto scale=settings_fps_->scale();renderer_.request_internal_scale(scale);
         const bool saved=kon::write_port_setting(port_settings_file(),"internal_scale",std::to_string(scale));
         calls.push_back("SettingsScale scale="+std::to_string(scale)+" saved="+std::to_string(saved));
+        kon::session_log().write("setting internal_scale="+std::to_string(scale)+" saved="+std::to_string(saved));
     }
     unsigned verified_render_frames=0,rejected_render_frames=0,requested_render_frames=0;
     std::uint64_t verify_render_after_us=0;
@@ -518,6 +760,27 @@ public:
         const auto* member=std_index_->at(std::uint64_t(offset));if(!member || member->name==last_member_)return;
         last_member_=member->name;activity_.on_member(member->name);
         if(trace_members_)calls.push_back("CpkMember "+member->name);
+        note_resource_event("member",member->name,3,320);
+    }
+    std::map<std::string,unsigned> resource_seen_;unsigned resource_lines_=0;
+    void note_resource_event(const std::string& kind,const std::string& name,unsigned per_name,unsigned total){
+        if(name.empty() || !kon::session_log().active())return;
+        auto& count=resource_seen_[kind+":"+name];
+        if(count>=per_name || resource_lines_>=total)return;
+        ++count;++resource_lines_;
+        kon::session_log().write("resource "+kind+"="+name);
+    }
+    void note_resource_open(const std::string& path,std::uint32_t descriptor){
+        if(descriptor==kon::NativeFiles::invalid)return;
+        std::string relative=path;
+        for(char& c:relative)if(c=='\\')c='/';
+        if(relative.empty() || relative.front()=='/' || relative.find(':')==std::string::npos)return;
+        const auto scheme=relative.substr(0,relative.find(':'));
+        if(scheme.rfind("disc",0)!=0 && scheme.rfind("umd",0)!=0)return; // only game disc resources, never host or save paths
+        relative.erase(0,relative.find(':')+1);
+        while(!relative.empty() && relative.front()=='/')relative.erase(relative.begin());
+        if(relative.empty())return;
+        note_resource_event("open",relative,2,320);
     }
     bool trace_members_=std::getenv("KON_TRACE_MEMBERS")!=nullptr;
     kon::GameActivity activity_;
@@ -541,6 +804,44 @@ public:
         for(const auto& [uid,m]:mutexes_.objects)if(m.count){const auto s=mutex_lock_site_[uid];report<<"mutex uid="<<uid<<" nombre="<<m.name<<" cuenta="<<m.count<<" dueno="<<m.owner<<" bloqueado_por="<<s.thread<<" ra="<<psprecomp::hex32(s.ra)<<" en_us="<<s.us<<" callback="<<s.callback_depth<<" interrupciones="<<s.interrupts<<"\n";}
         for(const auto& call:calls.recent(150))report<<"HLE: "<<call<<"\n";
         std::cout<<"freeze_report="<<freeze_report_path.string()<<"\n";
+        kon::session_log().write("error freeze no_new_frame_10s PC="+psprecomp::hex32(rt.cpu().pc)+" RA="+psprecomp::hex32(rt.cpu().gpr[31]));
+        for(const auto& call:calls.recent(60))kon::session_log().write("hle="+call);
+    }
+    // Player-log performance counters, updated on the game thread only.
+    std::uint64_t session_frame_count_=0,session_late_frames_=0,session_last_frame_stamp_=0;
+    std::uint64_t session_last_stutter_us_=0,session_stutter_omitted_=0;
+    std::uint64_t session_perf_next_us_=0,session_perf_prev_frames_=0,session_perf_prev_late_=0;
+    std::uint64_t session_prev_audio_dev_=0;
+    std::string session_last_presenter_;
+    bool session_menu_open_logged_=false;
+    void log_perf_summary(){
+        const double fps=display_.measured_fps();
+        const auto& values=kon::StatsValues::instance();
+        const double frame_ms=values.frame_ms.load(std::memory_order_relaxed);
+        const double worst_ms=values.worst_ms.load(std::memory_order_relaxed);
+        const auto audio_dev=audio_.device_underruns();
+        std::uint64_t channel_gaps=0,channel_empty=0;
+        try{for(unsigned channel=0;channel<8;++channel){const auto d=audio_.diagnostics(channel);if(d.submitted_frames){channel_gaps+=d.gap_count;channel_empty+=d.empty_queue_submissions;}}}catch(...){}
+        const auto frames_delta=session_frame_count_>=session_perf_prev_frames_?session_frame_count_-session_perf_prev_frames_:session_frame_count_;
+        const auto late_delta=session_late_frames_>=session_perf_prev_late_?session_late_frames_-session_perf_prev_late_:session_late_frames_;
+        session_perf_prev_frames_=session_frame_count_;session_perf_prev_late_=session_late_frames_;
+        std::ostringstream line;
+        line<<std::fixed<<std::setprecision(1)<<"perf fps="<<fps<<" frames="<<frames_delta<<" late_frames="<<late_delta
+            <<std::setprecision(2)<<" frame_ms="<<frame_ms<<" worst_ms="<<worst_ms
+            <<" audio_dev_underruns="<<audio_dev<<" audio_ch_gaps="<<channel_gaps<<" audio_ch_empty="<<channel_empty;
+        if(const auto memory=session_process_memory_mb())line<<" mem_mb="<<memory;
+        if(const auto temperature=session_gpu_temperature(kon::NativeWindow::preferred_adapter()))line<<std::setprecision(1)<<" temp_c="<<*temperature;
+        kon::session_log().write(line.str());
+        // Channel gaps also happen when the game itself stops a track: only the device tells a real dropout.
+        if(audio_dev>session_prev_audio_dev_)
+            kon::session_log().write("warning audio dropouts device_underruns="+std::to_string(audio_dev)
+                +" channel_gaps="+std::to_string(channel_gaps)+" channel_empty="+std::to_string(channel_empty));
+        session_prev_audio_dev_=audio_dev;
+        const auto presenter=display_.presenter();
+        if(presenter!=session_last_presenter_ && presenter!="none"){
+            session_last_presenter_=presenter;
+            kon::session_log().write("presenter="+presenter);
+        }
     }
     kon::NativeLogicRate logic_rate;
     kon::AdaptiveScale adaptive_scale;
@@ -791,8 +1092,10 @@ public:
                 audio_input_anchor=clock_.system_microseconds();
                 calls.push_back("SyntheticAudioInputAnchor channel="+std::to_string(channel)+" elapsed_us="+std::to_string(*audio_input_anchor)+" source_frames="+std::to_string(frames));
             }
-            const auto nonzero=std::count_if(pcm.begin(),pcm.end(),[](auto sample){return sample!=0;});
-            calls.push_back("AudioOutput channel="+std::to_string(channel)+" result="+psprecomp::hex32(result.value)+" wait_token="+std::to_string(result.wait_token)+" source_nonzero_samples="+std::to_string(nonzero));
+            calls.sample_lazy(DiagnosticCalls::AudioOutput,"AudioOutput channel=%u result=%x wait_token=%u source_nonzero_samples=%d",DiagnosticCalls::result_error(result.value),[&]{
+                const auto nonzero=std::count_if(pcm.begin(),pcm.end(),[](auto sample){return sample!=0;});
+                return DiagnosticCalls::pack_args(channel,result.value,result.wait_token,nonzero);
+            });
             if(result.wait_token){block_wait(c,WaitKind::Audio,channel,result.wait_token,result.value,0,0);return;}
             c.set_gpr(2,blocking || (result.value&0x80000000u)?result.value:0u);
         });
@@ -816,6 +1119,12 @@ public:
             try{
             const auto result=savedata_.update(clock_.system_microseconds());
             calls.push_back("SavedataUpdate result="+psprecomp::hex32(result)+" request_result="+psprecomp::hex32(savedata_.result()));c.set_gpr(2,result);
+            if(!result){
+                const auto& kind=savedata_.mode()==1u?"save":"load";
+                if(!savedata_.result())kon::session_log().write(std::string(kind)+" result=ok");
+                else if(savedata_.result()==0x80110307u)kon::session_log().write(std::string(kind)+" result=no_data");
+                else kon::session_log().write(std::string(kind)+" result=error code="+psprecomp::hex32(savedata_.result()));
+            }
             }catch(const std::exception& error){rt.stop(error.what());}
         });
         rt.register_hle("sceUtility",0x9790B33Cu,[this](auto&,auto& c){
@@ -1127,7 +1436,8 @@ public:
         for(const auto nid:{0x3EE30821u,0x34B9FA9Eu})rt.register_hle("UtilsForUser",nid,[this,nid](auto&,auto& c){
             if(c.gpr[5] && !rt.memory().contains(c.gpr[4],c.gpr[5])) {rt.stop("Dcache range outside mapped memory");return;}
             rt.memory().memory_barrier();
-            calls.push_back(std::string(nid==0x3EE30821u?"DcacheWritebackRange":"DcacheWritebackInvalidateRange")+" address="+psprecomp::hex32(c.gpr[4])+" size="+std::to_string(c.gpr[5]));
+            if(nid==0x3EE30821u)calls.sample(DiagnosticCalls::DcacheWritebackRange,"DcacheWritebackRange address=%x size=%u",false,c.gpr[4],c.gpr[5]);
+            else calls.sample(DiagnosticCalls::DcacheWritebackInvalidateRange,"DcacheWritebackInvalidateRange address=%x size=%u",false,c.gpr[4],c.gpr[5]);
         });
         rt.register_hle("sceDisplay",0x0E20F177u,[this](auto&,auto& c){
             const auto result=display_.set_mode(c.gpr[4],c.gpr[5],c.gpr[6]);
@@ -1137,7 +1447,7 @@ public:
             trace(8,c.gpr[4]);const auto result=display_.set_buffer(c.gpr[4],c.gpr[5],c.gpr[6],c.gpr[7]);
             if(!result && c.gpr[4] && gpu_raster_backend_)gpu_raster_backend_->note_display_address(c.gpr[4]);
             if(!result && c.gpr[4])finish_render_frame(c.gpr[4],c.gpr[5],c.gpr[6]);
-            calls.push_back("DisplaySetFrameBuffer address="+psprecomp::hex32(c.gpr[4])+" stride="+std::to_string(c.gpr[5])+" format="+std::to_string(c.gpr[6])+" sync="+std::to_string(c.gpr[7]));c.set_gpr(2,result);
+            calls.sample(DiagnosticCalls::DisplaySetFrameBuffer,"DisplaySetFrameBuffer address=%x stride=%u format=%u sync=%u",false,c.gpr[4],c.gpr[5],c.gpr[6],c.gpr[7]);c.set_gpr(2,result);
         });
         rt.nids().add("sceDisplay",0x77ED8B3Au,"sceDisplayWaitVblankStartMultiCB");
         rt.register_hle("sceDisplay",0x77ED8B3Au,[this](auto&,auto& c){
@@ -1154,7 +1464,7 @@ public:
             std::uint64_t pc_start=0;
             language_restart_step();
             if(settings_fps_)settings_fps_->frame_end();
-            scale_schedule_step();follow_window_screen_mode();apply_video_request();
+            scale_schedule_step();follow_window_screen_mode();follow_video_mode();apply_video_request();
             const bool raw_wait=logic_rate.original() && (logic_vblank_cycles || cycles!=2 || logic_rate.needs_initial_vblank());
             controls_.set_frame_interval(logic_rate.original()?0u:1000000u/logic_rate.target());
             display_.set_pc_presentation(!raw_wait);
@@ -1168,14 +1478,29 @@ public:
             try{renderer_.wait_presents(2);}catch(const std::exception& error){rt.stop(error.what());return;}
             if(!raw_wait){
                 const auto stamp=clock_.system_microseconds();
+                if(session_last_frame_stamp_ && stamp>session_last_frame_stamp_){
+                    const auto delta=stamp-session_last_frame_stamp_;
+                    ++session_frame_count_;
+                    const auto target=logic_rate.target();
+                    if(target && delta*std::uint64_t(target)>1150000ull)++session_late_frames_;
+                    if(delta>100000ull){
+                        if(!session_last_stutter_us_ || stamp-session_last_stutter_us_>=1000000ull){
+                            kon::session_log().write("stutter delta_ms="+std::to_string(delta/1000u)+" omitted="+std::to_string(session_stutter_omitted_));
+                            session_stutter_omitted_=0;session_last_stutter_us_=stamp;
+                        }else ++session_stutter_omitted_;
+                    }
+                }
+                session_last_frame_stamp_=stamp;
                 if(logic_frame_start_ && stamp>logic_frame_start_)kon::platform::report_frame(stamp-logic_frame_start_,logic_rate.target());
+                if(logic_frame_start_ && stamp>logic_frame_start_)auto_video_frame(stamp,stamp-logic_frame_start_);
                 pc_start=logic_rate.pace(stamp);controls_.align_sample(pc_start);logic_frame_start_=std::max(stamp,pc_start);
-                if(adaptive_enabled){
+                const bool adapt=adaptive_enabled && !auto_video_on;
+                if(adapt || auto_video_on){
                     if(!adaptive_proj_stamp || stamp<adaptive_proj_stamp || stamp-adaptive_proj_stamp>=1000000){
                         adaptive_in_3d=adaptive_proj_stamp && stamp>=adaptive_proj_stamp && (projected_draws_-adaptive_proj_last)>500;
                         adaptive_proj_last=projected_draws_;adaptive_proj_stamp=stamp;
                     }
-                    if(const unsigned next=adaptive_scale.sample(stamp,logic_rate.target(),!adaptive_in_3d)){
+                    if(const unsigned next=!adapt?0u:adaptive_scale.sample(stamp,logic_rate.target(),!adaptive_in_3d)){
                         renderer_.request_internal_scale(next);
                         std::cout<<"adaptive_scale="<<next<<" time_us="<<stamp<<'\n';
 #ifdef __ANDROID__
@@ -1184,6 +1509,7 @@ public:
                     }
                 }
             }
+            stats_sampler_.frame(clock_.system_microseconds(),logic_rate.published_exact);
             ++vblank_waits_[std::min<std::uint32_t>(cycles,3u)];
             ++kon_logic_frame_index;
             if(ram_snapshot_count)ram_snapshot(clock_.system_microseconds());
@@ -1191,8 +1517,8 @@ public:
             if(speed_audit_end_us)speed_audit(clock_.system_microseconds());
             const auto now=clock_.system_microseconds();
             const auto delay=raw_wait?display_.until_vblank(now,cycles):(pc_start>now?pc_start-now:std::uint64_t{1}); // a 0 us wait would mean no timeout
-            if(raw_wait)logic_rate.align_original(now+delay);
-            trace(5,delay);calls.push_back("DisplayWaitVblankStartMultiCB cycles="+std::to_string(cycles)+" elapsed_us="+std::to_string(now)+" delay_us="+std::to_string(delay));
+            if(raw_wait){logic_rate.align_original(now+delay);logic_rate.published_exact+=double(cycles)-2.0;} // a raw wait is worth its own vblanks
+            trace(5,delay);calls.sample(DiagnosticCalls::DisplayWaitVblankMulti,"DisplayWaitVblankStartMultiCB cycles=%u elapsed_us=%u delay_us=%u",false,cycles,now,delay);
             block_wait(c,WaitKind::Delay,0,0,0,0,0,delay,true);
         });
         // Each thread waits for the vblank after the last one it was given. A
@@ -1229,7 +1555,7 @@ public:
                 if(size<4 || size>16 || !rt.memory().contains(ptr,size)){c.set_gpr(2,0x80000103u);return;}
                 const auto context=size>=8?rt.memory().load32(ptr+4u):0u;
                 const auto stacks=size>=12?rt.memory().load32(ptr+8u):0u;
-                calls.push_back("GeListArgs size="+std::to_string(size)+" context="+psprecomp::hex32(context)+" stacks="+std::to_string(stacks));
+                calls.sample(DiagnosticCalls::GeListArgs,"GeListArgs size=%u context=%x stacks=%u",false,size,context,stacks);
                 if(context){rt.stop("GE saved context buffer not yet implemented");return;}
                 if(stacks>32){rt.stop("GE explicit stack count above hardware maximum");return;}
                 if(stacks)stack_limit=stacks;
@@ -1237,7 +1563,7 @@ public:
             const auto callback=static_cast<std::int32_t>(c.gpr[6]);
             if(callback!=-1 && !ge_callbacks_.contains(c.gpr[6])){c.set_gpr(2,0x80000100u);return;}
             const auto id=ge_.enqueue(c.gpr[4],c.gpr[5],callback,front);trace(1,id);
-            calls.push_back("GeEnqueue id="+std::to_string(id)+" list="+psprecomp::hex32(c.gpr[4])+" stall="+psprecomp::hex32(c.gpr[5]));
+            calls.sample(DiagnosticCalls::GeEnqueue,"GeEnqueue id=%u list=%x stall=%x",false,id,c.gpr[4],c.gpr[5]);
             if(id<64)ge_.lists.at(id).stack_limit=stack_limit;
             c.set_gpr(2,id);
         };
@@ -1279,7 +1605,9 @@ public:
         rt.register_hle("IoFileMgrForUser",0x109F50BCu,[this](auto&,auto& c){
             const auto name=try_guest_name(c.gpr[4],1024);if(!name){c.set_gpr(2,kon::NativeFiles::invalid);return;}
             const auto id=files_.open(*name,c.gpr[5]);
-            calls.push_back("IoOpen path="+*name+" flags="+psprecomp::hex32(c.gpr[5])+" descriptor="+psprecomp::hex32(id));c.set_gpr(2,id);
+            calls.push_back("IoOpen path="+*name+" flags="+psprecomp::hex32(c.gpr[5])+" descriptor="+psprecomp::hex32(id));
+            note_resource_open(*name,id);
+            c.set_gpr(2,id);
         });
         rt.nids().add("IoFileMgrForUser",0xACE946E8u,"sceIoGetstat");
         rt.register_hle("IoFileMgrForUser",0xACE946E8u,[this](auto&,auto& c){
@@ -1373,7 +1701,7 @@ public:
                 priority=cur!=threads.end()?cur->second.priority:found->second.initial_priority;
             }
             if(priority<8 || priority>119){c.set_gpr(2,0x80020193u);return;}
-            found->second.priority=priority;
+            found->second.priority=priority;++ready_epoch_;
             calls.push_back("ChangeThreadPriority uid="+std::to_string(id)+" priority="+std::to_string(priority));
             c.set_gpr(2,0);maybe_preempt(c);
         });
@@ -1393,7 +1721,7 @@ public:
                 if(found==threads.end()){rt.stop("SleepThread outside registered worker");return;}
                 if(callbacks && !dispatch_callbacks(c))return;
                 auto& t=found->second;
-                calls.push_back("SleepThread uid="+std::to_string(id)+" callbacks="+std::to_string(callbacks)+" pending_wakeups="+std::to_string(t.wakeup_count));
+                calls.sample(DiagnosticCalls::SleepThread,"SleepThread uid=%u callbacks=%u pending_wakeups=%u",false,id,callbacks,t.wakeup_count);
                 if(t.wakeup_count){--t.wakeup_count;c.set_gpr(2,0);return;}
                 block_wait(c,WaitKind::Sleep,0,0,0,0,0,0,callbacks);
             });
@@ -1407,10 +1735,10 @@ public:
             auto& t=found->second;
             if(!t.started || t.finished){c.set_gpr(2,0x800201A2u);return;}
             c.set_gpr(2,0);
-            if(t.wait==WaitKind::Sleep){wake(t);calls.push_back("WakeupThread uid="+std::to_string(id)+" released=1");maybe_preempt(c);}
+            if(t.wait==WaitKind::Sleep){wake(t);calls.sample(DiagnosticCalls::WakeupThread,"WakeupThread uid=%u released=1",false,id);maybe_preempt(c);}
             else {
                 if(t.wakeup_count==0x7FFFFFFFu){rt.stop("Wakeup count overflow requires measured kernel error");return;}
-                ++t.wakeup_count;calls.push_back("WakeupThread uid="+std::to_string(id)+" pending="+std::to_string(t.wakeup_count));
+                ++t.wakeup_count;calls.sample(DiagnosticCalls::WakeupThread,"WakeupThread uid=%u pending=%u",false,id,t.wakeup_count);
             }
         });
         rt.register_hle("ThreadManForUser",0x369ED59Du,[this](auto&,auto& c){++time_calls_[0];c.set_gpr(2,static_cast<std::uint32_t>(clock_.system_microseconds()));});
@@ -1517,7 +1845,7 @@ public:
             for(unsigned n=0;n<32;++n)rt.memory().store8(out+4+n,n<sema.name.size()?static_cast<std::uint8_t>(sema.name[n]):0);
             const std::uint32_t fields[]{sema.attributes,static_cast<std::uint32_t>(sema.initial),static_cast<std::uint32_t>(sema.count),static_cast<std::uint32_t>(sema.maximum),waiters};
             for(unsigned n=0;n<5;++n)rt.memory().store32(out+36+n*4,fields[n]);
-            calls.push_back("ReferSemaStatus uid="+std::to_string(id)+" count="+std::to_string(sema.count)+" waiters="+std::to_string(waiters)+" requested="+std::to_string(requested));
+            calls.sample(DiagnosticCalls::ReferSemaStatus,"ReferSemaStatus uid=%u count=%d waiters=%u requested=%u",false,id,sema.count,waiters,requested);
             c.set_gpr(2,0);
         });
         rt.nids().add("ThreadManForUser",0x8FFDF9A2u,"sceKernelCancelSema");
@@ -1529,7 +1857,7 @@ public:
             std::uint32_t cancelled=0;
             for(auto& [uid,t]:threads)if(t.wait==WaitKind::Semaphore && t.wait_id==id){++cancelled;wake(t,0x800201A9u);}
             if(out)rt.memory().store32(out,cancelled);
-            calls.push_back("CancelSema uid="+std::to_string(id)+" requested="+std::to_string(requested)+" restored_count="+std::to_string(signals_.semaphores.at(id).count)+" cancelled_waiters="+std::to_string(cancelled));
+            calls.sample(DiagnosticCalls::CancelSema,"CancelSema uid=%u requested=%d restored_count=%d cancelled_waiters=%u",false,id,requested,signals_.semaphores.at(id).count,cancelled);
             maybe_preempt(c);
         });
         rt.register_hle("sceAtrac3plus",0x7A20E7AFu,[this](auto&,auto& c){try{
@@ -1538,9 +1866,13 @@ public:
             if(id&0x80000000u){c.set_gpr(2,id);return;}
             const auto& stream=atrac_.streams.at(id);
             calls.push_back("AtracOriginalStream samples="+std::to_string(stream.wave.samples)+" initial_skip="+std::to_string(stream.wave.first_sample)+" loop_start="+std::to_string(stream.wave.loop_start)+" loop_end="+std::to_string(stream.wave.loop_end));
+            kon::session_log().write("atrac start id="+std::to_string(id)+" samples="+std::to_string(stream.wave.samples));
             complete_codec(c,id,{});
         }catch(const std::exception& e){rt.stop(e.what());}});
-        rt.register_hle("sceAtrac3plus",0x61EB33F5u,[this](auto&,auto& c){c.set_gpr(2,atrac_.release(c.gpr[4]));});
+        rt.register_hle("sceAtrac3plus",0x61EB33F5u,[this](auto&,auto& c){
+            const auto result=atrac_.release(c.gpr[4]);c.set_gpr(2,result);
+            if(!result)kon::session_log().write("atrac stop id="+std::to_string(c.gpr[4]));
+        });
         rt.register_hle("sceAtrac3plus",0x2DD3E298u,[this](auto&,auto& c){try{
             const auto info=atrac_.reset_info(c.gpr[4],c.gpr[5]);if(info.result){c.set_gpr(2,info.result);return;}
             const auto output=c.gpr[6];if(!output || !rt.memory().contains(output,32))throw std::runtime_error("ATRAC reset buffer info outside mapped memory");
@@ -1568,7 +1900,7 @@ public:
                     case 0x5D268707u:{const auto refill=atrac_.refill(id);output(5,refill.address);output(6,refill.bytes);output(7,refill.offset);break;}
                     case 0x7DB31251u:result=atrac_.add(id,c.gpr[5]);break;
                 }
-                calls.push_back("AtracService nid="+psprecomp::hex32(nid)+" id="+std::to_string(id)+" result="+psprecomp::hex32(result));c.set_gpr(2,result);
+                calls.sample(DiagnosticCalls::AtracService,"AtracService nid=%x id=%u result=%x",DiagnosticCalls::result_error(result),nid,id,result);c.set_gpr(2,result);
             }catch(const std::exception& e){rt.stop(e.what());}});
         }
         rt.register_hle("sceAtrac3plus",0x6A8C3CD5u,[this](auto&,auto& c){try{
@@ -1581,7 +1913,7 @@ public:
             const auto word=[&](unsigned reg,std::uint32_t value){if(c.gpr[reg])writes.push_back({c.gpr[reg],{static_cast<std::uint8_t>(value),static_cast<std::uint8_t>(value>>8),static_cast<std::uint8_t>(value>>16),static_cast<std::uint8_t>(value>>24)}});};
             word(6,decoded.frames);word(7,decoded.finish);if(!decoded.result)word(8,static_cast<std::uint32_t>(decoded.remains));
             if(c.gpr[5] && !decoded.pcm.empty()){CodecWrite pcm{c.gpr[5],{}};pcm.bytes.reserve(decoded.pcm.size()*2);for(auto sample:decoded.pcm){const auto bits=static_cast<std::uint16_t>(sample);pcm.bytes.push_back(bits&255u);pcm.bytes.push_back(bits>>8u);}writes.push_back(std::move(pcm));}
-            calls.push_back("AtracDecodeOriginal id="+std::to_string(id)+" frames="+std::to_string(decoded.frames)+" finish="+std::to_string(decoded.finish)+" remaining="+std::to_string(decoded.remains)+" result="+psprecomp::hex32(decoded.result));
+            calls.sample(DiagnosticCalls::AtracDecodeOriginal,"AtracDecodeOriginal id=%u frames=%u finish=%u remaining=%d result=%x",DiagnosticCalls::result_error(decoded.result),id,decoded.frames,decoded.finish,decoded.remains,decoded.result);
             if(!decoded.result){complete_codec(c,decoded.result,std::move(writes));return;}
             for(const auto& write:writes)for(unsigned n=0;n<write.bytes.size();++n)rt.memory().store8(write.address+n,write.bytes[n]);c.set_gpr(2,decoded.result);
         }catch(const std::exception& e){rt.stop(e.what());}});
@@ -1738,7 +2070,10 @@ public:
             controls_.update(clock_.system_microseconds());
             const auto taken=controls_.read(rt.memory(),destination,count);
             acknowledge_keyboard_batch(destination,taken);
-            if(taken){calls.push_back("CtrlReadBufferPositive samples="+std::to_string(taken)+" destination="+psprecomp::hex32(destination)+" last_timestamp="+std::to_string(rt.memory().load32(destination+(taken-1)*16u))+" last_buttons="+psprecomp::hex32(rt.memory().load32(destination+(taken-1)*16u+4u)));c.set_gpr(2,taken);return;}
+            if(taken){calls.sample_lazy(DiagnosticCalls::CtrlReadBuffer,"CtrlReadBufferPositive samples=%u destination=%x last_timestamp=%u last_buttons=%x",false,[&]{
+                const auto base=destination+(taken-1)*16u;
+                return DiagnosticCalls::pack_args(taken,destination,rt.memory().load32(base),rt.memory().load32(base+4u));
+            });c.set_gpr(2,taken);return;}
             const auto now=clock_.system_microseconds(),next=controls_.next_sample();
             block_wait(c,WaitKind::Controller,0,count,0,destination,0,static_cast<std::uint32_t>(next>now?next-now:1u));
         });
@@ -1760,7 +2095,7 @@ public:
             rt.memory().store8(destination+8u,pad.x);rt.memory().store8(destination+9u,pad.y);
             for(unsigned b=10;b<16;++b)rt.memory().store8(destination+b,0);
             acknowledge_keyboard_batch(destination,1);
-            calls.push_back("CtrlPeekBufferPositive destination="+psprecomp::hex32(destination)+" last_buttons="+psprecomp::hex32(pad.buttons));
+            calls.sample(DiagnosticCalls::CtrlPeekBuffer,"CtrlPeekBufferPositive destination=%x last_buttons=%x",false,destination,pad.buttons);
             c.set_gpr(2,1);
         });
         rt.nids().add("sceRtc",0x3F7AD767u,"sceRtcGetCurrentTick");
@@ -1770,7 +2105,7 @@ public:
             const auto tick=clock_.rtc_tick();
             rt.memory().store32(address,static_cast<std::uint32_t>(tick));
             rt.memory().store32(address+4u,static_cast<std::uint32_t>(tick>>32u));
-            calls.push_back("RtcGetCurrentTick destination="+psprecomp::hex32(address));
+            calls.sample(DiagnosticCalls::Unsampled,"RtcGetCurrentTick destination=%x",false,address);
             c.set_gpr(2,0);
         });
         rt.nids().add("sceRtc",0x34885E0Du,"sceRtcConvertUtcToLocalTime");
@@ -1898,7 +2233,7 @@ public:
             word(60,t.initial_priority);word(64,t.priority);word(68,wait_type);word(72,t.wait==WaitKind::None?0:t.wait==WaitKind::Audio?audio_event_uid:t.wait_id);word(76,t.wakeup_count);word(80,t.exit_status);
             word(84,static_cast<std::uint32_t>(t.running_us));word(88,static_cast<std::uint32_t>(t.running_us>>32));word(96,t.preemptions);word(100,t.releases);
             for(unsigned n=0;n<copied;++n)rt.memory().store8(output+n,bytes[n]);
-            calls.push_back("ReferThreadStatus uid="+std::to_string(uid)+" status="+std::to_string(status)+" copied="+std::to_string(copied)+" runtime_us="+std::to_string(t.running_us));c.set_gpr(2,0);
+            calls.sample(DiagnosticCalls::Unsampled,"ReferThreadStatus uid=%u status=%u copied=%u runtime_us=%u",false,uid,status,copied,t.running_us);c.set_gpr(2,0);
         }catch(const std::exception& e){rt.stop(e.what());}});
         rt.nids().add("ThreadManForUser",0xAA73C935u,"sceKernelExitThread");
         rt.register_hle("ThreadManForUser",0xAA73C935u,[this](auto&,auto& c){finish_worker(c,c.gpr[4],"ThreadExit");});
@@ -1934,7 +2269,7 @@ public:
             finish_worker(c,c.gpr[2],"ThreadReturned");
         }
     }
-    void mark_running(std::uint32_t uid) {threads.at(uid).ready=false;running_uid_=uid;running_since_=clock_.system_microseconds();}
+    void mark_running(std::uint32_t uid) {threads.at(uid).ready=false;++ready_epoch_;running_uid_=uid;running_since_=clock_.system_microseconds();}
     void import_boundary(psprecomp::AllegrexContext& c) {record_interrupt_snapshot(c,InterruptObservation::PostImport);if(callback_depth_)return;dispatch_waiting_callbacks(c,true);pump_timeouts();pump_graphics(c);maybe_preempt(c);check_visible_checkpoint();}
     void dispatch_boundary(psprecomp::AllegrexContext& c) {if(callback_depth_)return;dispatch_waiting_callbacks(c,false);pump_timeouts();pump_graphics(c);maybe_preempt(c,false);}
 private:
@@ -1975,7 +2310,7 @@ private:
         if(callback_depth_){rt.stop("Thread exit inside callback requires asynchronous callback teardown");return;}
         const auto found=threads.find(static_cast<std::uint32_t>(psprecomp::runtime_thread_uid()));
         if(found==threads.end()){rt.stop("Thread exit outside registered worker");return;}
-        auto& t=found->second;t.exit_status=status;t.finished=true;t.ready=false;t.wait=WaitKind::None;t.wait_callbacks=false;t.deadline=0;t.timeout_pointer=0;t.context=c;
+        auto& t=found->second;t.exit_status=status;t.finished=true;t.ready=false;t.wait=WaitKind::None;t.wait_callbacks=false;t.deadline=0;t.timeout_pointer=0;t.context=c;++ready_epoch_;
         calls.push_back(std::string(reason)+" uid="+std::to_string(t.uid)+" status="+psprecomp::hex32(status));
         wake_waiters(WaitKind::ThreadEnd,t.uid);dispatch_next(c);
     }
@@ -1991,7 +2326,7 @@ private:
             const auto callback=it->first;++it;
             erase_callback(callback);
         }
-        threads.erase(found);
+        threads.erase(found);++ready_epoch_;
         for(auto& [id,waiting]:threads)if(waiting.wait==WaitKind::ThreadEnd && waiting.wait_id==uid)wake(waiting,0x800201B5u);
         calls.push_back("DeleteThread uid="+std::to_string(uid)+" released_stack="+std::to_string(size));c.set_gpr(2,0);maybe_preempt(c);
     }
@@ -2064,10 +2399,11 @@ private:
     bool interrupt_anomaly_recorded_=false;
     void record_interrupt_snapshot(const psprecomp::AllegrexContext& c,InterruptObservation observation){
         if(interrupt_anomaly_recorded_)return;
+        // Fast guest-RAM path: the generic load32 resolves every byte separately.
         interrupt_history_[interrupt_history_next_]={observation,psprecomp::runtime_thread_uid(),c.pc,c.gpr[31],c.gpr[2],
-            {c.gpr[4],c.gpr[5],c.gpr[6],c.gpr[7]},rt.memory().load32(0x08AF4400u),rt.memory().load32(0x08AF443Cu),callback_depth_,interrupts_enabled_};
-        interrupt_history_next_=(interrupt_history_next_+1u)%interrupt_history_.size();
-        interrupt_history_size_=std::min(interrupt_history_size_+1u,static_cast<unsigned>(interrupt_history_.size()));
+            {c.gpr[4],c.gpr[5],c.gpr[6],c.gpr[7]},rt.memory().aot_load32(0x08AF4400u),rt.memory().aot_load32(0x08AF443Cu),callback_depth_,interrupts_enabled_};
+        if(++interrupt_history_next_==interrupt_history_.size())interrupt_history_next_=0;
+        if(interrupt_history_size_<interrupt_history_.size())++interrupt_history_size_;
     }
     void dump_interrupt_history(DiagnosticCalls& output) const {
         output.push_back("InterruptRestoreAnomaly elapsed_us="+std::to_string(clock_.system_microseconds())+" snapshots="+std::to_string(interrupt_history_size_));
@@ -2081,7 +2417,7 @@ private:
     }
     void record_interrupt_transition(const psprecomp::AllegrexContext& c,bool enabled,const char* operation){
         if(interrupt_transitions_.size()==32)interrupt_transitions_.pop_front();
-        interrupt_transitions_.push_back({operation,clock_.system_microseconds(),static_cast<std::uint32_t>(psprecomp::runtime_thread_uid()),c.gpr[31],c.gpr[4],enabled,static_cast<std::size_t>(callback_depth_),rt.memory().load32(0x08AF4400u),rt.memory().load32(0x08AF443Cu)});
+        interrupt_transitions_.push_back({operation,clock_.system_microseconds(),static_cast<std::uint32_t>(psprecomp::runtime_thread_uid()),c.gpr[31],c.gpr[4],enabled,static_cast<std::size_t>(callback_depth_),rt.memory().aot_load32(0x08AF4400u),rt.memory().aot_load32(0x08AF443Cu)});
     }
     const psprecomp::Elf32Image& image_;
     const kon::ContentMount& content_;
@@ -2127,7 +2463,7 @@ private:
             const auto cri_depth_after=rt.memory().load32(0x08AF4400u),cri_mask_after=rt.memory().load32(0x08AF443Cu);
             if(cri_depth_before!=cri_depth_after || cri_mask_before!=cri_mask_after)calls.push_back("GeInterruptCriticalStateChange elapsed_us="+std::to_string(clock_.system_microseconds())+" uid="+std::to_string(psprecomp::runtime_thread_uid())+" depth_before="+std::to_string(cri_depth_before)+" depth_after="+std::to_string(cri_depth_after)+" mask_before="+std::to_string(cri_mask_before)+" mask_after="+std::to_string(cri_mask_after));
             if(!result.completed)return;
-            calls.push_back("GeFinishCallback id="+std::to_string(pending.callback_id));
+            calls.sample(DiagnosticCalls::GeFinishCallback,"GeFinishCallback id=%u",false,pending.callback_id);
             wake_waiters(WaitKind::GeList,pending.list_id);
         }
     }
@@ -2174,11 +2510,17 @@ private:
     void process_ge(psprecomp::AllegrexContext& c) {
         trace(6,0);const auto draws_before=renderer_.draw_primitives+renderer_.clear_primitives;in_ge.store(true,std::memory_order_relaxed);
         struct TraceEnd {BootstrapServices& s;std::uint64_t before;~TraceEnd(){s.in_ge.store(false,std::memory_order_relaxed);s.trace(7,s.renderer_.draw_primitives+s.renderer_.clear_primitives-before);}} trace_end{*this,draws_before};
+        struct RenderTiming {
+            BootstrapServices& s;unsigned category=~0u;std::chrono::steady_clock::time_point start{};
+            void enter(unsigned c){if(c==category)return;close();category=c;start=std::chrono::steady_clock::now();}
+            void close(){if(category==~0u)return;s.render_time_us_[category]+=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();category=~0u;}
+            ~RenderTiming(){close();}
+        } render_timing{*this};
         auto next_audio_poll=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
         try {
             renderer_.begin_guest_epoch(); // guest code may have run since the last GE pass
             if(gpu_batch)renderer_.begin_gpu_batch();
-            ge_.process([this](auto& state,auto pc,unsigned kind,unsigned count){
+            ge_.process([this,&render_timing](auto& state,auto pc,unsigned kind,unsigned count){
                 if(settings_fps_ && !(state.registers[0xD3]&1u) && settings_fps_->draw(state,kind,count,[this](kon::GeState& s,unsigned k,unsigned n){
                     try{renderer_.draw(s,k,n);}catch(const std::exception& error){calls.push_back(std::string("SettingsFpsDraw failed: ")+error.what());}}))return;
                 if(trace_render && (state.registers[0x1E]&1u) && (++texture_probes_<=16 || texture_probes_%100u==0)){
@@ -2211,7 +2553,9 @@ private:
                 if(draw_dump_ && !(state.registers[0xD3]&1u)){const auto now=clock_.system_microseconds();if(now>=draw_dump_begin_us_ && now<draw_dump_end_us_)dump_draw(state,kind,count,now);}
                 if(frame_stream)frame_stream->source(pc);
                 const auto pixels_before=renderer_.draw_pixels,covered_before=renderer_.draw_covered_pixels;
-                const auto render_start=std::chrono::steady_clock::now();
+                const auto render_category=(state.registers[0xD3]&1u)?0u:(state.registers[0x12]&0x800000u)?1u:2u;
+                const auto render_start=profile_render?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+                if(!profile_render)render_timing.enter(render_category);
                 bool rendered=false;std::string render_error;
                 const auto stale_before=renderer_.stale_judgement_quads;
                 try{rendered=renderer_.draw(state,kind,count);}catch(const std::exception& error){render_error=error.what();}
@@ -2222,10 +2566,7 @@ private:
                     std::cout<<"stale_judgement_quad="<<(stale_before+1)<<'\n';
 #endif
                 }
-                const auto render_category=(state.registers[0xD3]&1u)?0u:(state.registers[0x12]&0x800000u)?1u:2u;
-                const auto render_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-render_start).count();
-                render_time_us_[render_category]+=render_us;
-                if(profile_render){const auto& r=state.registers;
+                if(profile_render){const auto render_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-render_start).count();render_time_us_[render_category]+=render_us;const auto& r=state.registers;
                     const std::array<unsigned,14> key{render_category,kind,count,r[0x12]&0xFFFFFFu,r[0xD2]&3u,r[0x1E]&1u,r[0x21]&1u,r[0x23]&1u,r[0x22]&1u,r[0xC3]&15u,r[0xC6]&0x107u,r[0xC9]&0x1FFu,r[0xDF]&0xFFFFFFu,r[0xDE]&7u};
                     if(render_profile_.contains(key) || render_profile_.size()<512){auto& v=render_profile_[key];++v.calls;v.total_us+=render_us;v.max_us=std::max(v.max_us,static_cast<std::uint64_t>(render_us));v.covered+=renderer_.draw_covered_pixels-covered_before;v.drawn+=renderer_.draw_pixels-pixels_before;}else ++render_profile_overflow_;
                 }
@@ -2252,13 +2593,14 @@ private:
                 if(!render_error.empty()){rt.stop(render_error+" pc="+psprecomp::hex32(pc));throw std::runtime_error(rt.stop_reason());}
                 rt.stop("GE primitive requires native renderer pc="+psprecomp::hex32(pc)+" type="+std::to_string(kind)+" vertices="+std::to_string(count));
                 throw std::runtime_error(rt.stop_reason());
-            },[this,&c](const auto& list,auto value,auto command_pc){
+            },[this,&c,&render_timing](const auto& list,auto value,auto command_pc){
                 // Submit without waiting: original tasks run while the GPU
                 // shades; publication happens on the first dependent access.
                 // Lists already queued behind this one continue the same batch;
                 // VRAM ownership still publishes before any dependent access.
+                render_timing.close();
                 if(gpu_batch && resident_gpu_ownership && ge_.queue.size()<=1)submit_gpu_batch();
-                calls.push_back("GeListFinished id="+std::to_string(list.id)+" commands="+std::to_string(list.commands));
+                calls.sample(DiagnosticCalls::GeListFinished,"GeListFinished id=%u commands=%u",false,list.id,list.commands);
                 if(list.callback>=0) {
                     const auto it=ge_callbacks_.find(static_cast<std::uint32_t>(list.callback));
                     if(it!=ge_callbacks_.end() && it->second.finish) {
@@ -2272,6 +2614,7 @@ private:
                 if(now>=next_audio_poll){audio_.poll();next_audio_poll=now+std::chrono::milliseconds(2);}
                 return rt.stopped();
             });
+            render_timing.close();
             // Resident mode submits without waiting (collection happens on the
             // first dependent access); the copy-back mode completes each pass.
             // Queued draws are built and recorded before original code runs again.
@@ -2284,6 +2627,8 @@ private:
     void dispatch_waiting_callbacks(psprecomp::AllegrexContext& c,bool at_import,bool idle=false) {
         const auto current=static_cast<std::uint32_t>(psprecomp::runtime_thread_uid());
         if(current==1 || !threads.contains(current) || !interrupts_enabled_)return;
+        bool any_pending=false;for(const auto& [id,cb]:callbacks_)if(cb.notifications){any_pending=true;break;}
+        if(!any_pending)return;
         auto saved=c;const auto name=threads.at(current).name;
         // Import wrappers deliberately refuse to overwrite PC after any owner
         // transition, including switch-away/switch-back for a waiting callback.
@@ -2314,7 +2659,7 @@ private:
         std::uint32_t count=0;for(const auto& [uid,t]:threads)if(t.wait==WaitKind::LwMutex && t.wait_id==id)count++;
         lw_.set_waiters(id,count);
     }
-    void make_ready(Thread& t) {const auto kind=t.wait;const auto id=t.wait_id;t.wait=WaitKind::None;t.wait_callbacks=false;t.ready=true;t.order=++order_;if(kind==WaitKind::LwMutex)update_lw_waiters(id);}
+    void make_ready(Thread& t) {const auto kind=t.wait;const auto id=t.wait_id;t.wait=WaitKind::None;t.wait_callbacks=false;t.ready=true;t.order=++order_;++ready_epoch_;if(kind==WaitKind::LwMutex)update_lw_waiters(id);}
     void wake(Thread& t,std::uint32_t error=0) {
         if(t.wait==WaitKind::Codec){const auto pending=codec_writes_.find(t.uid);if(pending==codec_writes_.end())throw std::runtime_error("Codec completion lost its task output");
             for(const auto& write:pending->second)for(unsigned n=0;n<write.bytes.size();++n)rt.memory().store8(write.address+n,write.bytes[n]);codec_writes_.erase(pending);}
@@ -2327,20 +2672,29 @@ private:
         ++t.releases;make_ready(t);
     }
     void pump_timeouts() {
-#ifdef __ANDROID__
-        if(display_.has_window() && !display_.focused() && !display_.closed()){
+        {
+            const bool open=kon::GameMenu::instance().open.load(std::memory_order_relaxed);
+            if(open!=session_menu_open_logged_){session_menu_open_logged_=open;kon::session_log().write(open?"menu open":"menu closed");}
+        }
+        if(display_.has_window() && !display_.closed() && held_by_host()){
+            const char* pause_reason=kon::GameMenu::instance().open.load(std::memory_order_relaxed)?"menu":"background";
+            kon::session_log().write(std::string("pause reason=")+pause_reason);
             renderer_.drain();
             clock_.pause();
             audio_.set_paused(true);
-            while(!display_.focused() && !display_.closed()){
+            kon::GameMenu::instance().paused=true;
+            while(held_by_host() && !display_.closed()){
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
+            kon::GameMenu::instance().paused=false;
             audio_.set_paused(false);
             clock_.resume();
+            kon::session_log().write(std::string("resume reason=")+pause_reason);
             if(display_.closed()){rt.stop("Native game window closed");return;}
         }
-#endif
         const auto now=clock_.system_microseconds();display_.update(now);audio_.poll();controls_.update(now);
+        if(!session_perf_next_us_)session_perf_next_us_=now+10000000ull;
+        if(now>=session_perf_next_us_){session_perf_next_us_=now+10000000ull;log_perf_summary();}
         if(requested_render_frames && verified_render_frames<requested_render_frames && !frame_stream && now>=verify_render_after_us){if(resident_gpu_ownership)complete_gpu_batch();frame_stream=std::make_unique<kon::NativeFrameStream>(rt.memory());renderer_.set_frame_stream(frame_stream.get());}
         if(profile_frames && now>=next_frame_sample_us_ && frame_samples_.size()<18001u){
             std::uint64_t cycles=0;
@@ -2393,13 +2747,28 @@ private:
             const auto path=progress_capture.parent_path()/(progress_capture.stem().string()+"_"+std::to_string(now/1000u)+"ms.bmp");
             display_.save_bitmap(path,true);calls.push_back("ProgressCapture elapsed_ms="+std::to_string(now/1000u)+" path="+path.string());
         }
+        timeout_candidates_.clear();
+        for(auto& [id,t]:threads){
+            if(t.callback_paused)continue;
+            unsigned flags=0;
+            if(t.wait==WaitKind::Controller)flags|=1;
+            else{
+                if(t.wait==WaitKind::Audio)flags|=2;
+                else if(t.wait==WaitKind::Network)flags|=4;
+                if(t.wait!=WaitKind::None && t.deadline && t.deadline<=now)flags|=8;
+            }
+            if(flags)timeout_candidates_.push_back({&t,flags});
+        }
         if(controls_.available()){
-            Thread* waiting=nullptr;for(auto& [id,t]:threads)if(t.wait==WaitKind::Controller && !t.callback_paused && (!waiting || t.order<waiting->order))waiting=&t;
+            Thread* waiting=nullptr;
+            for(const auto& candidate:timeout_candidates_)if(candidate.flags&1u){auto* t=candidate.thread;if(t->wait==WaitKind::Controller && !t->callback_paused && (!waiting || t->order<waiting->order))waiting=t;}
             if(waiting){const auto taken=controls_.read(rt.memory(),waiting->out_pointer,waiting->wait_bits);
                 acknowledge_keyboard_batch(waiting->out_pointer,taken);
-                calls.push_back("CtrlReadBufferPositive resumed_samples="+std::to_string(taken));wake(*waiting,taken);}
+                calls.sample(DiagnosticCalls::CtrlReadBuffer,"CtrlReadBufferPositive resumed_samples=%u",false,taken);wake(*waiting,taken);}
         }
-        for(auto& [id,t]:threads)if(t.wait==WaitKind::Audio && !t.callback_paused && audio_.completed(t.wait_id,t.wait_bits)){
+        for(const auto& candidate:timeout_candidates_)if(candidate.flags&2u){
+            auto& t=*candidate.thread;
+            if(t.wait!=WaitKind::Audio || t.callback_paused || !audio_.completed(t.wait_id,t.wait_bits))continue;
             const auto bit=1u<<t.wait_id;
             // A completed copy into the real host mixer releases source ownership.
             // Its blocking output consumes that bit with CLEAR (0x20).
@@ -2409,13 +2778,17 @@ private:
             wake(t,t.wait_mode);
             wake_waiters(WaitKind::Event,audio_event_uid);
         }
-        for(auto& [id,t]:threads)if(t.wait==WaitKind::Network && !t.callback_paused){
-            const auto pending=net_waits_.find(id);if(pending==net_waits_.end())continue;
+        for(const auto& candidate:timeout_candidates_)if(candidate.flags&4u){
+            auto& t=*candidate.thread;
+            if(t.wait!=WaitKind::Network || t.callback_paused)continue;
+            const auto pending=net_waits_.find(t.uid);if(pending==net_waits_.end())continue;
             if(const auto result=pending->second()){net_waits_.erase(pending);wake(t,*result);}
         }
         if(display_.closed()){rt.stop("Native game window closed");return;}
-        for(auto& [id,t]:threads) if(t.wait!=WaitKind::None && t.wait!=WaitKind::Controller && !t.callback_paused && t.deadline && t.deadline<=now) {
-            if(t.wait==WaitKind::Network)net_waits_.erase(id);
+        for(const auto& candidate:timeout_candidates_)if(candidate.flags&8u){
+            auto& t=*candidate.thread;
+            if(t.wait==WaitKind::None || t.wait==WaitKind::Controller || t.callback_paused || !t.deadline || t.deadline>now)continue;
+            if(t.wait==WaitKind::Network)net_waits_.erase(t.uid);
             wake(t,t.wait==WaitKind::Codec?t.wait_mode:t.wait==WaitKind::Delay?0u:t.wait==WaitKind::Network?0x80410715u:0x800201A8u);
         }
     }
@@ -2437,32 +2810,46 @@ private:
         if(!global_intr){if(const auto it=threads.find(static_cast<std::uint32_t>(psprecomp::runtime_thread_uid()));it!=threads.end())it->second.interrupts=interrupts_enabled_;
             if(!interrupts_enabled_)++masked_blocks_;interrupts_enabled_=true;}
         account_running();running_uid_=0;
-        pump_timeouts();auto* next=best_ready();
+        pump_timeouts();auto* next=best_ready();auto ready_epoch=ready_epoch_;
         while(!next) {
             if(rt.stopped())return;
             dispatch_waiting_callbacks(c,false,true);if(rt.stopped())return;
-            next=best_ready();if(next)break;
+            if(ready_epoch_!=ready_epoch){ready_epoch=ready_epoch_;next=best_ready();if(next)break;}
             pump_graphics(c);if(rt.stopped())return;
-            next=best_ready();if(next)break;
+            if(ready_epoch_!=ready_epoch){ready_epoch=ready_epoch_;next=best_ready();if(next)break;}
             // A partially processed list is runnable host work even when every
             // guest task is waiting for graphics and no audio timer exists.
             if(!ge_.queue.empty() && ge_.draw_status()!=3)continue;
             std::uint64_t deadline=std::numeric_limits<std::uint64_t>::max();
             for(const auto& [id,t]:threads)if(t.wait!=WaitKind::None && t.deadline)deadline=std::min(deadline,t.deadline);
+            std::uint64_t longest=1000;
+#ifdef __ANDROID__
+            // Each wake-up costs battery and heat: with no drawing to follow,
+            // sleep until the next audio buffer is due instead of looking every
+            // millisecond.
+            if(audio_.has_pending() && net_waits_.empty()){
+                if(const auto due=audio_.next_completion_us();due && ge_.queue.empty()){
+                    const auto host=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                    longest=std::clamp<std::uint64_t>(due>host?due-host+50u:250u,250u,4000u);
+                }
+                deadline=std::min(deadline,clock_.system_microseconds()+longest);
+            }else
+#endif
             if(audio_.has_pending() || !net_waits_.empty())deadline=std::min(deadline,clock_.system_microseconds()+1000u);
             if(deadline==std::numeric_limits<std::uint64_t>::max()) {
                 rt.stop("No runnable guest task and no timed wakeup; pending external event");return;
             }
             const auto now=clock_.system_microseconds();
-            if(deadline>now){scheduler_wait_.wait_for(std::min(deadline-now,std::uint64_t{1000}));const auto waited=clock_.system_microseconds()-now;idle_wait_us_+=waited;trace(10,waited);}
-            pump_timeouts();next=best_ready();
+            if(deadline>now){scheduler_wait_.wait_for(std::min(deadline-now,longest));const auto waited=clock_.system_microseconds()-now;idle_wait_us_+=waited;trace(10,waited);}
+            pump_timeouts();
+            if(ready_epoch_!=ready_epoch){ready_epoch=ready_epoch_;next=best_ready();}
         }
         if(!interrupts_enabled_ && masked_context_switches_++<32)calls.push_back("MaskedContextSwitch previous_uid="+std::to_string(psprecomp::runtime_thread_uid())+" next_uid="+std::to_string(next->uid)+" pc="+psprecomp::hex32(c.pc)+" ra="+psprecomp::hex32(c.gpr[31]));
         if(!global_intr)interrupts_enabled_=next->interrupts;
-        next->ready=false;c=next->context;
+        next->ready=false;++ready_epoch_;c=next->context;
         running_uid_=next->uid;running_since_=clock_.system_microseconds();trace(9,next->uid);
         psprecomp::set_runtime_thread_identity(static_cast<std::int32_t>(next->uid),next->name);
-        calls.push_back("Schedule uid="+std::to_string(next->uid)+" name="+next->name);
+        calls.sample_text(DiagnosticCalls::Schedule,"Schedule uid=%u name=%s",false,next->name,next->uid);
     }
     void maybe_preempt(psprecomp::AllegrexContext& c,bool at_import=true) {
         const auto current=static_cast<std::uint32_t>(psprecomp::runtime_thread_uid());
@@ -2491,12 +2878,12 @@ private:
             for(const auto& [uid,t]:threads)if(t.wait==kind && t.wait_id==id){c.set_gpr(2,0x800201B0u);return;}
         }
         auto& active=threads.at(current);c.set_gpr(2,0);active.context=c;active.context.pc=c.gpr[31];
-        active.ready=false;active.wait=kind;active.wait_callbacks=callbacks;active.wait_id=id;active.wait_bits=bits;active.wait_mode=mode;
+        active.ready=false;++ready_epoch_;active.wait=kind;active.wait_callbacks=callbacks;active.wait_id=id;active.wait_bits=bits;active.wait_mode=mode;
         active.out_pointer=out;active.timeout_pointer=timeout;active.order=++order_;active.deadline=0;
         if(delay)active.deadline=clock_.system_microseconds()+delay;
         else if(timeout){auto duration=rt.memory().load32(timeout);if(kind==WaitKind::LwMutex){const auto signed_duration=std::bit_cast<std::int32_t>(duration);if(signed_duration<=3)duration=25;else if(signed_duration<250)duration=250;}active.deadline=clock_.system_microseconds()+std::max(duration,25u);}
         if(kind==WaitKind::LwMutex)update_lw_waiters(id);
-        calls.push_back("Wait uid="+std::to_string(current)+" kind="+std::to_string(static_cast<unsigned>(kind))+" object="+std::to_string(id));
+        calls.sample(DiagnosticCalls::Wait,"Wait uid=%u kind=%u object=%u",false,current,static_cast<unsigned>(kind),id);
         dispatch_next(c);
     }
     void wake_waiters(WaitKind kind,std::uint32_t id) {
@@ -2592,7 +2979,7 @@ private:
         thread.context.gpr[4]=size;thread.context.gpr[5]=size?dst:0u;
         thread.context.gpr[29]=dst-0x40u;thread.ready=true;thread.started=true;
         calls.push_back("StartThread uid="+std::to_string(thread.uid)+" copied_args="+std::to_string(size)+" caller="+psprecomp::hex32(c.gpr[31]));
-        thread.order=++order_;c.set_gpr(2,0);maybe_preempt(c);
+        thread.order=++order_;++ready_epoch_;c.set_gpr(2,0);maybe_preempt(c);
     }
 };
 BootstrapServices* active_services=nullptr;
@@ -2753,6 +3140,7 @@ int main(int argc,char** argv) {
         return kon::install_from_isos(root,isos);
     }
 #endif
+    bool session_exception_logged=false;
     try {
         std::filesystem::path root=std::filesystem::current_path();
         std::string language="en",gpu_adapter="auto";bool language_given=false;
@@ -2850,6 +3238,14 @@ int main(int argc,char** argv) {
         if(window && !show_test_window && !dispatch_budget_given)dispatch_budget=~std::uint64_t{0};
         kon::ContentMount content(root,language);
         pc_trace::install();
+        if(window && !show_test_window){
+            if(kon::session_log().start(content.root(),true)){
+                kon::session_log().write("version=" KON_VERSION_STRING);
+                kon::session_log().write("time="+session_local_time_text());
+                kon::session_log().write(session_os_text());
+                kon::session_log().write("language="+content.language()+" window=1");
+            }
+        }
         if(!storage.empty() && storage.is_relative())storage=content.root()/storage;
         std::ofstream interactive_log;DiagnosticRedirect redirect;
         if(window && !show_test_window){
@@ -2943,11 +3339,14 @@ int main(int argc,char** argv) {
             }catch(const std::exception& error){
                 if(gpu_adapter!="auto"){
                     std::cout<<"native_gpu_adapter_fallback=auto reason="<<error.what()<<'\n';
+                    kon::session_log().write("warning vulkan adapter_fallback reason="+std::string(error.what()));
                     try{
                         auto probe=std::make_unique<kon::NativeVulkanClear>(false,true,"auto");
                         if(probe->raster_supported()){gpu_adapter="auto";vulkan_raster=vulkan_batch=resident_gpu_ownership=true;gpu_clear=std::move(probe);}
-                    }catch(const std::exception& auto_error){std::cout<<"native_renderer_fallback=cpu reason="<<auto_error.what()<<'\n';}
-                }else std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';
+                    }catch(const std::exception& auto_error){std::cout<<"native_renderer_fallback=cpu reason="<<auto_error.what()<<'\n';
+                        kon::session_log().write("warning renderer fallback=cpu reason="+std::string(auto_error.what()));}
+                }else{std::cout<<"native_renderer_fallback=cpu reason="<<error.what()<<'\n';
+                    kon::session_log().write("warning renderer fallback=cpu reason="+std::string(error.what()));}
             }
         }
         std::cout<<"native_renderer="<<(vulkan_raster?(resident_gpu_ownership?"vulkan_resident":"vulkan"):"cpu")<<" raster_threads="<<raster_threads<<'\n';
@@ -2963,6 +3362,10 @@ int main(int argc,char** argv) {
 #else
         if(vulkan_clear || vulkan_triangles || vulkan_raster)throw std::runtime_error("This build does not include the native Vulkan clear backend");
 #endif
+#ifdef __ANDROID__
+        // Destroyed after `services` and before the device, also on an early error.
+        struct WindowGpu {~WindowGpu(){kon::android_window::set_gpu({});}} window_gpu;
+#endif
         BootstrapServices services(runtime,module->gp,arena_begin,image,content,window,storage,persistent_texture_cache,raster_threads);
         // Shared by every backend: the settings path and the audio block size.
         // They used to sit inside the Vulkan block, so Android ignored both.
@@ -2974,6 +3377,23 @@ int main(int argc,char** argv) {
         services.running_language_=content.language();if(services.settings_fps_){services.settings_fps_->set_language(content.language());
             // One disc installed: the language column stays on it.
             const auto langs=content.available_languages();services.settings_fps_->set_language_choice(std::count(langs.begin(),langs.end(),"ja") && std::count(langs.begin(),langs.end(),"en"));}
+        // Automatic quality: first start, or chosen in Settings. Tests that fix
+        // the rate or the scale keep theirs.
+#ifdef KON_HAS_NATIVE_VULKAN
+        services.auto_video_allowed=window && vulkan_raster && !logic_fps && !internal_scale && !verify_frames && (!show_test_window || !settings_file.empty());
+#ifdef __ANDROID__
+        services.auto_video_allowed=services.auto_video_allowed && kon::rate_mirror_bound();
+#endif
+        if(services.auto_video_allowed && BootstrapServices::auto_video_saved(services.port_settings_file())){
+            services.start_auto_video();logic_fps=services.auto_video.choice().fps;internal_scale=services.auto_video.choice().scale;
+        }
+#endif
+        // What automatic quality saved is not a choice for the CPU renderer.
+        if(!services.auto_video_on && !logic_fps && window && !show_test_window && BootstrapServices::auto_video_saved(services.port_settings_file()) && kon::read_port_setting(services.port_settings_file(),"video_auto"))logic_fps=30u;
+        kon::GameMenu::instance().auto_available=services.auto_video_allowed;
+#ifdef _WIN32
+        {DEVMODEW mode{};mode.dmSize=sizeof(mode);if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&mode) && mode.dmDisplayFrequency>1)kon::GameMenu::instance().screen_hz=mode.dmDisplayFrequency;}
+#endif
         if(!logic_fps){
             const auto saved=kon::read_port_setting(services.port_settings_file(),"logic_fps");
 #ifdef __ANDROID__
@@ -3002,8 +3422,23 @@ int main(int argc,char** argv) {
                 const auto saved=kon::read_port_setting(file,"show_fps");
                 kon::NativeWindow::show_fps()=!(saved && *saved=="0");
             }
+            {unsigned mask=0;
+             for(unsigned n=1;n<unsigned(kon::Stat::Count);++n)if(const auto saved=kon::read_port_setting(file,kon::kStatKeys[n]);saved && *saved=="1")mask|=1u<<n;
+             if(!show_test_window || !settings_file.empty())kon::stats_mask()=mask;}
+            if(const auto saved=kon::read_port_setting(file,kon::kUiLanguageKey))if(const auto language=kon::parse_ui_language(*saved))kon::ui_language()=*language;
+#ifdef _WIN32
+            if(!kon::read_port_setting(file,kon::kUiLanguageKey))kon::ui_language()=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_SPANISH?kon::UiLanguage::Spanish:kon::UiLanguage::English;
+            kon::NativeWindow::root_folder()=root;
+            if(!show_test_window || !settings_file.empty())kon::NativeWindow::save_setting()=[file](const std::string& key,const std::string& value){
+                const bool saved=kon::write_port_setting(file,key,value);
+                kon::session_log().write("setting "+key+"="+value+" saved="+std::to_string(saved));
+            };
+#endif
             if(!show_test_window)
-                kon::NativeWindow::fps_toggled()=[file](bool on){kon::write_port_setting(file,"show_fps",on?"1":"0");};
+                kon::NativeWindow::fps_toggled()=[file](bool on){
+                    const bool saved=kon::write_port_setting(file,"show_fps",on?"1":"0");
+                    kon::session_log().write(std::string("setting show_fps=")+(on?"1":"0")+" saved="+std::to_string(saved));
+                };
         }
         if(window && !show_test_window){const auto saved=kon::read_port_setting(services.port_settings_file(),"fullscreen");
 #ifdef __ANDROID__
@@ -3013,12 +3448,15 @@ int main(int argc,char** argv) {
 #endif
             services.init_screen_mode(full);}
         else if(test_fullscreen)services.init_screen_mode(true); // visible tests at the screen's real resolution
-        services.logic_rate.set_target(logic_fps);if(services.settings_fps_)services.settings_fps_->set_rate(logic_fps);services.logic_rate.set_fixed_step(logic_fixed_step);
+        kon::GameMenu::instance().open=false;kon::GameMenu::instance().fps=logic_fps;services.logic_rate.set_target(logic_fps);if(services.settings_fps_)services.settings_fps_->set_rate(logic_fps);services.logic_rate.set_fixed_step(logic_fixed_step);
         services.ram_snapshot_dir=ram_dir;services.ram_snapshot_start_us=ram_start_ms*1000u;services.ram_snapshot_interval_us=ram_interval_ms*1000u;services.ram_snapshot_count=ram_dir.empty()?0u:ram_count;services.capture_begin_us=capture_begin_ms*1000u;if(speed_audit_ms){services.speed_audit_start_us=speed_audit_start_ms*1000u;services.speed_audit_end_us=(speed_audit_start_ms+speed_audit_ms)*1000u;services.logic_rate.set_jitter(true);services.logic_rate.set_fixed_step(true);}services.ram_variation_file=ram_variation_file;services.ram_variation_start_us=ram_variation_start_ms*1000u;services.ram_variation_end_us=(ram_variation_start_ms+ram_variation_ms)*1000u;
         if(!trace_frames.empty()){services.trace_begin_us=trace_begin_ms*1000;services.trace_end_us=trace_end_ms*1000;}
 #ifdef KON_HAS_NATIVE_VULKAN
         if(verify_frames){services.enable_frame_verification(verify_frames,frame_verification_gpu.get());services.verify_render_after_us=std::uint64_t(verify_after_ms)*1000;services.frame_dump=frame_dump;}
         if(vulkan_raster){if(!gpu_clear->raster_supported())throw std::runtime_error("Vulkan raster requires shaderInt64");services.set_gpu_raster(gpu_clear.get());
+#ifdef __ANDROID__
+            kon::android_window::set_gpu(gpu_clear->share());
+#endif
             // Internal resolution: --internal-scale, else settings.ini internal_scale (1 = original).
             if(!internal_scale){const auto saved=kon::read_port_setting(services.port_settings_file(),"internal_scale");try{internal_scale=saved?std::stoul(*saved):1u;}catch(const std::exception&){internal_scale=1u;}}
             if(internal_scale<1 || internal_scale>4 || !gpu_clear->set_internal_scale(internal_scale))internal_scale=1;
@@ -3035,6 +3473,8 @@ int main(int argc,char** argv) {
                 if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&mode) && mode.dmPelsHeight)limit=std::clamp((unsigned(mode.dmPelsHeight)+136u)/272u,1u,4u);
 #endif
                 services.settings_fps_->set_scale_limit(std::max(limit,internal_scale));services.settings_fps_->set_scale(internal_scale);}
+            kon::GameMenu::instance().scale=internal_scale;kon::GameMenu::instance().scale_limit=4u;
+            if(services.auto_video_on)services.apply_auto_video("start");
             std::cout<<"internal_scale="<<internal_scale<<'\n';}
         if(vulkan_clear)services.set_gpu_clear(gpu_clear.get());
         if(vulkan_triangles)services.set_gpu_triangles(gpu_clear.get());
@@ -3056,6 +3496,27 @@ int main(int argc,char** argv) {
             services.apply_video_request();
         }
 #endif
+        if(window && !show_test_window){
+            std::string gpu_name="cpu";
+#ifdef KON_HAS_NATIVE_VULKAN
+            if(gpu_clear)gpu_name=gpu_clear->adapter();
+#endif
+            if(gpu_name.empty())gpu_name="cpu";
+            const std::string renderer_kind=vulkan_raster?(resident_gpu_ownership?"vulkan_resident":"vulkan"):"cpu";
+            kon::session_log().write("gpu="+gpu_name+" renderer="+renderer_kind+" raster_threads="+std::to_string(raster_threads));
+            unsigned refresh=kon::GameMenu::instance().screen_hz.load();
+            if(!refresh)refresh=BootstrapServices::saved_number(services.port_settings_file(),"screen_hz");
+            if(!refresh)refresh=60;
+            const auto scale=kon::GameMenu::instance().scale.load();
+            std::ostringstream video;
+            video<<"video language="<<content.language()<<" ui="<<kon::ui_language_id(kon::ui_language().load())
+                 <<" fps="<<services.logic_rate.target()<<" scale="<<(scale?scale:1)
+                 <<" auto="<<(services.auto_video_on?1:0)<<" refresh_hz="<<refresh;
+            if(services.auto_video_on)video<<" auto_screen_hz="<<services.auto_video.hz();
+            if(const auto panel=BootstrapServices::saved_number(services.port_settings_file(),"panel_hz"))video<<" panel_hz="<<panel;
+            kon::session_log().write(video.str());
+            kon::session_log().write("audio block_frames="+std::to_string(kon::NativeAudio::block_frames()));
+        }
         std::cout<<"persistent_texture_cache="<<persistent_texture_cache<<" (experimental; whole-game speed benefit unverified)\n";
         if(window && !show_test_window)services.calls.stream=&interactive_log;
         else if(!replay.empty())services.calls.stream=&std::cout;
@@ -3114,6 +3575,9 @@ int main(int argc,char** argv) {
             for(const auto& import:imports) if(import.stub_address==cpu.pc) {
                 const auto label=missing?"missing_":"stopped_";
                 std::cout<<label<<"library="<<import.library<<"\n"<<label<<"nid="<<psprecomp::hex32(import.nid)<<"\n";
+                // A normal exit also stops inside a system call: that is not an error.
+                if(missing)kon::session_log().once("import:"+import.library+":"+psprecomp::hex32(import.nid),
+                    "error missing_import library="+import.library+" nid="+psprecomp::hex32(import.nid));
                 for(unsigned n=4;n<12;n++) std::cout<<"arg_r"<<n<<"="<<psprecomp::hex32(cpu.gpr[n])<<"\n";
                 if(runtime.memory().contains(cpu.gpr[4],64)) {
                     std::cout<<"arg0_words=";
@@ -3122,10 +3586,26 @@ int main(int argc,char** argv) {
                 std::cout<<"guest_return_address="<<psprecomp::hex32(cpu.gpr[31])<<"\n";break;
             }
         };
+        bool session_failure_logged=false;
+        const auto log_session_exception=[&](const std::string& what){
+            if(!window || show_test_window || !kon::session_log().active())return;
+            session_exception_logged=true;
+            session_failure_logged=true;
+            const auto category=session_error_category(what);
+            if(!category.empty())kon::session_log().write("error "+category+" reason="+what);
+            kon::session_log().write("exception what="+what);
+            kon::session_log().write("failure reason="+runtime.stop_reason()+" PC="+psprecomp::hex32(cpu.pc)+" RA="+psprecomp::hex32(cpu.gpr[31])+" thread="+std::to_string(psprecomp::runtime_thread_uid()));
+            for(const auto& call:services.calls.recent(60))kon::session_log().write("hle="+call);
+        };
         const auto run_with_failure_log=[&](std::uint32_t entry,std::size_t first_call) {
             try {runtime.run(entry,dispatch_budget);}
-            catch(...) {
+            catch(const std::exception& error) {
                 for(std::size_t n=first_call;n<services.calls.size();n++)std::cout<<"HLE: "<<services.calls[n]<<"\n";
+                log_session_exception(error.what());
+                std::cout.flush();throw;
+            } catch(...) {
+                for(std::size_t n=first_call;n<services.calls.size();n++)std::cout<<"HLE: "<<services.calls[n]<<"\n";
+                log_session_exception("unknown");
                 std::cout.flush();throw;
             }
         };
@@ -3152,11 +3632,33 @@ int main(int argc,char** argv) {
                     for(unsigned n=4;n<12;n++)report<<"r"<<n<<"="<<psprecomp::hex32(cpu.gpr[n])<<"\n";
                     for(const auto& call:services.calls.recent(150))report<<"HLE: "<<call<<"\n";
                     std::cout<<"failure_report="<<(root/"ultimo_fallo.txt").string()<<"\n";
+                    const auto category=session_error_category(runtime.stop_reason());
+                    if(!category.empty())kon::session_log().write("error "+category+" reason="+runtime.stop_reason());
+                    kon::session_log().write("failure reason="+runtime.stop_reason()+" PC="+psprecomp::hex32(cpu.pc)+" RA="+psprecomp::hex32(cpu.gpr[31])+" thread="+std::to_string(psprecomp::runtime_thread_uid()));
+                    for(const auto& call:services.calls.recent(60))kon::session_log().write("hle="+call);
+                    session_failure_logged=true;
                 }
                 break;
             }
         }
         // Exit 2 signals expected incomplete-port stop; never a game-success exit.
+        if(window && !show_test_window && kon::session_log().active()){
+            const auto reason=runtime.stop_reason();
+            std::string token="stopped";
+            if(reason=="Native game window closed")token="window_closed";
+            else if(reason=="Result screen reached")token="result_screen";
+            else if(reason=="Diagnostic runtime limit reached")token="runtime_limit";
+            else if(reason==BootstrapServices::kRestartReason)token="language_restart";
+            else if(reason=="module_start returned")token="module_start_returned";
+            if(token=="stopped" && !session_failure_logged){
+                const auto category=session_error_category(reason);
+                if(!category.empty())kon::session_log().write("error "+category+" reason="+reason);
+                kon::session_log().write("failure reason="+reason+" PC="+psprecomp::hex32(cpu.pc)+" RA="+psprecomp::hex32(cpu.gpr[31])
+                    +" thread="+std::to_string(psprecomp::runtime_thread_uid()));
+                for(const auto& call:services.calls.recent(60))kon::session_log().write("hle="+call);
+            }
+            kon::session_log().finish(token);
+        }
         if(vulkan_batch)services.complete_gpu_batch();
         services.inspect_display(capture,services.restart_requested_?0u:hold_ms);
         if(!trace_frames.empty()){std::ofstream out(trace_frames);for(const auto& e:services.frame_trace)out<<e[0]<<' '<<e[1]<<' '<<e[2]<<"\n";}
@@ -3196,6 +3698,14 @@ int main(int argc,char** argv) {
         return 2;
     } catch(const std::exception& error) {
         std::cerr<<"Diagnostic failed: "<<error.what()<<"\n";
+        if(kon::session_log().active()){
+            if(!session_exception_logged){
+                const auto category=session_error_category(error.what());
+                if(!category.empty())kon::session_log().write("error "+category+" reason="+error.what());
+                kon::session_log().write(std::string("exception what=")+error.what());
+            }
+            kon::session_log().finish("exception");
+        }
         // Played from the launcher (which runs in the game folder): keep the reason.
         if(std::any_of(argv+1,argv+argc,[](const char* a){return std::string_view(a)=="--window";})){
             std::ofstream report(std::filesystem::current_path()/"ultimo_fallo.txt");

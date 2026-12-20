@@ -1,8 +1,10 @@
 package com.edgx73.konrecompiled;
 
 import android.Manifest;
-import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -24,14 +26,18 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Launcher activity of K-On! Houkago Live!! Recompiled for Android.
@@ -41,7 +47,7 @@ import java.util.Locale;
  * checks, PackageInstaller), SAF export/import of userdata/config, and the
  * native PSPRecomp decoder diagnostic.
  */
-public final class MainActivity extends Activity {
+public final class MainActivity extends LocalizedActivity {
     private static final int REQUEST_EXPORT = 1001;
     private static final int REQUEST_IMPORT = 1002;
     private static final int REQUEST_ISO = 1003;
@@ -49,6 +55,23 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_NOTIFICATIONS = 1005;
     private static final int REQUEST_TEXTURES = 1006;
     private Button toggleTextures;
+    private AlertDialog languageDialog;
+    private Dialog updateDialog;
+    private Dialog notesDialog;
+    private AlertDialog crashDialog;
+    private AlertDialog bugReportDialog;
+    private boolean resumed;
+    private boolean destroyed;
+    private boolean notesFlowDone;
+    private boolean pendingCrashAlert;
+    private long pendingCrashMark;
+    private boolean autoCheckStarted;
+    private GithubReleases.Release pendingUpdateRelease;
+    private UpdateManifest pendingUpdateManifest;
+    private boolean pendingUpdateManual;
+    private boolean hadPriorInstallation;
+    private static final Set<String> UPDATE_SHOWN_THIS_SESSION = new HashSet<>();
+    private static Boolean PRIOR_INSTALLATION_SNAPSHOT;
     private static final int COLOR_PRIMARY = 0xFF880E4F;
     private static final int COLOR_TEXT = 0xFF2B2B2B;
     private static final int COLOR_MUTED = 0xFF666666;
@@ -73,6 +96,7 @@ public final class MainActivity extends Activity {
     private TextView diagnosticsView;
     private TextView playStatusView;
     private TextView settingsSummaryView;
+    private TextView screenLimitView;
     private ProgressBar progressBar;
     private Button installIsoButton;
     private Button importGameButton;
@@ -104,6 +128,13 @@ public final class MainActivity extends Activity {
         }
         readInstalledVersion();
         gameRoot = new File(getFilesDir(), "root");
+        CrashLog.install(gameRoot);
+        // Snapshot before this version writes anything (settings, bundled module,
+        // recovery): an upgrade from 0.7.0 shows the installed notes once.
+        if (PRIOR_INSTALLATION_SNAPSHOT == null) {
+            PRIOR_INSTALLATION_SNAPSHOT = UpdatePolicy.hadPriorInstallation(gameRoot);
+        }
+        hadPriorInstallation = PRIOR_INSTALLATION_SNAPSHOT;
         try {
             SaveArchive.recover(gameRoot);
             GamePack.installBundled(gameRoot, getAssets()::open, GamePack.supportedAbi(Build.SUPPORTED_ABIS));
@@ -116,7 +147,24 @@ public final class MainActivity extends Activity {
         }
         prepareGameRoot();
         setContentView(buildUi());
+        if (!showLanguageChooserIfNeeded()) {
+            onLauncherReady();
+        }
         handleIntentAction(getIntent());
+    }
+
+    private void onLauncherReady() {
+        if (isFinishing() || UiText.saved(gameRoot) == null) {
+            return;
+        }
+        checkCrashOnOpen();
+        if (!autoCheckStarted) {
+            autoCheckStarted = true;
+            if (UpdatePolicy.autoUpdatesEnabled(gameRoot)) {
+                autoCheckForUpdates();
+            }
+        }
+        showNextStartupDialog();
     }
 
     @Override
@@ -129,22 +177,143 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (isFinishing()) return;
+        if (languageChanged()) {
+            recreate();
+            return;
+        }
         refreshBuildState();
         if (buildRunning) {
             startBuildPolling();
         }
         refreshPlayState();
+        if (UiText.saved(gameRoot) != null) {
+            // The game runs in this process and can finish on an engine failure
+            // while the launcher stays alive: check again with the same mark.
+            checkCrashOnOpen();
+            if (pendingCrashAlert) {
+                showNextStartupDialog();
+            } else {
+                maybeShowPendingUpdate();
+            }
+        } else {
+            maybeShowPendingUpdate();
+        }
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
         pollingBuild = false;
         super.onPause();
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            showNextStartupDialog();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        if (languageDialog != null) {
+            if (languageDialog.isShowing()) {
+                languageDialog.dismiss();
+            }
+            languageDialog = null;
+        }
+        if (updateDialog != null) {
+            if (updateDialog.isShowing()) {
+                updateDialog.dismiss();
+            }
+            updateDialog = null;
+        }
+        if (notesDialog != null) {
+            if (notesDialog.isShowing()) {
+                notesDialog.dismiss();
+            }
+            notesDialog = null;
+        }
+        if (crashDialog != null) {
+            if (crashDialog.isShowing()) {
+                crashDialog.dismiss();
+            }
+            crashDialog = null;
+        }
+        if (bugReportDialog != null) {
+            if (bugReportDialog.isShowing()) {
+                bugReportDialog.dismiss();
+            }
+            bugReportDialog = null;
+        }
+        super.onDestroy();
+    }
+
+    private boolean showLanguageChooserIfNeeded() {
+        if (UiText.saved(gameRoot) != null) {
+            return false;
+        }
+        if (languageDialog != null && languageDialog.isShowing()) {
+            return true;
+        }
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.first_run_language_title)
+                .setMessage(R.string.first_run_language_message)
+                .setCancelable(false)
+                .setNegativeButton(R.string.app_language_es, null)
+                .setPositiveButton(R.string.app_language_en, null)
+                .create();
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(
+                    view -> chooseLanguage(dialog, UiText.ES));
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(
+                    view -> chooseLanguage(dialog, UiText.EN));
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (languageDialog == dialog) {
+                languageDialog = null;
+            }
+        });
+        languageDialog = dialog;
+        dialog.show();
+        return true;
+    }
+
+    private void chooseLanguage(AlertDialog dialog, String id) {
+        try {
+            GameSettings.set(gameRoot, UiText.KEY, id);
+            if (!hadPriorInstallation
+                    && GameSettings.get(gameRoot, UpdatePolicy.KEY_NOTES_SEEN) == null) {
+                // Clean first install: remember this version without showing notes,
+                // even if the process is killed before the next onCreate.
+                UpdatePolicy.markNotesSeen(gameRoot, installedVersionName);
+            }
+        } catch (IOException error) {
+            android.widget.Toast.makeText(this,
+                    getString(R.string.settings_save_error, describe(error)),
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (dialog != null && dialog.isShowing()) {
+            dialog.dismiss();
+        }
+        if (languageDialog == dialog) {
+            languageDialog = null;
+        }
+        UiText.use(id);
+        recreate();
+    }
+
     /** Allows the emulator/CI to trigger an action with ``--es action diagnostics|update``. */
     private void handleIntentAction(Intent intent) {
+        if (UiText.saved(gameRoot) == null) {
+            return;
+        }
         final String action = intent == null ? null : intent.getStringExtra("action");
         if ("diagnostics".equals(action)) {
             diagnosticsView.post(this::runDiagnostics);
@@ -216,7 +385,10 @@ public final class MainActivity extends Activity {
         playStatusView.setGravity(android.view.Gravity.CENTER);
         settingsSummaryView = addText(hero,"",14,Glass.MUTED,false);
         settingsSummaryView.setGravity(android.view.Gravity.CENTER);
-        primary = action(hero,"Jugar",Glass.PLAY,true,v -> startGame());
+        screenLimitView = addText(hero,"",12,Glass.MUTED,false);
+        screenLimitView.setGravity(android.view.Gravity.CENTER);
+        screenLimitView.setVisibility(View.GONE);
+        primary = action(hero,getString(R.string.button_play),Glass.PLAY,true,v -> startGame());
         primary.setPadding(dp(18),dp(10),dp(52),dp(10));
         buildProgress = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         buildProgress.setMax(100);
@@ -237,8 +409,8 @@ public final class MainActivity extends Activity {
         LinearLayout quick = new LinearLayout(this);
         quick.setBaselineAligned(false);
         menu.addView(quick,new LinearLayout.LayoutParams(-1,-2));
-        Button settings = action(quick,"Ajustes",Glass.SLIDERS,false,v -> openSettings());
-        Button controls = action(quick,"Controles",Glass.PAD,false,
+        Button settings = action(quick,getString(R.string.section_settings),Glass.SLIDERS,false,v -> openSettings());
+        Button controls = action(quick,getString(R.string.controls_title),Glass.PAD,false,
                 v -> startActivity(new Intent(this,ControlsActivity.class)));
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
             int left = insets.getSystemWindowInsetLeft();
@@ -276,20 +448,25 @@ public final class MainActivity extends Activity {
         });
 
         LinearLayout list = Glass.panel(menu,14,7);
-        LinearLayout libraryPanel = section(list,"Archivos del juego",Glass.DISC);
+        row(list,getString(R.string.button_check_updates),Glass.UPDATE,v -> checkForUpdates());
+        row(list,getString(R.string.button_release_notes),Glass.NEWS,
+                v -> startActivity(new Intent(this,ReleaseBoardActivity.class)));
+        row(list,getString(R.string.button_report_bug),Glass.BUG,
+                v -> bugReportDialog = BugReportDialog.show(this, gameRoot, false));
+        LinearLayout libraryPanel = section(list,getString(R.string.launcher_game_files),Glass.DISC);
         addText(libraryPanel,getString(R.string.compatible_roms_note),13,Glass.MUTED,false);
-        installIsoButton = action(libraryPanel,"Elegir ISO / CSO",Glass.DISC,false,v -> pickIso());
-        prepareButton = action(libraryPanel,"Preparar juego",Glass.PLAY,false,v -> startPrepare());
-        importGameButton = action(libraryPanel,"Importar game.kon",-1,false,v -> pickGamePack());
-        action(libraryPanel,"Importar texturas HD (ZIP)",Glass.DISC,false,v -> {
+        installIsoButton = action(libraryPanel,getString(R.string.launcher_choose_iso),Glass.DISC,false,v -> pickIso());
+        prepareButton = action(libraryPanel,getString(R.string.launcher_prepare_game),Glass.PLAY,false,v -> startPrepare());
+        importGameButton = action(libraryPanel,getString(R.string.launcher_import_game),-1,false,v -> pickGamePack());
+        action(libraryPanel,getString(R.string.launcher_import_textures),Glass.DISC,false,v -> {
             try {
                 startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                         .addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip"), REQUEST_TEXTURES);
             } catch (ActivityNotFoundException e) {
-                setStatus("Necesitas un selector de archivos para elegir el ZIP.");
+                setStatus(R.string.launcher_no_file_picker);
             }
         });
-        addText(libraryPanel,"Opcional. El ZIP debe contener textures.ini y la carpeta textures con los PNG. Solo se aplican las coincidencias en Vulkan a partir de 2×.",14,Glass.MUTED,false);
+        addText(libraryPanel,getString(R.string.launcher_textures_note),14,Glass.MUTED,false);
         toggleTextures = action(libraryPanel,"", -1,false,v -> {
             try {
                 TexturePack.toggle(gameRoot);
@@ -297,13 +474,12 @@ public final class MainActivity extends Activity {
             } catch (java.io.IOException e) { setStatus(describe(e)); }
         });
         refreshTextureButton();
-        LinearLayout saves = section(list,"Partidas guardadas",Glass.SAVE);
-        action(saves,"Exportar partidas",-1,false,v -> startExport());
-        action(saves,"Importar partidas",-1,false,v -> startImportPicker());
-        row(list,"Buscar actualizaciones",Glass.UPDATE,v -> checkForUpdates());
-        LinearLayout help = section(list,"Ayuda y diagnóstico",Glass.HELP);
-        action(help,"Guía de controles",Glass.PAD,false,v -> HelpDialog.show(this));
-        action(help,"Ejecutar diagnóstico",-1,false,v -> runDiagnostics());
+        LinearLayout saves = section(list,getString(R.string.launcher_section_saves),Glass.SAVE);
+        action(saves,getString(R.string.launcher_export_saves),-1,false,v -> startExport());
+        action(saves,getString(R.string.launcher_import_saves),-1,false,v -> startImportPicker());
+        LinearLayout help = section(list,getString(R.string.launcher_section_help),Glass.HELP);
+        action(help,getString(R.string.button_controls_help),Glass.PAD,false,v -> HelpDialog.show(this));
+        action(help,getString(R.string.button_diagnostics),-1,false,v -> runDiagnostics());
         final String abi = Build.SUPPORTED_ABIS.length == 0 ? "?" : Build.SUPPORTED_ABIS[0];
         addText(help,getString(R.string.version_format,installedVersionName,installedVersionCode,
                 Build.VERSION.RELEASE,Build.VERSION.SDK_INT,abi),13,Glass.MUTED,false);
@@ -339,7 +515,8 @@ public final class MainActivity extends Activity {
         Button b = action(parent,text,icon,false,click);
         b.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
         b.setBackground(new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(0x20ae3776),null,Glass.surface(b,18,false)));
+                android.content.res.ColorStateList.valueOf(0x20ae3776),
+                Glass.surfaceStates(b,18,false),null));
         b.setCompoundDrawablePadding(dp(15));
         b.setLayoutParams(new LinearLayout.LayoutParams(-1,-2));
         return b;
@@ -354,7 +531,8 @@ public final class MainActivity extends Activity {
             boolean open = body.getVisibility() != View.VISIBLE;
             body.setVisibility(open ? View.VISIBLE : View.GONE);
             Glass.disclosure((Button)v,open);
-            v.setContentDescription(text + (open ? ", desplegado" : ", plegado"));
+            v.setContentDescription(text
+                    + getString(open ? R.string.section_expanded : R.string.section_collapsed));
         });
         Glass.disclosure(toggle,false);
         parent.addView(body,new LinearLayout.LayoutParams(-1,-2));
@@ -386,6 +564,7 @@ public final class MainActivity extends Activity {
         progressBar.setProgress(0);
         if (!value) {
             refreshPlayState();
+            maybeShowPendingUpdate();
         }
     }
 
@@ -404,8 +583,191 @@ public final class MainActivity extends Activity {
         runOnUiThread(action);
     }
 
+    // ------------------------------------------------------ startup dialogs
+
+    private boolean anyDialogShowing() {
+        return (languageDialog != null && languageDialog.isShowing())
+                || (updateDialog != null && updateDialog.isShowing())
+                || (notesDialog != null && notesDialog.isShowing())
+                || (crashDialog != null && crashDialog.isShowing())
+                || (bugReportDialog != null && bugReportDialog.isShowing());
+    }
+
+    /** Release notes once per version, then crash notice, then update notice. */
+    private void showNextStartupDialog() {
+        if (destroyed || isFinishing() || anyDialogShowing()) {
+            return;
+        }
+        if (!notesFlowDone) {
+            maybeShowReleaseNotes();
+            return;
+        }
+        if (pendingCrashAlert) {
+            pendingCrashAlert = false;
+            showCrashDialog();
+            return;
+        }
+        maybeShowPendingUpdate();
+    }
+
+    private void maybeShowReleaseNotes() {
+        if (notesFlowDone || destroyed || isFinishing() || anyDialogShowing()
+                || UiText.saved(gameRoot) == null) {
+            return;
+        }
+        final boolean shouldShow = UpdatePolicy.shouldShowInstalledNotes(
+                gameRoot, installedVersionName, hadPriorInstallation);
+        if (!shouldShow) {
+            if (GameSettings.get(gameRoot, UpdatePolicy.KEY_NOTES_SEEN) == null) {
+                try {
+                    UpdatePolicy.markNotesSeen(gameRoot, installedVersionName);
+                } catch (IOException ignored) {
+                    // The next launch retries; the clean-install marker is harmless.
+                }
+            }
+            notesFlowDone = true;
+            showNextStartupDialog();
+            return;
+        }
+        String markdown = "";
+        try {
+            markdown = readAssetText("release_notes.md", 2 * 1024 * 1024);
+        } catch (IOException ignored) {
+        }
+        final ReleaseNotes.Notes notes = ReleaseNotes.parse(markdown, UiText.language());
+        if (notes.detail.isEmpty()) {
+            try {
+                UpdatePolicy.markNotesSeen(gameRoot, installedVersionName);
+            } catch (IOException ignored) {
+            }
+            notesFlowDone = true;
+            showNextStartupDialog();
+            return;
+        }
+        try {
+            UpdatePolicy.markNotesSeen(gameRoot, installedVersionName);
+        } catch (IOException ignored) {
+        }
+        notesFlowDone = true;
+        final boolean needsPrepare = UpdatePolicy.needsGamePrepare(
+                isoInstalled(), moduleInstalled(), moduleProblem() != null);
+        final boolean[] prepareAfterNotes = {false};
+        notesDialog = ReleaseNotesDialog.show(this, installedVersionName, notes.detail,
+                needsPrepare,
+                () -> prepareAfterNotes[0] = true,
+                () -> {
+                    notesDialog = null;
+                    if (destroyed) {
+                        return;
+                    }
+                    if (prepareAfterNotes[0]) {
+                        prepareAfterNotes[0] = false;
+                        startPrepare();
+                        return;
+                    }
+                    showNextStartupDialog();
+                });
+    }
+
+    private String readAssetText(String name, int maxBytes) throws IOException {
+        try (InputStream in = getAssets().open(name)) {
+            final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            final byte[] buffer = new byte[8192];
+            int read;
+            int total = 0;
+            while ((read = in.read(buffer)) > 0) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new IOException(UiText.tr("archivo de recursos demasiado grande",
+                            "asset file too large"));
+                }
+                out.write(buffer, 0, read);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private void checkCrashOnOpen() {
+        final File marker = new File(getFilesDir(), CrashWatch.MARK_FILE);
+        final Long lastMark = CrashWatch.readMark(marker);
+        final File failure = new File(gameRoot, "ultimo_fallo.txt");
+        final long failureModified = failure.isFile() && failure.length() > 0
+                ? failure.lastModified() : 0L;
+        final List<CrashWatch.Exit> exits = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                final ActivityManager manager =
+                        (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                if (manager != null) {
+                    final List<ApplicationExitInfo> reasons =
+                            manager.getHistoricalProcessExitReasons(getPackageName(), 0, 10);
+                    if (reasons != null) {
+                        for (final ApplicationExitInfo info : reasons) {
+                            if (info != null) {
+                                exits.add(new CrashWatch.Exit(info.getTimestamp(), info.getReason()));
+                            }
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Older/restricted implementations: no historical exits available.
+            }
+        }
+        final CrashWatch.Decision decision = CrashWatch.decide(
+                lastMark, System.currentTimeMillis(), failureModified, exits);
+        if (decision.firstRun) {
+            try {
+                CrashWatch.writeMark(marker, decision.mark);
+            } catch (IOException ignored) {
+            }
+        }
+        if (decision.alert) {
+            pendingCrashAlert = true;
+            pendingCrashMark = decision.mark;
+        }
+        // Android 8-10 have no ApplicationExitInfo: a marker left by a game
+        // that never exited normally means it was killed while playing.
+        final File inProgress = new File(getFilesDir(), CrashWatch.IN_PROGRESS_FILE);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && CrashWatch.gameInProgress(inProgress)) {
+            pendingCrashAlert = true;
+            pendingCrashMark = Math.max(pendingCrashMark,
+                    Math.max(decision.mark, System.currentTimeMillis()));
+        }
+    }
+
+    private void showCrashDialog() {
+        if (crashDialog != null && crashDialog.isShowing()) {
+            return;
+        }
+        if (pendingCrashMark > 0L) {
+            try {
+                CrashWatch.writeMark(new File(getFilesDir(), CrashWatch.MARK_FILE), pendingCrashMark);
+            } catch (IOException ignored) {
+            }
+            pendingCrashMark = 0L;
+        }
+        CrashWatch.clearGameInProgress(new File(getFilesDir(), CrashWatch.IN_PROGRESS_FILE));
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.crash_title)
+                .setMessage(R.string.crash_message)
+                .setPositiveButton(R.string.crash_report,
+                        (ignored, which) -> bugReportDialog = BugReportDialog.show(this, gameRoot, true))
+                .setNegativeButton(R.string.crash_later, null)
+                .create();
+        dialog.setOnDismissListener(ignored -> {
+            if (crashDialog == dialog) {
+                crashDialog = null;
+                showNextStartupDialog();
+            }
+        });
+        crashDialog = dialog;
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus();
+    }
+
     // ---------------------------------------------------------------- updates
 
+    /** Manual check: always reports its result and also shows skipped versions. */
     private void checkForUpdates() {
         if (busy) {
             return;
@@ -425,7 +787,9 @@ public final class MainActivity extends Activity {
                 }
                 final UpdateManifest manifest = GithubReleases.fetchManifest(release.manifestUrl);
                 if (!getPackageName().equals(manifest.applicationId)) {
-                    throw new IllegalStateException("el manifiesto pertenece a otra aplicación");
+                    throw new IllegalStateException(UiText.tr(
+                            "el manifiesto pertenece a otra aplicación",
+                            "the manifest belongs to another application"));
                 }
                 if (manifest.versionCode <= installedVersionCode) {
                     ui(() -> {
@@ -437,7 +801,11 @@ public final class MainActivity extends Activity {
                 }
                 ui(() -> {
                     setBusy(false);
-                    showUpdateDialog(release, manifest);
+                    setStatus(getString(R.string.update_title, manifest.versionName));
+                    pendingUpdateRelease = release;
+                    pendingUpdateManifest = manifest;
+                    pendingUpdateManual = true;
+                    maybeShowPendingUpdate();
                 });
             } catch (Exception error) {
                 final String detail = describe(error);
@@ -449,16 +817,112 @@ public final class MainActivity extends Activity {
         }, "kon-update-check").start();
     }
 
-    private void showUpdateDialog(GithubReleases.Release release, UpdateManifest manifest) {
-        setStatus(getString(R.string.update_title, manifest.versionName));
-        new AlertDialog.Builder(this)
-                .setTitle(getString(R.string.update_title, manifest.versionName))
-                .setMessage(getString(R.string.update_message, release.tag,
-                        manifest.versionName, manifest.versionCode, formatSize(manifest.size)))
-                .setPositiveButton(R.string.button_download_install,
-                        (dialog, which) -> downloadAndInstall(release, manifest))
-                .setNegativeButton(R.string.cancel, null)
-                .show();
+    /** Background check at launcher open: never blocks and stays silent offline. */
+    private void autoCheckForUpdates() {
+        new Thread(() -> {
+            try {
+                final GithubReleases.Release release = GithubReleases.findLatest();
+                if (release == null) {
+                    return;
+                }
+                final UpdateManifest manifest = GithubReleases.fetchManifest(release.manifestUrl);
+                if (!getPackageName().equals(manifest.applicationId)) {
+                    return;
+                }
+                if (manifest.versionCode <= installedVersionCode) {
+                    return;
+                }
+                ui(() -> {
+                    // Busy/buildRunning only delay the prompt: keep it pending
+                    // and maybeShowPendingUpdate() shows it once free.
+                    if (!UpdatePolicy.shouldAutoShowUpdate(
+                            UpdatePolicy.autoUpdatesEnabled(gameRoot),
+                            installedVersionCode, manifest.versionCode, release.tag,
+                            UpdatePolicy.skippedVersion(gameRoot),
+                            UPDATE_SHOWN_THIS_SESSION.contains(release.tag),
+                            false)) {
+                        return;
+                    }
+                    if (pendingUpdateRelease == null) {
+                        pendingUpdateRelease = release;
+                        pendingUpdateManifest = manifest;
+                        pendingUpdateManual = false;
+                    }
+                    maybeShowPendingUpdate();
+                });
+            } catch (Exception ignored) {
+                // No connection or GitHub unavailable: an automatic check shows no error.
+            }
+        }, "kon-auto-update-check").start();
+    }
+
+    private void maybeShowPendingUpdate() {
+        if (pendingUpdateRelease == null || pendingUpdateManifest == null) {
+            return;
+        }
+        if (busy || buildRunning || destroyed || isFinishing() || !resumed || !hasWindowFocus()) {
+            return;
+        }
+        if (anyDialogShowing()) {
+            return;
+        }
+        final GithubReleases.Release release = pendingUpdateRelease;
+        final UpdateManifest manifest = pendingUpdateManifest;
+        final boolean manual = pendingUpdateManual;
+        if (!manual && !UpdatePolicy.shouldAutoShowUpdate(
+                UpdatePolicy.autoUpdatesEnabled(gameRoot),
+                installedVersionCode, manifest.versionCode, release.tag,
+                UpdatePolicy.skippedVersion(gameRoot),
+                UPDATE_SHOWN_THIS_SESSION.contains(release.tag), false)) {
+            pendingUpdateRelease = null;
+            pendingUpdateManifest = null;
+            pendingUpdateManual = false;
+            return;
+        }
+        pendingUpdateRelease = null;
+        pendingUpdateManifest = null;
+        pendingUpdateManual = false;
+        UPDATE_SHOWN_THIS_SESSION.add(release.tag);
+        final ReleaseNotes.Notes notes = ReleaseNotes.parse(release.body, UiText.language());
+        final UpdatePromptDialog.Info info = new UpdatePromptDialog.Info(
+                installedVersionName, installedVersionCode,
+                manifest.versionName, manifest.versionCode, release.tag, manifest.size,
+                notes.summary, notes.detail, UpdatePolicy.autoUpdatesEnabled(gameRoot));
+        updateDialog = UpdatePromptDialog.show(this, info, new UpdatePromptDialog.Listener() {
+            @Override
+            public void onInstall() {
+                downloadAndInstall(release, manifest);
+            }
+
+            @Override
+            public void onLater() {
+                // Remembered for this process session; next launch may ask again.
+            }
+
+            @Override
+            public void onSkip() {
+                try {
+                    UpdatePolicy.setSkippedVersion(gameRoot, release.tag);
+                } catch (IOException error) {
+                    setStatus(getString(R.string.status_error, describe(error)));
+                }
+            }
+
+            @Override
+            public void onAutoUpdatesChanged(boolean enabled) {
+                try {
+                    UpdatePolicy.setAutoUpdatesEnabled(gameRoot, enabled);
+                } catch (IOException error) {
+                    setStatus(getString(R.string.status_error, describe(error)));
+                }
+            }
+
+            @Override
+            public void onClosed() {
+                updateDialog = null;
+                showNextStartupDialog();
+            }
+        });
     }
 
     private void downloadAndInstall(GithubReleases.Release release, UpdateManifest manifest) {
@@ -528,7 +992,8 @@ public final class MainActivity extends Activity {
             startActivityForResult(intent, REQUEST_EXPORT);
         } catch (ActivityNotFoundException error) {
             setStatus(getString(R.string.status_error,
-                    "no hay ninguna app para elegir el archivo de destino"));
+                    UiText.tr("no hay ninguna app para elegir el archivo de destino",
+                            "there is no app to choose the destination file")));
         }
     }
 
@@ -545,7 +1010,8 @@ public final class MainActivity extends Activity {
             startActivityForResult(intent, REQUEST_IMPORT);
         } catch (ActivityNotFoundException error) {
             setStatus(getString(R.string.status_error,
-                    "no hay ninguna app para elegir el archivo de partidas"));
+                    UiText.tr("no hay ninguna app para elegir el archivo de partidas",
+                            "there is no app to choose the saves file")));
         }
     }
 
@@ -567,18 +1033,19 @@ public final class MainActivity extends Activity {
             installIso(uri);
         } else if (requestCode == REQUEST_TEXTURES) {
             setBusy(true);
-            setStatus("Comprobando texturas HD…");
+            setStatus(R.string.textures_checking);
             new Thread(() -> {
                 try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
-                    if (input == null) throw new java.io.IOException("No se pudo abrir el ZIP.");
+                    if (input == null) throw new java.io.IOException(
+                            UiText.tr("No se pudo abrir el ZIP.", "Could not open the ZIP."));
                     int count = TexturePack.install(gameRoot, input);
                     ui(() -> {
                         setBusy(false);
                         refreshTextureButton();
-                        setStatus("Paquete activo. Se han importado " + count + " PNG. El juego usará los que coincidan.");
+                        setStatus(getString(R.string.textures_installed, count));
                     });
                 } catch (Exception e) {
-                    ui(() -> { setBusy(false); setStatus("Revisa el paquete HD. " + describe(e)); });
+                    ui(() -> { setBusy(false); setStatus(getString(R.string.textures_failed, describe(e))); });
                 }
             }, "kon-textures").start();
         } else if (requestCode == REQUEST_IMPORT) {
@@ -597,7 +1064,7 @@ public final class MainActivity extends Activity {
         boolean enabled = TexturePack.folder(gameRoot,true).isDirectory();
         toggleTextures.setVisibility(enabled || TexturePack.folder(gameRoot,false).isDirectory()
                 ? View.VISIBLE : View.GONE);
-        toggleTextures.setText(enabled ? "Desactivar texturas HD" : "Activar texturas HD");
+        toggleTextures.setText(enabled ? R.string.textures_disable : R.string.textures_enable);
     }
 
     private void runExport(Uri uri) {
@@ -626,7 +1093,9 @@ public final class MainActivity extends Activity {
         setStatus(R.string.status_importing);
         new Thread(() -> {
             try (InputStream input = getContentResolver().openInputStream(uri)) {
-                if (input == null) throw new IOException("No se pudo abrir la copia de seguridad.");
+                if (input == null) throw new IOException(
+                        UiText.tr("No se pudo abrir la copia de seguridad.",
+                                "Could not open the backup."));
                 final SaveArchive.ImportResult result = SaveArchive.importFrom(gameRoot, getCacheDir(), input);
                 ui(() -> {
                     setBusy(false);
@@ -658,7 +1127,8 @@ public final class MainActivity extends Activity {
             try {
                 report = KonProbe.run(getCacheDir().getAbsolutePath());
             } catch (Throwable error) {
-                report = "FAIL: no se pudo cargar libkon_probe.so\n" + describe(error);
+                report = "FAIL: " + UiText.tr("no se pudo cargar libkon_probe.so",
+                        "could not load libkon_probe.so") + "\n" + describe(error);
             }
             final String text = report;
             final boolean failed = text.contains("FAIL");
@@ -721,29 +1191,81 @@ public final class MainActivity extends Activity {
         return language;
     }
 
+    private int detectedScreenHz() {
+        final int detected = VideoDisplay.maxRefreshHz(this);
+        if (detected > 0) {
+            return detected;
+        }
+        return VideoAuto.positiveInt(GameSettings.get(gameRoot, VideoAuto.SCREEN_HZ));
+    }
+
+    private int detectedScreenHeight() {
+        final int detected = VideoDisplay.shortSidePx(this);
+        if (detected > 0) {
+            return detected;
+        }
+        return VideoAuto.positiveInt(GameSettings.get(gameRoot, VideoAuto.SCREEN_HEIGHT));
+    }
+
     private void refreshSettingsSummary() {
         if (settingsSummaryView == null) {
             return;
         }
         final String savedRenderer = GameSettings.get(gameRoot, "renderer");
         final boolean cpu = "cpu".equals(savedRenderer);
+        final boolean automatic = VideoAuto.isAutomatic(gameRoot);
+        final VideoAuto.Prediction predicted = automatic
+                ? VideoAuto.predict(gameRoot, detectedScreenHz(), detectedScreenHeight())
+                : null;
         int scale = 1;
-        try {
-            final String s = GameSettings.get(gameRoot, "internal_scale");
-            if (s != null) scale = Math.max(1, Math.min(4, Integer.parseInt(s.trim())));
-        } catch (NumberFormatException ignored) {
+        if (automatic) {
+            scale = predicted.scale;
+        } else {
+            try {
+                final String s = GameSettings.get(gameRoot, "internal_scale");
+                if (s != null) scale = Math.max(1, Math.min(4, Integer.parseInt(s.trim())));
+            } catch (NumberFormatException ignored) {
+            }
         }
-        int fps = cpu ? 30 : 60;
-        try {
-            final String f = GameSettings.get(gameRoot, "logic_fps");
-            if (f != null) fps = Math.max(30, Math.min(120, Integer.parseInt(f.trim())));
-        } catch (NumberFormatException ignored) {
+        int fps;
+        if (automatic) {
+            fps = predicted.fps;
+        } else {
+            fps = cpu ? 30 : 60;
+            try {
+                final String f = GameSettings.get(gameRoot, "logic_fps");
+                if (f != null) fps = Math.max(30, Math.min(240, Integer.parseInt(f.trim())));
+            } catch (NumberFormatException ignored) {
+            }
         }
         final String videoLabel = cpu ? "CPU" : ("Vulkan " + scale + "×");
         String language = gameLanguage();
-        String label = GameSettings.EN.equals(language) ? "Inglés"
-                : GameSettings.JA.equals(language) ? "Japonés" : languageLabel(language);
-        settingsSummaryView.setText(label + "   ·   " + fps + " FPS   ·   " + videoLabel);
+        String label = GameSettings.EN.equals(language) ? getString(R.string.settings_summary_language_en)
+                : GameSettings.JA.equals(language) ? getString(R.string.settings_summary_language_ja)
+                : languageLabel(language);
+        if (automatic) {
+            settingsSummaryView.setText(label + "   ·   "
+                    + getString(R.string.settings_summary_auto) + "   ·   "
+                    + fps + " FPS   ·   " + videoLabel);
+        } else {
+            settingsSummaryView.setText(label + "   ·   " + fps + " FPS   ·   " + videoLabel);
+        }
+    }
+
+    private void refreshScreenLimitNotice() {
+        if (screenLimitView == null) {
+            return;
+        }
+        final int displayHz = detectedScreenHz();
+        final int peakHz = VideoAuto.limitedPeakHz(displayHz,
+                VideoAuto.effectiveLimit(VideoDisplay.peakRefreshLimit(getContentResolver()),
+                        VideoAuto.positiveInt(GameSettings.get(gameRoot, VideoAuto.PANEL_HZ))));
+        if (peakHz <= 0) {
+            screenLimitView.setVisibility(View.GONE);
+            return;
+        }
+        screenLimitView.setText(getString(R.string.screen_limited_notice, displayHz, peakHz));
+        screenLimitView.setVisibility(View.VISIBLE);
     }
 
     private void openSettings() {
@@ -753,6 +1275,7 @@ public final class MainActivity extends Activity {
     private void refreshPlayState() {
         if (playStatusView == null) return;
         refreshSettingsSummary();
+        refreshScreenLimitNotice();
         boolean available = gameLibraryLoaded && !busy && !buildRunning;
         boolean iso = gameLibraryLoaded && isoInstalled();
         boolean module = iso && moduleInstalled();
@@ -767,21 +1290,22 @@ public final class MainActivity extends Activity {
         if (!gameLibraryLoaded) {
             playStatusView.setText(R.string.play_no_library);
             settingsSummaryView.setVisibility(View.GONE);
+            if (screenLimitView != null) screenLimitView.setVisibility(View.GONE);
         } else if (buildRunning) {
-            playStatusView.setText("Preparando el juego…");
+            playStatusView.setText(R.string.prepare_started);
         } else if (!iso) {
-            playStatusView.setText("Elige tu ISO o CSO de PSP (ULJM05709)");
+            playStatusView.setText(R.string.iso_pick_title);
             settingsSummaryView.setText(R.string.compatible_roms_short);
-            primary.setText("Elegir ISO / CSO");
+            primary.setText(R.string.launcher_choose_iso);
             Glass.symbol(primary,Glass.DISC,0xffffffff);
             primary.setOnClickListener(v -> pickIso());
         } else if (!module || problem != null) {
-            playStatusView.setText(problem == null ? "Ya puedes preparar el juego" : problem);
-            primary.setText("Preparar juego");
+            playStatusView.setText(problem == null ? getString(R.string.play_status_can_prepare) : problem);
+            primary.setText(R.string.launcher_prepare_game);
             Glass.symbol(primary,Glass.PLAY,0xffffffff);
             primary.setOnClickListener(v -> startPrepare());
         } else {
-            playStatusView.setText("Listo para jugar");
+            playStatusView.setText(R.string.play_status_ready);
             playStatusView.setTextColor(0xff126658);
             primary.setText(R.string.button_play);
             Glass.symbol(primary,Glass.PLAY,0xffffffff);
@@ -1006,6 +1530,9 @@ public final class MainActivity extends Activity {
             }
         }
         refreshPlayState();
+        if (!active) {
+            showNextStartupDialog();
+        }
     }
 
     private void pickIso() {
@@ -1020,7 +1547,8 @@ public final class MainActivity extends Activity {
         try {
             startActivityForResult(intent, REQUEST_ISO);
         } catch (ActivityNotFoundException error) {
-            setStatus(getString(R.string.iso_error, "no hay selector de archivos"));
+            setStatus(getString(R.string.iso_error,
+                    UiText.tr("no hay selector de archivos", "there is no file picker")));
         }
     }
 
@@ -1036,7 +1564,8 @@ public final class MainActivity extends Activity {
         try {
             startActivityForResult(intent, REQUEST_GAME_PACK);
         } catch (ActivityNotFoundException error) {
-            setStatus(getString(R.string.game_pack_error, "no hay selector de archivos"));
+            setStatus(getString(R.string.game_pack_error,
+                    UiText.tr("no hay selector de archivos", "there is no file picker")));
         }
     }
 
@@ -1045,7 +1574,9 @@ public final class MainActivity extends Activity {
         setStatus(R.string.game_pack_importing);
         new Thread(() -> {
             try (InputStream input = getContentResolver().openInputStream(uri)) {
-                if (input == null) throw new IOException("No se pudo abrir el paquete de juego.");
+                if (input == null) throw new IOException(
+                        UiText.tr("No se pudo abrir el paquete de juego.",
+                                "Could not open the game pack."));
                 final String abi = GamePack.supportedAbi(Build.SUPPORTED_ABIS);
                 final int files = GamePack.importFrom(input, gameRoot, abi);
                 ui(() -> {
@@ -1093,7 +1624,7 @@ public final class MainActivity extends Activity {
         try {
             descriptor = getContentResolver().openFileDescriptor(uri, "r");
             if (descriptor == null) {
-                throw new IOException("no se pudo abrir la ISO");
+                throw new IOException(UiText.tr("no se pudo abrir la ISO", "could not open the ISO"));
             }
             final ParcelFileDescriptor handle = descriptor;
             final int fd = handle.getFd();

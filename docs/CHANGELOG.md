@@ -3,6 +3,58 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.8.0](RELEASE_0.8.0.md) — 20 de diciembre
+
+- **Calidad automática de vídeo (Windows y Android):** en una instalación nueva
+  elige los hercios de la pantalla y la mayor resolución interna que vaya
+  fluida; si va lento, baja resolución o FPS y recuerda lo aprendido. Quien
+  actualiza conserva sus ajustes y puede activar **Automático** en el lanzador,
+  Ajustes o el menú de la partida. En Android avisa si el sistema limita la
+  pantalla a 60 Hz; hay que activar la opción de pantalla fluida (en la AYN
+  Thor, «Pantalla fluida» en Ajustes > Pantalla).
+- **Audio en consolas Android:** corregidos los chasquidos y microcortes con la
+  salida de audio normal (visto en la AYN Thor): el mezclador consumía de golpe
+  más sonido del que el juego tenía listo.
+- **Audio en móviles con salida rápida (Android):** corregido el petardeo del
+  Galaxy S24 Ultra con Android 17. El sistema entregaba un búfer de 1068
+  muestras para bloques de 1024 y se vaciaba unas 31 veces por segundo.
+- **Pausas en plena canción:** al seguir jugando, el juego espera a que el
+  sonido arranque de verdad (unos 155 ms en el Galaxy S24 Ultra). Antes la
+  música quedaba por detrás de las notas.
+- **Refresco real de la pantalla (Android):** el juego mide el refresco real
+  del panel (la AYN Thor anuncia 120 Hz y refresca a 118) y sigue su paso, sin
+  saltarse fotogramas.
+- **Menos calor (Android):** la GPU dibuja la imagen ya girada en el búfer de la
+  pantalla, sin copia por CPU ni recomposición del sistema (con vuelta al camino
+  anterior si el dispositivo no puede). Geometría 3D más rápida e idéntica bit a
+  bit al PC (`native_geometry_equivalence_test`) y menos despertares del audio,
+  el renderizador y el planificador. En la AYN Thor, del ~220 % al ~110 % de un
+  núcleo y unos 10 °C menos a 120 FPS y 4×.
+- **Menú durante la partida (Windows y Android):** FPS, resolución,
+  estadísticas, controles, reportar un fallo y salir al lanzador. Se abre con
+  el engranaje en Android, con F1 en Windows y con Start + Select un segundo en
+  ambos. En Windows, la música se detiene al instante al abrirlo. Pausa el
+  juego, salvo en partidas locales o en línea.
+- **Interfaz en español e inglés**, elegida en el primer inicio.
+- **Actualizaciones:** aviso al abrir el lanzador, pantalla de novedades tras
+  actualizar y tablón con los cambios de todas las versiones.
+- **Reportar un fallo:** abre una issue de GitHub ya escrita desde la cuenta del
+  jugador, con vista previa y sin rutas. Guarda en Descargas un registro de la
+  partida, también limpio, para adjuntarlo (en Android, desde la versión 10). Tras un cierre inesperado, el lanzador
+  lo ofrece una vez; en Android, al volver al lanzador.
+- **Seguridad y privacidad:** los informes de fallo quitan IP, servidores y
+  paquetes de red; las actualizaciones solo se descargan de GitHub por HTTPS y
+  en Windows se comprueba su SHA-256.
+- **Estadísticas en pantalla**, cada una por separado y sin permisos especiales.
+- Android: si el juego termina solo, vuelve al lanzador en lugar de dejar la
+  última imagen en pantalla. Atrás abre el menú en vez de cerrar la partida.
+- **Bloques negros a 1× en Android:** el controlador de la Adreno 740 (Android
+  13) perdía la máscara del bit 31 con la que el núcleo rápido marcaba los
+  triángulos que cubren un grupo entero, y leía la cabecera del dibujo de otra
+  dirección. La marca va ahora en el bit bajo. Afectaba al valor inicial de una
+  instalación nueva. Nueva prueba `native_vulkan_fast_test`.
+- Android 14 y anteriores: el lanzador recupera sus márgenes y tamaños.
+
 ## [0.7.0](RELEASE_0.7.0.md) — 19 de diciembre
 
 - **Tiempos a 60 y 120 FPS (Windows y Android):** la tarjeta «Tension Up!» /

@@ -38,6 +38,24 @@ int main(){try{
     flaky.played(16);require(flaky.clock_regressions()==1 && flaky.diagnostics(0).played_frames==32,"Backwards device clock was not clamped");
     flaky.played(0);require(flaky.clock_regressions()==2 && flaky.diagnostics(0).played_frames==32,"Restarted stream was not clamped");
     flaky.mix(out,32,200);flaky.played(64);require(flaky.diagnostics(0).played_frames==64,"Playback did not resume after the clamped clock");
+    // Owned PCM storage is recycled per channel instead of allocating on each submit.
+    kon::NativeAudioMixer pooled;pooled.reserve(0,64,0);pooled.channels[0].left=pooled.channels[0].right=0x10000;
+    std::vector<std::int16_t> pcm(128,0);
+    pooled.submit(0,pcm,10);pooled.mix(out,0,20);
+    require(pooled.frames_to_next_completion()==32 && pooled.channels[0].pool.empty(),"Pool was reused before the buffer completed");
+    pooled.mix(out,32,30);
+    require(pooled.channels[0].queue.empty() && pooled.channels[0].pool.size()==1,"Completed buffer was not returned to the channel pool");
+    auto* storage=pooled.channels[0].pool[0].data();
+    pooled.submit(0,pcm,40);
+    require(pooled.channels[0].pool.empty() && pooled.channels[0].queue.back().samples.data()==storage,"Submit did not reuse pooled sample storage");
+    // Next-completion offset follows the earliest front buffer across channels.
+    kon::NativeAudioMixer cadence;cadence.reserve(0,64,0);cadence.reserve(1,64,0);
+    require(cadence.frames_to_next_completion()==0,"Idle mixer predicted a completion");
+    cadence.submit(0,pcm,10);require(cadence.frames_to_next_completion()==64,"Single buffer completion offset");
+    cadence.mix(out,0,20);require(cadence.frames_to_next_completion()==32,"Partial copy completion offset");
+    cadence.submit(1,pcm,20);require(cadence.frames_to_next_completion()==32,"Second channel obscured the earliest completion");
+    cadence.mix(out,32,30);require(cadence.channels[0].completed==1 && cadence.frames_to_next_completion()==32,"Completed front buffer was not skipped");
+    cadence.mix(out,64,40);require(cadence.channels[1].completed==1 && cadence.frames_to_next_completion()==0,"Final buffer completion offset");
     // AAudio warm-up: INVALID_STATE before the first valid mark is expected and
     // must not be counted; every other timestamp error still is.
     kon::platform::TimestampGate gate;
@@ -50,5 +68,5 @@ int main(){try{
     require(!gate.accept(-895,-1) && gate.failures==1,"A real timestamp error was not counted");
     require(gate.accept(0,0) && gate.seen,"The first valid timestamp was rejected");
     require(!gate.accept(kon::platform::kTimestampInvalidState,-1) && gate.failures==2,"INVALID_STATE after a valid mark must be a failure");
-    std::cout<<"PASS: owned PCM mixer, mono/stereo volume, ordered tokens, partial copies, saturation, independent device accounting, channel generations and clamped device clock\n";return 0;
+    std::cout<<"PASS: owned PCM mixer, pooled storage, next-completion offset, mono/stereo volume, ordered tokens, partial copies, saturation, independent device accounting, channel generations and clamped device clock\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

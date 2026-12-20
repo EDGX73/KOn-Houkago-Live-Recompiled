@@ -29,6 +29,17 @@ class AndroidBuildTest(unittest.TestCase):
             with self.assertRaises(apk.BuildError):
                 apk.checked_version_code(invalid)
 
+    def test_release_notes_asset_is_required_and_copied(self):
+        with tempfile.TemporaryDirectory() as temp:
+            build = Path(temp)
+            version, _, _, _ = apk.read_version_header()
+            target = apk.stage_release_notes(build, version)
+            source = apk.ROOT / "docs" / f"RELEASE_{version}.md"
+            self.assertEqual(target, build / "assets/release_notes.md")
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            with self.assertRaisesRegex(apk.BuildError, "missing release notes"):
+                apk.stage_release_notes(build, "99.99.99")
+
     def test_shared_tool_discovery_requires_a_compiler(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

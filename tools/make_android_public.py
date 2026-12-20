@@ -266,6 +266,7 @@ def build(args: argparse.Namespace) -> int:
     legal = Path(args.legal_dir) if args.legal_dir else None
     notice = Path(args.notice) if args.notice else None
     licenses = base.stage_licenses(BUILD, legal, notice)
+    base.stage_release_notes(BUILD, version_name, licenses)
     if toolchain_id:
         target = licenses / "toolchain"
         target.mkdir(parents=True, exist_ok=True)

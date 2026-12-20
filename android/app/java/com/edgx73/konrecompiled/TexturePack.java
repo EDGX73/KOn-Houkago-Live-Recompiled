@@ -47,12 +47,15 @@ final class TexturePack {
         recover(root);
         boolean enabled = folder(root, true).isDirectory();
         if (!folder(root, enabled).renameTo(folder(root, !enabled)))
-            throw new IOException("No se pudo cambiar el estado del paquete HD.");
+            throw new IOException(UiText.tr("No se pudo cambiar el estado del paquete HD.",
+                    "Could not change the HD package state."));
     }
     static synchronized int install(File root, InputStream input) throws IOException {
         recover(root);
         if (folder(root, true).exists() && folder(root, false).exists()) {
-            throw new IOException("Hay dos paquetes HD. Conserva uno antes de importar otro.");
+            throw new IOException(UiText.tr(
+                    "Hay dos paquetes HD. Conserva uno antes de importar otro.",
+                    "There are two HD packages. Keep one before importing another."));
         }
         try (InstallTransaction tx = transaction(root)) {
             File staging = folder(tx.staging().toFile(), true);
@@ -64,44 +67,57 @@ final class TexturePack {
 
     private static int extract(File staging, InputStream input) throws IOException {
         File images = new File(staging, "textures");
-        if (!images.mkdirs()) throw new IOException("Falta espacio para el paquete HD.");
+        if (!images.mkdirs()) throw new IOException(
+                UiText.tr("Falta espacio para el paquete HD.", "Not enough space for the HD package."));
         String prefix = null;
         int count = 0, entries = 0;
         long total = 0;
         byte[] buffer = new byte[65536];
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(input))) {
             for (ZipEntry e; (e=zip.getNextEntry())!=null;) {
-                if (++entries > 10000) throw new IOException("El ZIP contiene demasiados archivos.");
+                if (++entries > 10000) throw new IOException(
+                        UiText.tr("El ZIP contiene demasiados archivos.",
+                                "The ZIP contains too many files."));
                 String name = e.getName().replace('\\','/').toLowerCase(Locale.ROOT);
                 if (e.isDirectory()) continue;
                 String base = name.substring(name.lastIndexOf('/')+1);
                 boolean ini = base.equals("textures.ini");
                 boolean png = name.endsWith("textures/"+base) && base.matches("00000000[0-9a-f]{16}\\.png");
-                if (!ini && !png) throw new IOException("Incluye en el ZIP solo textures.ini y la carpeta textures con sus PNG.");
+                if (!ini && !png) throw new IOException(UiText.tr(
+                        "Incluye en el ZIP solo textures.ini y la carpeta textures con sus PNG.",
+                        "Include only textures.ini and the textures folder with its PNGs in the ZIP."));
                 String parent = name.substring(0,name.length()-base.length()-(png?9:0));
                 if (prefix == null) prefix = parent;
-                if (!parent.equals(prefix)) throw new IOException("Hay varios paquetes en el mismo ZIP.");
+                if (!parent.equals(prefix)) throw new IOException(UiText.tr(
+                        "Hay varios paquetes en el mismo ZIP.",
+                        "There are several packages in the same ZIP."));
                 File out = new File(ini ? staging : images, base);
-                if (!out.createNewFile()) throw new IOException("Hay archivos repetidos en el ZIP.");
+                if (!out.createNewFile()) throw new IOException(
+                        UiText.tr("Hay archivos repetidos en el ZIP.",
+                                "There are duplicate files in the ZIP."));
                 int size = 0;
                 try (OutputStream stream = new BufferedOutputStream(new FileOutputStream(out))) {
                     for (int n; (n=zip.read(buffer))!=-1;) {
                         size += n;
                         total += n;
                         if (size > (ini ? 2097152 : 67108864) || total > 2147483648L)
-                            throw new IOException("El paquete supera el límite de tamaño.");
+                            throw new IOException(UiText.tr("El paquete supera el límite de tamaño.",
+                                    "The package exceeds the size limit."));
                         stream.write(buffer,0,n);
                     }
                 }
                 if (png) {
                     try (DataInputStream data = new DataInputStream(new FileInputStream(out))) {
-                        if (data.readLong()!=0x89504E470D0A1A0AL) throw new IOException("PNG no válido.");
+                        if (data.readLong()!=0x89504E470D0A1A0AL) throw new IOException(
+                                UiText.tr("PNG no válido.", "Invalid PNG."));
                     }
                     ++count;
                 }
             }
             File ini = new File(staging,"textures.ini");
-            if (!ini.isFile() || count==0) throw new IOException("Se necesita un ZIP con textures.ini y textures/*.png.");
+            if (!ini.isFile() || count==0) throw new IOException(UiText.tr(
+                    "Se necesita un ZIP con textures.ini y textures/*.png.",
+                    "A ZIP with textures.ini and textures/*.png is required."));
             boolean hash = false, address = false, options = false;
             try (BufferedReader lines = new BufferedReader(new InputStreamReader(new FileInputStream(ini),"UTF-8"))) {
                 for (String line; (line=lines.readLine())!=null;) {
@@ -112,7 +128,9 @@ final class TexturePack {
                     if (line.startsWith("ignoreaddress=")) address = line.equals("ignoreaddress=true");
                 }
             }
-            if (!hash || !address) throw new IOException("Este paquete requiere xxh64 e ignoreAddress=true.");
+            if (!hash || !address) throw new IOException(UiText.tr(
+                    "Este paquete requiere xxh64 e ignoreAddress=true.",
+                    "This package requires xxh64 and ignoreAddress=true."));
             return count;
         }
     }

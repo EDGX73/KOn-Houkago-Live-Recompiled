@@ -47,7 +47,9 @@ final class SaveArchive {
                 files = exportTo(gameRoot, local);
             }
             try (OutputStream output = destination.open()) {
-                if (output == null) throw new IOException("No se pudo abrir el archivo de destino.");
+                if (output == null) throw new IOException(
+                        UiText.tr("No se pudo abrir el archivo de destino.",
+                                "Could not open the destination file."));
                 Files.copy(temp, output);
             }
             return files;
@@ -67,7 +69,9 @@ final class SaveArchive {
     static synchronized int exportTo(File gameRoot, OutputStream output) throws IOException {
         recover(gameRoot);
         int files = zipRoots(gameRoot, output);
-        if (files == 0) throw new IOException("No hay partidas ni ajustes para exportar.");
+        if (files == 0) throw new IOException(
+                UiText.tr("No hay partidas ni ajustes para exportar.",
+                        "There are no saves or settings to export."));
         return files;
     }
 
@@ -99,14 +103,18 @@ final class SaveArchive {
         long remaining = MAX_IMPORT_BYTES;
         int files = 0;
         try (ZipFile zip = new ZipFile(archive.toFile())) {
-            if (zip.size() > MAX_ENTRIES) throw new IOException("Demasiadas entradas en el ZIP.");
+            if (zip.size() > MAX_ENTRIES) throw new IOException(
+                    UiText.tr("Demasiadas entradas en el ZIP.", "Too many entries in the ZIP."));
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
                 String name = checkedName(entry.getName());
                 if (entry.isDirectory()) continue;
-                if (!names.add(name)) throw new IOException("Archivo repetido en el ZIP.");
-                if (entry.getSize() > remaining) throw new IOException("El ZIP supera el límite de tamaño.");
+                if (!names.add(name)) throw new IOException(
+                        UiText.tr("Archivo repetido en el ZIP.", "Duplicate file in the ZIP."));
+                if (entry.getSize() > remaining) throw new IOException(
+                        UiText.tr("El ZIP supera el límite de tamaño.",
+                                "The ZIP exceeds the size limit."));
                 Path target = staging.resolve(name);
                 Files.createDirectories(target.getParent());
                 CRC32 crc = new CRC32();
@@ -114,7 +122,9 @@ final class SaveArchive {
                      OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
                     long size = copy(in, out, remaining, crc);
                     if (size != entry.getSize() || crc.getValue() != entry.getCrc()) {
-                        throw new IOException("Hay un archivo dañado en el ZIP.");
+                        throw new IOException(
+                                UiText.tr("Hay un archivo dañado en el ZIP.",
+                                        "There is a damaged file in the ZIP."));
                     }
                     remaining -= size;
                 }
@@ -122,7 +132,8 @@ final class SaveArchive {
             }
         }
         if (files == 0 || remaining == MAX_IMPORT_BYTES) {
-            throw new IOException("El archivo no contiene partidas ni ajustes.");
+            throw new IOException(UiText.tr("El archivo no contiene partidas ni ajustes.",
+                    "The file does not contain saves or settings."));
         }
         return files;
     }
@@ -132,12 +143,16 @@ final class SaveArchive {
         if (!(normalized.startsWith("userdata/") || normalized.startsWith("config/"))
                 || normalized.contains("//") || normalized.indexOf(':') >= 0
                 || normalized.indexOf('\0') >= 0) {
-            throw new IOException("El ZIP contiene una ruta no permitida.");
+            throw new IOException(UiText.tr("El ZIP contiene una ruta no permitida.",
+                    "The ZIP contains a disallowed path."));
         }
         String[] parts = normalized.split("/");
-        if (parts.length > 64) throw new IOException("Demasiados niveles de carpetas en el ZIP.");
+        if (parts.length > 64) throw new IOException(
+                UiText.tr("Demasiados niveles de carpetas en el ZIP.",
+                        "Too many folder levels in the ZIP."));
         for (String part : parts) {
-            if (part.equals("..") || part.equals(".")) throw new IOException("Ruta no permitida.");
+            if (part.equals("..") || part.equals(".")) throw new IOException(
+                    UiText.tr("Ruta no permitida.", "Disallowed path."));
         }
         return normalized;
     }
@@ -147,7 +162,9 @@ final class SaveArchive {
         long total = 0;
         for (int n; (n = in.read(buffer)) != -1;) {
             total += n;
-            if (total > limit) throw new IOException("El ZIP supera el límite de tamaño.");
+            if (total > limit) throw new IOException(
+                    UiText.tr("El ZIP supera el límite de tamaño.",
+                            "The ZIP exceeds the size limit."));
             if (crc != null) crc.update(buffer, 0, n);
             out.write(buffer, 0, n);
         }
@@ -164,7 +181,8 @@ final class SaveArchive {
                 }
             }
             if (budget.files > 0 && budget.remaining == MAX_IMPORT_BYTES) {
-                throw new IOException("Todos los archivos están vacíos.");
+                throw new IOException(UiText.tr("Todos los archivos están vacíos.",
+                        "All files are empty."));
             }
         }
         return budget.files;
@@ -177,16 +195,20 @@ final class SaveArchive {
 
     private static void addTree(ZipOutputStream zip, File file, String name, ExportBudget budget)
             throws IOException {
-        if (Files.isSymbolicLink(file.toPath())) throw new IOException("Enlace no admitido en la copia.");
+        if (Files.isSymbolicLink(file.toPath())) throw new IOException(
+                UiText.tr("Enlace no admitido en la copia.", "Symlink not allowed in the backup."));
         if (file.isDirectory()) {
             checkedName(name + "/");
             File[] children = file.listFiles();
-            if (children == null) throw new IOException("No se pudo leer " + name);
+            if (children == null) throw new IOException(
+                    UiText.tr("No se pudo leer " + name, "Could not read " + name));
             for (File child : children) addTree(zip, child, name + "/" + child.getName(), budget);
             return;
         }
-        if (!file.isFile()) throw new IOException("No se pudo leer " + name);
-        if (++budget.files > MAX_ENTRIES) throw new IOException("Demasiadas entradas en el ZIP.");
+        if (!file.isFile()) throw new IOException(
+                UiText.tr("No se pudo leer " + name, "Could not read " + name));
+        if (++budget.files > MAX_ENTRIES) throw new IOException(
+                UiText.tr("Demasiadas entradas en el ZIP.", "Too many entries in the ZIP."));
         zip.putNextEntry(new ZipEntry(checkedName(name)));
         try (InputStream input = Files.newInputStream(file.toPath())) {
             budget.remaining -= copy(input, zip, budget.remaining, null);

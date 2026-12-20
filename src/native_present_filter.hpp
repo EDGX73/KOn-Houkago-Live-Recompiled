@@ -10,12 +10,15 @@
 #endif
 
 namespace kon {
+// Samples already in GPU memory, shown from there without a copy.
+struct ScanoutDirect {const std::uint32_t* samples=nullptr;unsigned stride=0;};
 // A tightly packed BGRA target by default. Android can also compose straight
 // into a padded RGBA window buffer without an intermediate full-frame copy.
 struct ScanoutTarget {
     std::uint32_t* pixels;
     unsigned stride;
     bool rgba;
+    ScanoutDirect* direct=nullptr; // set by a target that can read such samples
     ScanoutTarget(std::uint32_t* data,unsigned pitch=0,bool swap=false):pixels(data),stride(pitch),rgba(swap){}
     static constexpr std::uint32_t swap_rb(std::uint32_t p){
         return (p&0xff00ff00u)|((p&0xffu)<<16u)|((p>>16u)&0xffu);
