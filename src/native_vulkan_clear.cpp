@@ -85,7 +85,7 @@ struct NativeVulkanClear::Impl {
     VkCommandPool pool=nullptr;VkCommandBuffer command=nullptr;VkFence fence=nullptr;
     VkShaderModule raster_shader=nullptr,raster_fast_shader=nullptr;
     VkPipeline raster_pipeline=nullptr,raster_blocks_pipeline=nullptr,raster_samples_pipeline=nullptr,raster_blocks3_pipeline=nullptr;
-    std::array<VkPipeline,11> fast_pipelines{};
+    std::array<VkPipeline,14> fast_pipelines{};
     VkPipelineCache pipeline_cache=VK_NULL_HANDLE;
     std::uint64_t completed_raster=0;bool precise_raster=false,fast_raster=false,uma_shared=false;
     VkShaderModule triangle_shader=nullptr;VkPipeline triangle_pipeline=nullptr;std::uint64_t completed_triangles=0;
@@ -174,23 +174,36 @@ struct NativeVulkanClear::Impl {
     // Draw classes for the fast 4x pass: 0 = through 2D, 1 = projected 3D,
     // 2 = projected 3D with late depth test + alpha test + depth write and a
     // hires texture (blend 0x32), 3 = generic fallback, 4 = like 2 with blend
-    // 0xA2 (the additive 3D layers in songs), 5 = like 0 with blend 0xA2.
+    // 0xA2 (the additive 3D layers in songs), 5 = like 0 with blend 0xA2,
+    // 6 = like 2 with fixed-factor blend 0xAA (the stacked layers in songs),
+    // 8 = projected additive 0xA2, 9 = untextured through 2D blend 0x32.
     static unsigned classify_raster(const std::array<std::uint32_t,32>& in){
         const unsigned rf=in[11],blend=in[14]&0xFFFFFFu;
         if(in[9]!=0u || in[10]!=0u || (in[17]&0x1FFFFu)!=0x100u)return 3u;
-        if((rf&(1u|4u))!=(1u|4u))return 3u;
-        if(in[26]==0u)return 3u; // optimized kernels require the enlarged/supplied texture path
+        if((rf&4u)==0u)return 3u;
+        const bool textured=(rf&1u)!=0u;
+        const bool through=(rf&2u)!=0u;
         const bool depth_enabled=(rf&8u)!=0u;
         const bool depth_always=!depth_enabled || ((in[13]&7u)==1u);
+        if(!textured){
+            if(blend==0x32u && through && depth_always)return 9u; // untextured 2D through
+            return 3u;
+        }
+        if(in[26]==0u)return 3u; // optimized kernels require the enlarged/supplied texture path
         if(blend==0xA2u){
             if(rf==0x5du)return 4u;
-            if((rf&2u)!=0u && depth_always)return 5u; // 2D through additive
+            if(through && depth_always)return 5u; // 2D through additive
+            if(!through && depth_always)return 8u; // projected additive
+            return 3u;
+        }
+        if(blend==0xAAu){
+            if(rf==0x5du)return 6u;
             return 3u;
         }
         if(blend!=0x32u)return 3u;
         if(rf==0x5du)return 2u;
-        if((rf&2u)!=0u && depth_always)return 0u; // 2D through (depth ALWAYS or disabled)
-        if((rf&2u)==0u)return 1u; // projected 3D
+        if(through && depth_always)return 0u; // 2D through (depth ALWAYS or disabled)
+        if(!through)return 1u; // projected 3D
         return 3u;
     }
     std::uint64_t raster_dispatches=0,raster_barriers=0;bool batch_inflight=false;
@@ -202,7 +215,7 @@ struct NativeVulkanClear::Impl {
     unsigned query_stride()const{return 6u+(profile_modes?kMaxSegments:0u);}
     std::array<unsigned,kMaxSegments> flight_modes{};
     unsigned flight_mode_count=0,mode_batches=0;
-    std::array<std::uint64_t,12> mode_ns{},mode_calls{};
+    std::array<std::uint64_t,14> mode_ns{},mode_calls{};
     VkQueryPool raster_queries=nullptr;std::uint64_t tile_job_pixels=0,raster_upload_ns=0,raster_shade_ns=0,raster_readback_ns=0;
     std::array<std::uint32_t,32> batch_parameters{};
     std::vector<std::uint32_t> cached_raster_colors,cached_raster_depths,cached_raster_texture;
@@ -332,7 +345,7 @@ struct NativeVulkanClear::Impl {
     VkPipeline ensure_raster_fast_pipeline(unsigned mode){
         if(fast_pipelines[mode])return fast_pipelines[mode];
         if(!raster_fast_shader){VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=sizeof(native_raster_fast_shader);info.pCode=native_raster_fast_shader;checked(vkCreateShaderModule(device,&info,nullptr,&raster_fast_shader),"Create embedded fast raster shader");}
-        static constexpr const char* kNames[11]={"fast_1x","fast_hires","fast_blocks4","fast_blocks3","fast_util","fast_blocks2","fast_blocks4_2d","fast_blocks4_3d","fast_blocks4_3d_late","fast_blocks4_3d_late_a2","fast_blocks4_2d_a2"};
+        static constexpr const char* kNames[14]={"fast_1x","fast_hires","fast_blocks4","fast_blocks3","fast_util","fast_blocks2","fast_blocks4_2d","fast_blocks4_3d","fast_blocks4_3d_late","fast_blocks4_3d_late_a2","fast_blocks4_2d_a2","fast_blocks4_3d_late_aa","fast_blocks4_3d_a2","fast_blocks4_2d_flat"};
         const std::uint32_t v=mode;
         fast_pipelines[mode]=create_compute(raster_fast_shader,&v,kNames[mode]);
         return fast_pipelines[mode];
@@ -756,11 +769,10 @@ struct NativeVulkanClear::Impl {
     const char* graphics_unsupported="unavailable";bool graphics_failed=false;
     std::unordered_map<std::string,std::uint64_t> graphics_rejections;std::uint64_t graphics_batches=0,compute_batches=0;
     static bool graphics_wanted(){
-#ifdef __ANDROID__
+        // Default on both platforms since 0.8.1 (on the Radeon 780M at 4x the
+        // compute path fell to 95-106 FPS in songs; this one holds 120).
+        // KON_COMPUTE_RASTER keeps the compute path, for comparisons.
         static const bool wanted=!std::getenv("KON_COMPUTE_RASTER");
-#else
-        static const bool wanted=std::getenv("KON_GRAPHICS_RASTER")!=nullptr;
-#endif
         return wanted;
     }
     NativeVulkanGraphics* graphics_backend(){
@@ -1055,7 +1067,7 @@ struct NativeVulkanClear::Impl {
                 if(use_fast){
                     fast_mode=1u;
                     if(blocks){
-                        fast_mode=n==4?(sp.cls==0?6u:(sp.cls==1?7u:(sp.cls==2?8u:(sp.cls==4?9u:(sp.cls==5?10u:2u))))):(n==3?3u:5u);
+                        fast_mode=n==4?(sp.cls==8u?12u:(sp.cls==9u?13u:(sp.cls==0?6u:(sp.cls==1?7u:(sp.cls==2?8u:(sp.cls==4?9u:(sp.cls==5?10u:(sp.cls==6?11u:2u)))))))):(n==3?3u:5u);
                     }
                     if(per_sample)fast_mode=1u;
                     vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,ensure_raster_fast_pipeline(fast_mode));

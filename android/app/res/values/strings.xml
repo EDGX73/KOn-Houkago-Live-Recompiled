@@ -211,6 +211,17 @@
     <string name="launcher_section_saves">Saved games</string>
     <string name="launcher_export_saves">Export saves</string>
     <string name="launcher_import_saves">Import saves</string>
+    <string name="launcher_unlock_all">Unlock everything (100 %)</string>
+    <string name="unlock_confirm_title">Unlock everything to 100%</string>
+    <string name="unlock_confirm_message">All unlock markers (songs, items, outfits, album and other content) will be enabled in every used slot of your save.\n\nYour scores, records and settings will not change.\n\nA backup of the save file will be created before writing.\n\nDo you want to continue?</string>
+    <string name="unlock_confirm_action">Unlock</string>
+    <string name="unlock_status_checking">Checking the save…</string>
+    <string name="unlock_status_working">Unlocking the save…</string>
+    <string name="unlock_no_save">Play and save a game first (create your save in the game), then come back here</string>
+    <string name="unlock_already_complete">The save is already complete at 100%. Nothing was written.</string>
+    <string name="unlock_failed">Could not unlock the save: %1$s</string>
+    <string name="unlock_done_title">Save unlocked</string>
+    <string name="unlock_done">Save unlocked to 100%% (924/924 markers).\n\nBackup: %1$s</string>
     <string name="launcher_section_help">Help and diagnostics</string>
     <string name="section_expanded">, expanded</string>
     <string name="section_collapsed">, collapsed</string>

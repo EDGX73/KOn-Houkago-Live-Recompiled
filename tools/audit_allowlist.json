@@ -2,6 +2,12 @@
   "about": "Accepted exceptions of tools/audit_public.py. Each entry needs a path pattern, the rule it lifts and the reason. Never add game data, personal data or secrets here.",
   "allow": [
     {
+      "path": "*KOn-Houkago-Live-Recompiled-0.8.1-android.apk",
+      "rule": "large-binary",
+      "sha256": "fc45dc76f158065b1290ef4b524b338e5cc87724ebd3d937351ff2596c6b67d4",
+      "reason": "0.8.1 signed ARM64 compiler and sources container, checked recursively. Same toolchain and sources as 0.8.0."
+    },
+    {
       "path": "*KOn-Houkago-Live-Recompiled-0.8.0-android.apk",
       "rule": "large-binary",
       "sha256": "4bdc92ce0a4c1ead35d7339a18fbf18be31bd6ea12f14f5ac8b90e9dc6f633dd",

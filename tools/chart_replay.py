@@ -33,35 +33,55 @@ p.add_argument('--origin-tick',type=int,default=None,help='tick placed at the of
 p.add_argument('--by-kind',action='store_true',help='--map keys are note kinds instead of lanes (bass: 5:right,6:down)')
 p.add_argument('--menu',type=Path,help='menu replay to merge the notes into (absolute times)')
 p.add_argument('--start-us',type=int,default=95000000,help='with --menu: time of tick 0')
+p.add_argument('--hold',action='store_true',help='hold long notes (duration > 0) for their chart duration instead of a fixed tap')
 a=p.parse_args()
 notes=json.loads(a.chart.read_text())['layout']['notes']
 mapping={int(k):BUTTONS[v] for k,v in (x.split(':') for x in a.map.split(','))}
 origin=a.origin_tick if a.origin_tick is not None else (min(n['tick'] for n in notes) if a.origin=='first-note' else 0)
 if a.menu:origin=0
-events=[]
+events=[];spans=[]
 for n in notes:
     key=n['kind'] if a.by_kind else n['lane']
     if key not in mapping:continue
     t=(n['tick']-origin)*a.tick_us+(a.start_us if a.menu else a.offset_ms*1000)
     events.append((int(round(t)),mapping[key]))
+    hold_us=int(round(n.get('duration',0)*a.tick_us)) if a.hold else 0
+    spans.append((int(round(t)),mapping[key],max(int(a.press_ms*1000),hold_us)))
 events.sort()
-lines=[f"# Synthetic chart replay: {a.chart.name} offset_ms={a.offset_ms} tick_us={a.tick_us} map={a.map}{' by kind' if a.by_kind else ''} origin={a.origin}","# Timing and mapping are test hypotheses."]
+lines=[f"# Synthetic chart replay: {a.chart.name} offset_ms={a.offset_ms} tick_us={a.tick_us} map={a.map}{' by kind' if a.by_kind else ''} origin={a.origin}"+(' hold' if a.hold else ''),"# Timing and mapping are test hypotheses."]
 held={}
 out=[]
 menu_states=[]
 if a.menu:
     for l in a.menu.read_text().splitlines():
         if l and not l.startswith('#'):tt,bb,_,_=l.split();menu_states.append((int(tt),int(bb)))
-    lines[0]=f"# Synthetic: {a.menu.name} with chart {a.chart.name}, tick 0 at {a.start_us} us (title-card Circle press), map={a.map}"
-for t,b in events:
-    out.append((max(t,0),b,True));out.append((max(t,0)+int(a.press_ms*1000),b,False))
+    lines[0]=f"# Synthetic: {a.menu.name} with chart {a.chart.name}, tick 0 at {a.start_us} us (title-card Circle press), map={a.map}"+(' hold' if a.hold else '')
+for t,b,length in spans:
+    start=max(t,0)
+    out.append((start,b,True));out.append((start+length,b,False))
 out.sort(key=lambda e:(e[0],e[2]))
-state=0;menu_state=0
+state=0;menu_state=0;active={}
+def set_button(b,down):
+    global state
+    n=active.get(b,0)
+    if down:active[b]=n+1;state|=b
+    else:
+        n=max(0,n-1)
+        if n:active[b]=n
+        else:active.pop(b,None);state&=~b
 timeline=[(t,1,b,down) for t,b,down in out]+[(t,0,b,None) for t,b in menu_states]
 timeline.sort(key=lambda e:(e[0],e[1]))
-for t,kind,b,down in timeline:
-    if kind==0:menu_state=b
-    else:state=(state|b) if down else (state&~b)
+i=0
+while i<len(timeline):
+    t=timeline[i][0]
+    # Emit at most one line per timestamp: ControlReplay rejects repeated
+    # times, so simultaneous buttons (chords, held release + new press) are
+    # combined into the button state after all events at that instant.
+    while i<len(timeline) and timeline[i][0]==t:
+        _,kind,b,down=timeline[i]
+        if kind==0:menu_state=b
+        else:set_button(b,down)
+        i+=1
     lines.append(f"{t} {state|menu_state} 128 128")
-a.output.write_text("\n".join(lines)+"\n")
+a.output.write_text("\n".join(lines)+"\n", encoding="utf-8", newline="\n")
 print(len(events),'notes')

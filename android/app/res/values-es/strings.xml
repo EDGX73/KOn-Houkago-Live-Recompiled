@@ -211,6 +211,17 @@
     <string name="launcher_section_saves">Partidas guardadas</string>
     <string name="launcher_export_saves">Exportar partidas</string>
     <string name="launcher_import_saves">Importar partidas</string>
+    <string name="launcher_unlock_all">Desbloquear todo (100 %)</string>
+    <string name="unlock_confirm_title">Desbloquear todo al 100 %</string>
+    <string name="unlock_confirm_message">Se activarán todos los marcadores de desbloqueo (canciones, objetos, trajes, álbum y demás contenido) en todas las ranuras usadas de tu partida.\n\nNo se cambiarán tus marcas, puntuaciones ni ajustes.\n\nAntes de escribir se creará una copia de seguridad del archivo de partida.\n\n¿Quieres continuar?</string>
+    <string name="unlock_confirm_action">Desbloquear</string>
+    <string name="unlock_status_checking">Comprobando la partida…</string>
+    <string name="unlock_status_working">Desbloqueando la partida…</string>
+    <string name="unlock_no_save">Primero juega y guarda una partida (crea tu partida en el juego) y vuelve aquí</string>
+    <string name="unlock_already_complete">La partida ya está completa al 100 %. No se ha escrito nada.</string>
+    <string name="unlock_failed">No se pudo desbloquear la partida: %1$s</string>
+    <string name="unlock_done_title">Partida desbloqueada</string>
+    <string name="unlock_done">Partida desbloqueada al 100 %% (924/924 marcadores).\n\nCopia de seguridad: %1$s</string>
     <string name="launcher_section_help">Ayuda y diagnóstico</string>
     <string name="section_expanded">, desplegado</string>
     <string name="section_collapsed">, plegado</string>

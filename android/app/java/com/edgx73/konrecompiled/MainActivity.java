@@ -477,6 +477,7 @@ public final class MainActivity extends LocalizedActivity {
         LinearLayout saves = section(list,getString(R.string.launcher_section_saves),Glass.SAVE);
         action(saves,getString(R.string.launcher_export_saves),-1,false,v -> startExport());
         action(saves,getString(R.string.launcher_import_saves),-1,false,v -> startImportPicker());
+        action(saves,getString(R.string.launcher_unlock_all),-1,false,v -> prepareUnlockSaves());
         LinearLayout help = section(list,getString(R.string.launcher_section_help),Glass.HELP);
         action(help,getString(R.string.button_controls_help),Glass.PAD,false,v -> HelpDialog.show(this));
         action(help,getString(R.string.button_diagnostics),-1,false,v -> runDiagnostics());
@@ -1110,6 +1111,118 @@ public final class MainActivity extends LocalizedActivity {
                 });
             }
         }, "kon-import").start();
+    }
+
+    // GameActivity runs in this same process: while the game is in front this
+    // activity is paused (resumed == false), so the unlock action can only run
+    // when the game is stopped. All file work happens on background threads.
+    private File saveDataFile() {
+        return new File(gameRoot,
+                "userdata/ms0/PSP/SAVEDATA/ULJM05709SYSTEM00/SYSTEM.DAT.konpc");
+    }
+
+    private void showSaveMessage(int titleRes, CharSequence message) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(titleRes)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+    }
+
+    private void prepareUnlockSaves() {
+        if (busy || buildRunning || !resumed || isFinishing()) {
+            return;
+        }
+        setBusy(true);
+        setStatus(R.string.unlock_status_checking);
+        final File save = saveDataFile();
+        new Thread(() -> {
+            SaveUnlock.Prepared prepared = null;
+            boolean missing = false;
+            String error = null;
+            try {
+                prepared = SaveUnlock.prepare(save);
+            } catch (SaveUnlock.MissingSaveException | SaveUnlock.NoUsedSlotException absent) {
+                missing = true;
+            } catch (Exception failure) {
+                error = describe(failure);
+            }
+            final SaveUnlock.Prepared ready = prepared;
+            final boolean noSave = missing;
+            final String detail = error;
+            ui(() -> {
+                setBusy(false);
+                // The check is over: its status line must not stay behind the answer.
+                statusView.setVisibility(View.GONE);
+                if (noSave) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_no_save));
+                } else if (detail != null) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_failed, detail));
+                } else if (ready == null) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_failed, "?"));
+                } else if (!ready.outcome.modified) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_already_complete));
+                } else {
+                    confirmUnlockSaves(ready);
+                }
+            });
+        }, "kon-unlock-check").start();
+    }
+
+    private void confirmUnlockSaves(SaveUnlock.Prepared prepared) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.unlock_confirm_title)
+                .setMessage(R.string.unlock_confirm_message)
+                .setPositiveButton(R.string.unlock_confirm_action,
+                        (dialog, which) -> applyUnlockSaves(prepared))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void applyUnlockSaves(SaveUnlock.Prepared prepared) {
+        if (busy || buildRunning || !resumed || isFinishing()) {
+            return;
+        }
+        setBusy(true);
+        setStatus(R.string.unlock_status_working);
+        final String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+        new Thread(() -> {
+            SaveUnlock.FileResult result = null;
+            String error = null;
+            try {
+                result = SaveUnlock.apply(prepared, new File(gameRoot, "userdata/backups"), stamp);
+            } catch (Exception failure) {
+                error = describe(failure);
+            }
+            final SaveUnlock.FileResult done = result;
+            final String detail = error;
+            ui(() -> {
+                setBusy(false);
+                statusView.setVisibility(View.GONE);
+                if (detail != null) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_failed, detail));
+                } else if (done == null) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_failed, "?"));
+                } else if (!done.modified || done.backup == null) {
+                    showSaveMessage(R.string.launcher_unlock_all,
+                            getString(R.string.unlock_already_complete));
+                } else {
+                    final String message = getString(R.string.unlock_done,
+                            gameRoot.toPath().relativize(done.backup.toPath()).toString());
+                    setStatus(message);
+                    showSaveMessage(R.string.unlock_done_title, message);
+                }
+            });
+        }, "kon-unlock-write").start();
     }
 
     // ----------------------------------------------------------- diagnostics

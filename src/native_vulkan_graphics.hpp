@@ -81,7 +81,7 @@ public:
         // Adjacent draws with one state are a single draw: order is kept.
         if(!draws.empty()){
             auto& last=draws.back();
-            if(last.texture==draw.texture && key(last.state)==key(draw.state) && alpha(last.state)==alpha(draw.state) && last.first+last.count==draw.first){last.count+=draw.count;return;}
+            if(last.texture==draw.texture && key(last.state)==key(draw.state) && alpha(last.state)==alpha(draw.state) && constant(last.state)==constant(draw.state) && last.first+last.count==draw.first){last.count+=draw.count;return;}
         }
         draws.push_back(draw);
     }
@@ -134,11 +134,15 @@ public:
         for(const auto& r:depths)fill(slot.init_set,c.scale,2,r);
         const VkRect2D whole{{0,0},{kWidth*c.scale,kHeight*c.scale}};vkCmdSetScissor(command,0,1,&whole);
         const VkDeviceSize zero=0;vkCmdBindVertexBuffers(command,0,1,&slot.vertices.buffer,&zero);
-        VkPipeline bound=nullptr;unsigned bound_texture=kNone;std::array<unsigned,4> bound_alpha{kNone,0,0,0};
+        VkPipeline bound=nullptr;unsigned bound_texture=kNone;std::array<unsigned,4> bound_alpha{kNone,0,0,0};std::uint32_t bound_constant=~0u;
         for(const auto& draw:draws){
             if(const auto pipeline=ensure_pipeline(draw.state);pipeline!=bound){vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);bound=pipeline;}
             if(draw.state.tex && draw.texture!=bound_texture){vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_GRAPHICS,draw_layout,0,1,&textures[draw.texture].set,0,nullptr);bound_texture=draw.texture;}
             if(const auto push=alpha(draw.state);push!=bound_alpha){vkCmdPushConstants(command,draw_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,16,push.data());bound_alpha=push;}
+            if(draw.state.blend && draw.state.blendMode>=3 && constant(draw.state)!=bound_constant){
+                const std::uint32_t f=constant(draw.state);const float k[4]={float(f&255u)/255.0f,float((f>>8)&255u)/255.0f,float((f>>16)&255u)/255.0f,1.0f};
+                vkCmdSetBlendConstants(command,k);bound_constant=f;
+            }
             vkCmdDraw(command,draw.count,1,draw.first,0);
         }
         vkCmdEndRenderPass(command);
@@ -210,7 +214,7 @@ private:
     X(vkCreateRenderPass)X(vkDestroyRenderPass)X(vkCreateFramebuffer)X(vkDestroyFramebuffer)X(vkCreateShaderModule)X(vkDestroyShaderModule)\
     X(vkCreateDescriptorSetLayout)X(vkDestroyDescriptorSetLayout)X(vkCreatePipelineLayout)X(vkDestroyPipelineLayout)X(vkCreateDescriptorPool)X(vkDestroyDescriptorPool)X(vkAllocateDescriptorSets)X(vkUpdateDescriptorSets)\
     X(vkCreateGraphicsPipelines)X(vkCreateComputePipelines)X(vkDestroyPipeline)X(vkCmdPipelineBarrier)X(vkCmdCopyBufferToImage)X(vkCmdBeginRenderPass)X(vkCmdEndRenderPass)\
-    X(vkCmdSetViewport)X(vkCmdSetScissor)X(vkCmdBindPipeline)X(vkCmdBindDescriptorSets)X(vkCmdBindVertexBuffers)X(vkCmdPushConstants)X(vkCmdDraw)X(vkCmdDispatch)
+    X(vkCmdSetViewport)X(vkCmdSetScissor)X(vkCmdBindPipeline)X(vkCmdBindDescriptorSets)X(vkCmdBindVertexBuffers)X(vkCmdPushConstants)X(vkCmdSetBlendConstants)X(vkCmdDraw)X(vkCmdDispatch)
 #define X(n) PFN_##n n=nullptr;
     KON_VK_GRAPHICS(X)
 #undef X
@@ -219,9 +223,11 @@ private:
     static VkDeviceSize depth_offset(unsigned slot){return (VkDeviceSize(slot)*kSlot+1024u*1024u+64u)*4u;}
     VkDeviceSize plane_offset(unsigned plane)const{return (VkDeviceSize(c.plane_base)+VkDeviceSize(plane)*vulkan_storage::Layout::plane_words)*4u;}
     static std::uint32_t key(const NativeGpuDrawState& s){
-        return std::uint32_t(s.tex)|std::uint32_t(s.persp)<<1|std::uint32_t(s.blend?s.blendMode:0)<<2|std::uint32_t(s.depthTest)<<4|std::uint32_t(s.depthWrite)<<5|std::uint32_t(s.compare)<<6|std::uint32_t(s.colorWrite)<<9|std::uint32_t(s.alphaTest)<<10;
+        return std::uint32_t(s.tex)|std::uint32_t(s.persp)<<1|std::uint32_t(s.blend?s.blendMode&3:0)<<2|std::uint32_t(s.blend?s.blendMode>>2:0)<<11|std::uint32_t(s.depthTest)<<4|std::uint32_t(s.depthWrite)<<5|std::uint32_t(s.compare)<<6|std::uint32_t(s.colorWrite)<<9|std::uint32_t(s.alphaTest)<<10;
     }
-    static std::array<unsigned,4> alpha(const NativeGpuDrawState& s){return {s.alphaMask,s.alphaRef,s.alphaTest,0};}
+    static std::array<unsigned,4> alpha(const NativeGpuDrawState& s){return {s.alphaMask,s.alphaRef,s.alphaTest,s.blend && s.blendMode==4?0x80000000u|s.fixA:0u};}
+    // Fixed destination factor: a dynamic blend constant (modes 3 and 4).
+    static std::uint32_t constant(const NativeGpuDrawState& s){return s.blend && s.blendMode>=3?s.fixB:0u;}
     static void check(VkResult result,const char* what){if(result!=VK_SUCCESS)throw std::runtime_error(std::string("Vulkan graphics: ")+what+" VkResult="+std::to_string(result));}
     static VkImageAspectFlags aspect(bool depth){return depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;}
     static VkImageMemoryBarrier barrier(VkImage image,bool depth,VkAccessFlags from,VkAccessFlags to,VkImageLayout old_layout,VkImageLayout new_layout){
@@ -392,11 +398,14 @@ private:
         VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};depth.depthTestEnable=s.depthTest;depth.depthWriteEnable=s.depthWrite;depth.depthCompareOp=static_cast<VkCompareOp>(s.compare);
         VkPipelineColorBlendAttachmentState blend{};blend.colorWriteMask=s.colorWrite?0xFu:0u;blend.blendEnable=s.blend;
         // 0x32: source alpha, inverse source alpha. 0xA2: additive (white fixed factor).
-        blend.srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA;blend.dstColorBlendFactor=s.blendMode==2?VK_BLEND_FACTOR_ONE:VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        // Fixed destination factors (0xA2 with another fixB, 0xAA) use the dynamic
+        // blend constant; 0xAA's fixed source factor is applied by the fragment shader.
+        blend.srcColorBlendFactor=s.blendMode==4?VK_BLEND_FACTOR_ONE:VK_BLEND_FACTOR_SRC_ALPHA;
+        blend.dstColorBlendFactor=s.blendMode==2?VK_BLEND_FACTOR_ONE:(s.blendMode>=3?VK_BLEND_FACTOR_CONSTANT_COLOR:VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
         blend.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE;blend.dstAlphaBlendFactor=VK_BLEND_FACTOR_ZERO;
         VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};blending.attachmentCount=1;blending.pAttachments=&blend;
-        const std::array<VkDynamicState,2> states{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dynamic.dynamicStateCount=2;dynamic.pDynamicStates=states.data();
+        const std::array<VkDynamicState,3> states{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dynamic.dynamicStateCount=s.blend && s.blendMode>=3?3u:2u;dynamic.pDynamicStates=states.data();
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};info.stageCount=2;info.pStages=stages.data();info.pVertexInputState=&input;info.pInputAssemblyState=&assembly;info.pViewportState=&viewport;
         info.pRasterizationState=&raster;info.pMultisampleState=&samples;info.pDepthStencilState=&depth;info.pColorBlendState=&blending;info.pDynamicState=&dynamic;info.layout=layout;info.renderPass=pass_load;
         VkPipeline out=nullptr;check(vkCreateGraphicsPipelines(c.device,c.cache,1,&info,nullptr,&out),"pipeline");return out;
@@ -451,7 +460,7 @@ private:
         };
         resolve_pipeline=compute(module(graphics_resolve));scanout_pipeline=compute(module(graphics_scanout));
         // The states songs use: compiling one mid-song would drop a frame.
-        for(const bool tex:{false,true})for(const bool persp:{false,true})for(unsigned mode=0;mode<3;++mode)for(unsigned depth=0;depth<4;++depth){
+        for(const bool tex:{false,true})for(const bool persp:{false,true})for(unsigned mode=0;mode<5;++mode)for(unsigned depth=0;depth<4;++depth){
             if(persp && !tex)continue;
             NativeGpuDrawState s{};s.tex=tex;s.persp=persp;s.blend=mode!=0;s.blendMode=int(mode);s.colorWrite=true;
             s.depthTest=depth!=0;s.depthWrite=(depth&1)!=0;s.compare=decltype(s.compare)(depth>=2?VK_COMPARE_OP_GREATER:VK_COMPARE_OP_ALWAYS);

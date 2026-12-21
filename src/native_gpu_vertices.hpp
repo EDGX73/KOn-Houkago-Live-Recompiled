@@ -62,6 +62,10 @@ struct NativeGpuDrawState {
     bool depthOnly = false;
     bool colorWrite = true;
     std::uint32_t keepMask = 0u;
+    // Fixed blend factors (24-bit RGB, red in the low byte). blendMode 3:
+    // source alpha + fixed destination; 4: fixed source + fixed destination.
+    std::uint32_t fixA = 0u;
+    std::uint32_t fixB = 0u;
 };
 
 enum class NativeGpuFallback : std::uint8_t {
@@ -182,10 +186,12 @@ inline NativeGpuFallback validate_state(const std::array<std::uint32_t, 32>& p,
         if (blend == 0x32u) {
             out.blendMode = 1;
         } else if (blend == 0xA2u) {
-            if ((p[16] & 0xFFFFFFu) != 0xFFFFFFu) {
-                return NativeGpuFallback::UnsupportedBlend;
-            }
-            out.blendMode = 2;
+            out.fixB = p[16] & 0xFFFFFFu;
+            out.blendMode = out.fixB == 0xFFFFFFu ? 2 : 3;
+        } else if (blend == 0xAAu) {
+            out.fixA = p[15] & 0xFFFFFFu;
+            out.fixB = p[16] & 0xFFFFFFu;
+            out.blendMode = 4;
         } else {
             return NativeGpuFallback::UnsupportedBlend;
         }

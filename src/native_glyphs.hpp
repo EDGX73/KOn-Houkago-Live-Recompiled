@@ -99,7 +99,7 @@ struct Canvas {
         for(int y=int(cy-r)-1;y<=int(cy+r)+1;++y)for(int x=int(cx-r)-1;x<=int(cx+r)+1;++x)
             if(auto* p=at(x,y);p && std::hypot(x+0.5f-cx,y+0.5f-cy)<r)*p=(*p&0xFF000000u)|(color&0x00FFFFFFu);
     }
-    // Gives the colored texels of a box (saturation >= 0.3) the hue of color,
+    // Gives every chromatic texel the hue of color (including faint edges),
     // keeping their saturation and brightness: recolors a whole note sprite
     // (head, stem and flag) while keeping its shading and outline.
     void hue(int x0,int y0,int x1,int y1,std::uint32_t color){
@@ -112,7 +112,11 @@ struct Canvas {
             auto* p=at(x,y);if(!p || (*p>>24)==0)continue;
             const float r=float(channel(*p,0)),g=float(channel(*p,1)),b=float(channel(*p,2));
             float v=std::max({r,g,b});const float sat=v>0.f?(v-std::min({r,g,b}))/v:0.f;
-            if(sat<0.3f || v<40.f)continue;
+            if(sat==0.f)continue;
+            if(color==0xFFFFFFFFu){
+                *p=(*p&0xFF000000u)|(std::uint32_t(v)*0x010101u);
+                continue;
+            }
             if(target>=40.f && target<=70.f)v=std::min(255.f,v*1.3f+30.f); // yellow only reads as yellow when bright
             const float hh=target/60.f,f=hh-std::floor(hh),pp=v*(1.f-sat),q=v*(1.f-sat*f),t=v*(1.f-sat*(1.f-f));
             float o[3];
@@ -120,6 +124,119 @@ struct Canvas {
                 case 3:o[0]=pp;o[1]=q;o[2]=v;break;case 4:o[0]=t;o[1]=pp;o[2]=v;break;default:o[0]=v;o[1]=pp;o[2]=q;break;}
             *p=(*p&0xFF000000u)|std::uint32_t(o[0]+0.5f)|(std::uint32_t(o[1]+0.5f)<<8)|(std::uint32_t(o[2]+0.5f)<<16);
         }
+    }
+    // cp_onpu.uvr: three banks of four heads. In the last bank the
+    // flags project past the next head's left edge. Split at the waist.
+    void note_color(const glyph_table::Glyph& g,std::uint32_t color){
+        const int i=int(g.face);
+        if(g.x<160 && g.y<56){
+            hue(5+40*i,5,42+40*i,56,color);
+            // Straight and both slopes, then the three matching end caps.
+            hue(2+14*i,174,15+14*i,230,color);
+            hue(5+14*i,233,17+14*i,289,color);
+        }else if(g.x<365 && g.y<56){
+            hue(208+40*i,5,242+40*i,56,color);
+        }else{
+            const int x=(i<2?401:1)+40*(i%2),y=i<2?0:56;
+            hue(x+4,y+5,x+44,y+30,color);
+            hue(x,y+30,x+40,y+56,color);
+        }
+    }
+    // Supersample normalized strokes about the actual disc center. A
+    // fractional center no longer rounds the whole label to one side.
+    void button(float cx,float cy,float radius,std::string word,std::uint32_t color,
+                std::uint32_t border=0){
+        if(word.size()>2){
+            if(word=="SHIFT")word="SH";
+            else if(word=="SPACE")word="SP";
+            else if(word=="CTRL")word="CT";
+            else word.resize(2);
+        }
+        const bool pair=word.size()==2;
+        const float height=radius*(pair?0.98f:1.38f);
+        const auto ink=[&](float x,float y){
+            if(std::abs(y)>=.5f)return false;
+            const char ch=word[pair && x>=0?1:0];
+            if(pair)x=(x+(x<0?.39f:-.39f))*1.12f;
+            const float u=std::abs(x);
+            if(!pair)switch(ch){
+            case 'A':return std::abs(u-(.24f+.35f*y))<.10f || (y>.045f && y<.22f && u<.3f);
+            case 'X':return std::abs(u-.72f*std::abs(y))<.115f;
+            case 'Y':return y<.06f?std::abs(u-.68f*(.06f-y))<.11f:u<.105f;
+            case 'B':{
+                if(x<-.37f)return false;
+                const float dx=std::max(0.f,x-.075f),dy=std::abs(y)-(y>0?.23f:.26f);
+                const float d=dx*dx+dy*dy;
+                return d<(y>0?.073f:.067f) && (x<-.17f || d>.009f);
+            }}
+            const auto* l=letter(ch);
+            const int col=int(std::floor(x*7+2.5f)),row=int((y+.5f)*7);
+            return l && col>=0 && col<5 && row<7 && ((l->rows[row]>>(4-col))&1);
+        };
+        for(int y=int(cy-radius);y<cy+radius;++y)for(int x=int(cx-radius);x<cx+radius;++x){
+            auto* p=at(x,y);if(!p)continue;
+            unsigned fg=0,bg=0;
+            for(int j=0;j<4;++j)for(int i=0;i<4;++i){
+                const float u=(x+(i+.5f)/4-cx)/height,v=(y+(j+.5f)/4-cy)/height;
+                if(ink(u,v))++fg;
+                else if(border && (ink(u+.075f,v)||ink(u-.075f,v)||ink(u,v+.075f)||ink(u,v-.075f)))++bg;
+            }
+            auto out=*p&0xFF000000u;
+            for(unsigned k=0;k<3;++k)
+                out|=((channel(*p,k)*(16-fg-bg)+channel(color,k)*fg+channel(border,k)*bg+8)/16)<<(8*k);
+            *p=out;
+        }
+    }
+    // The badge detector returns a half-texel search peak. The actual
+    // artwork is aligned to whole pixel boundaries in both languages.
+    static float badge_x(const glyph_table::Glyph& g){
+        return g.radius>8 ? std::floor(g.x) : std::ceil(g.x);
+    }
+    void badge(const glyph_table::Glyph& g,const std::string& word,std::uint32_t ink){
+        const float cx=badge_x(g),cy=g.y,r=g.radius;
+        // Restore the charcoal face and leave the beveled rim untouched.
+        for(int y=int(cy-r);y<cy+r;++y)for(int x=int(cx-r);x<cx+r;++x){
+            const float dx=(x+.5f-cx)/r,dy=(y+.5f-cy)/r;
+            if(dx*dx+dy*dy>.89f*.89f)continue;
+            if(auto* p=at(x,y)){
+                const auto gray=unsigned(36.f-5.f*dx-7.f*dy);
+                *p=(*p&0xff000000u)|gray*0x010101u;
+            }
+        }
+        button(cx,cy,r*.96f,word,ink);
+    }
+    void ring(float cx,float cy,float r,const std::string& word,std::uint32_t replacement){
+        // Pick the strongest red/pink of the printed band, excluding its
+        // contrasting border. The transparent hole is part of the old O.
+        int best=-1;std::uint32_t printed=0;
+        const auto band=[](std::uint32_t p){
+            return int(channel(p,0))-int(channel(p,1));
+        };
+        for(int y=int(cy-r);y<cy+r;++y)for(int x=int(cx-r);x<cx+r;++x){
+            auto* p=at(x,y);
+            if(p && (*p>>24)>200 && band(*p)>best && std::hypot(x+.5f-cx,y+.5f-cy)<r){
+                best=band(*p);printed=*p;
+            }
+        }
+        const auto base=replacement?replacement:printed;
+        for(int y=int(cy-r-2);y<cy+r+2;++y)for(int x=int(cx-r-2);x<cx+r+2;++x){
+            auto* p=at(x,y);if(!p)continue;
+            const float dx=x+.5f-cx,dy=y+.5f-cy,d=std::hypot(dx,dy);
+            const bool inside=d<=r*.81f;
+            if(!inside && (!replacement || !(*p>>24) || d>r+1.6f || band(*p)<=18))continue;
+            const auto shade=scaled(base,unsigned(98.f-12.f*dy/r-4.f*dx/r),100);
+            if(inside){*p=shade|0xff000000u;continue;}
+            // Replace only the printed contribution in mixed edge texels.
+            // This preserves the original anti-aliased light and dark rims.
+            const int coverage=band(*p),den=std::max(1,best);
+            auto edge=*p&0xff000000u;
+            for(unsigned k=0;k<3;++k){
+                const int delta=int(channel(shade,k))-int(channel(printed,k));
+                edge|=unsigned(std::clamp(int(channel(*p,k))+delta*coverage/den,0,255))<<(8*k);
+            }
+            *p=edge;
+        }
+        button(cx,cy,r*.88f,word,0xffffffffu,scaled(base,1,3));
     }
     void rect(float cx,float cy,float half_w,float half_h,std::uint32_t color){
         for(int y=int(std::floor(cy-half_h));y<int(std::ceil(cy+half_h));++y)for(int x=int(std::floor(cx-half_w));x<int(std::ceil(cx+half_w));++x)
@@ -157,32 +274,20 @@ inline bool apply_button_glyphs(std::span<std::uint32_t> pixels,unsigned width,u
         if(g.hash!=hash || g.width!=width || g.height!=height)continue;
         const auto c=label(style,g.face);if(c.empty())continue;
         const float cx=g.x+0.5f,cy=g.y+0.5f; // table stores texel indices
-        const unsigned big=c.size()>1?1u:2u;
         changed=true;
         const bool xbox=style==1;
         switch(g.kind){
         case Kind::Badge:{ // dark disc with a light symbol: letter in the button color
-            // CHECK! is a dot plus a light ring: keep the ring, only fill the dot.
-            const bool check=(g.hash==0x84bd7bb4479b4d2eull || g.hash==0x1806865d6c4fad5dull);
-            const float fill=check?4.6f:g.radius*0.80f;
-            const auto dark=canvas.average(cx,cy,fill*0.55f,fill,[](unsigned l){return l<110;});
-            canvas.disk(cx,cy,fill,dark);
-            const unsigned scale=c.size()>1?1u:(fill>=8.f?2u:1u);
-            canvas.text(cx,cy,c,scale,xbox?xbox_color(c):0xFFFFFFFFu,dark,false,fill);
+            canvas.badge(g,c,xbox?xbox_color(c):0xFFFFFFFFu);
             break;}
         case Kind::Note:{ // colored note head: white letter outlined in a darker head color
-            // Xbox: the whole note sprite (head, stem, flag; 40x52 texels) takes the button color.
-            if(xbox)canvas.hue(int(g.x)-19,int(g.y)-36,int(g.x)+21,int(g.y)+16,xbox_color(c));
-            const auto head=canvas.average(g.x,g.y,0.f,g.radius,[xbox](unsigned l){return l<(xbox?240u:200u) && l>60;});
-            canvas.disk(g.x,g.y,g.radius,head);
-            canvas.text(g.x,g.y,c,big,0xFFFFFFFFu,scaled(head,1,2),true);
+            if(xbox)canvas.note_color(g,xbox_color(c));
+            const auto head=canvas.average(cx,cy,0.f,g.radius,[](unsigned l){return l<235 && l>60;});
+            canvas.disk(cx,cy,g.radius+0.75f,head);
+            canvas.button(cx,cy,g.radius,c,0xFFFFFFFFu,scaled(head,1,2));
             break;}
         case Kind::Ring:{ // "PUSH (o) BUTTON!!" ring: keep the outer ring, letter inside
-            const auto ring=canvas.average(cx,cy,g.radius*0.55f,g.radius,[](unsigned l){return l>40 && l<230;});
-            const auto fill=xbox?xbox_color(c):ring;
-            canvas.disk(cx,cy,g.radius*0.78f,fill);
-            const unsigned scale=c.size()>1?1u:(g.radius>=10.f?2u:1u);
-            canvas.text(cx,cy,c,scale,0xFFFFFFFFu,scaled(fill,1,2),true,g.radius*0.95f);
+            canvas.ring(cx,cy,g.radius,c,xbox?xbox_color(c):0);
             break;}
         case Kind::Pill:{ // dark rounded label (START/SELECT): word redrawn inside, radius = half width
             const auto dark=canvas.average(cx,cy,0.f,g.radius,[](unsigned l){return l<90;});

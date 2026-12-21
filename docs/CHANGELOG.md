@@ -3,6 +3,26 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.8.1](RELEASE_0.8.1.md) — 21 de diciembre
+
+- **Iconos de botones del mando (Windows y Android):** notas inclinadas sin
+  borde rojo, notas mantenidas recoloreadas por completo (cabeza, línea y
+  remates), letras centradas y carteles y aros «PUSH BUTTON» sin restos del
+  símbolo antiguo (`native_glyphs.hpp`, `native_glyph_test`).
+- **Desbloquear todo (Windows y Android):** acción en la sección de partidas
+  del lanzador que pone a 100 % los 924 marcadores de la propia partida, con
+  copia de seguridad previa en `userdata/backups/unlock-*` (formato en
+  [PARTIDA.md](PARTIDA.md)).
+- **Fudepen lenta en Android:** el rasterizador por hardware admite las
+  mezclas PSP `0xAA` (factores fijos) y `0xA2` con factor de destino distinto
+  de blanco. En la AYN Thor a 120 FPS y 4×, de 35 a 118 FPS.
+- **Windows dibuja con el rasterizador por hardware** (antes solo Android;
+  `KON_COMPUTE_RASTER=1` conserva el de cómputo). Radeon 780M a 4× y 120 FPS:
+  Hotchkiss y Fudepen pasan de 95-106 a 120 FPS. El de cómputo también acelera
+  la mezcla `0xAA` y otras capas de Fudepen (clases 6, 8 y 9 del modo 4×).
+- **Pruebas:** ocho canciones nuevas a 120 FPS y 4× en la AYN Thor
+  (`work/prof_081/canciones/RESULTADOS.md`).
+
 ## [0.8.0](RELEASE_0.8.0.md) — 20 de diciembre
 
 - **Calidad automática de vídeo (Windows y Android):** en una instalación nueva

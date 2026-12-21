@@ -8,7 +8,7 @@ layout(set=0,binding=0) uniform mediump sampler2D uTex;
 layout(location=0) in vec4 vColor;
 layout(location=1) in vec2 vUV;
 layout(location=2) in float vP;
-layout(push_constant) uniform Push {uvec4 alpha;} pc; // mask, reference, enabled
+layout(push_constant) uniform Push {uvec4 alpha;} pc; // mask, reference, enabled, fixed source factor (bit 31: in use)
 layout(location=0) out mediump vec4 outColor;
 void main(){
 #ifdef TEX
@@ -26,5 +26,8 @@ void main(){
     mediump vec3 c=vColor.rgb*(1.0/255.0);
 #endif
     if(ALPHA_TEST && (uint(clamp(a,0.0,255.0))&pc.alpha.x)<=pc.alpha.y)discard;
+    // Blend 0xAA: the fixed source factor scales the color before the fixed-
+    // destination blend (ONE, CONSTANT_COLOR).
+    if(pc.alpha.w!=0u)c*=vec3(uvec3(pc.alpha.w,pc.alpha.w>>8u,pc.alpha.w>>16u)&255u)*(1.0/255.0);
     outColor=vec4(c,a*(1.0/255.0));
 }

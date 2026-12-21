@@ -34,6 +34,9 @@ std::uint32_t seg_blend32(std::uint32_t source,std::uint32_t destination565){
 std::uint32_t seg_blend_a2(std::uint32_t source,std::uint32_t destination565,std::uint32_t fix_b=0xFFFFFFu){
  return seg_pack565(kon::NativeBlend::apply(0xA2u,source,seg_decode565(destination565),0u,fix_b));
 }
+std::uint32_t seg_blend_aa(std::uint32_t source,std::uint32_t destination565,std::uint32_t fix_a,std::uint32_t fix_b){
+ return seg_pack565(kon::NativeBlend::apply(0xAAu,source,seg_decode565(destination565),fix_a,fix_b));
+}
 bool seg_compare(unsigned function,unsigned value,unsigned reference){
  switch(function&7u){case 0:return false;case 1:return true;case 2:return value==reference;case 3:return value!=reference;case 4:return value<reference;case 5:return value<=reference;case 6:return value>reference;default:return value>=reference;}
 }
@@ -142,17 +145,22 @@ struct SegHdDraw {
  double z;
  unsigned tw,th;
  std::vector<std::uint32_t> texture;
+ std::uint32_t frame=0x04200000u,depth=0x04300000u;
+ std::uint32_t flat_color=0xFFFFFFFFu;
 };
 void seg_record_hd_draw(kon::NativeVulkanClear& backend,std::vector<std::uint32_t>& colors,std::vector<std::uint32_t>& depths,const SegHdDraw& d){
+ const bool textured=(d.rflags&1u)!=0u;
  std::array<std::uint32_t,32> p{};
  p[7]=kSegStride;p[8]=kSegStride;p[9]=0u;p[10]=0u;p[11]=d.rflags;
  p[12]=d.alpha_reg;p[13]=d.depth_reg;p[14]=d.blend_reg;p[15]=d.fix_a;p[16]=d.fix_b;
- p[17]=0x100u;p[18]=d.tw;p[19]=d.th;p[20]=0u;
+ p[17]=0x100u;p[18]=textured?d.tw:0u;p[19]=textured?d.th:0u;p[20]=0u;
  p[21]=d.left;p[22]=d.top;p[23]=d.right;p[24]=d.bottom;
- p[28]=0x04200000u;p[29]=0x04300000u;p[30]=0u;
+ p[28]=d.frame;p[29]=d.depth;p[30]=0u;
  const double u_max=0.5*double(d.right-d.left),v_max=0.5*double(d.bottom-d.top);
- const auto jobs=seg_uv_rect_jobs(d.left,d.top,d.right,d.bottom,u_max,v_max,d.z,d.linear);
- const auto stats=backend.raster(colors,depths,d.texture,jobs,p);
+ const auto jobs=textured?seg_uv_rect_jobs(d.left,d.top,d.right,d.bottom,u_max,v_max,d.z,d.linear)
+                         :seg_rect_jobs(d.left,d.top,d.right,d.bottom,d.flat_color,d.z);
+ const std::span<const std::uint32_t> texels=textured?std::span<const std::uint32_t>(d.texture):std::span<const std::uint32_t>{};
+ const auto stats=backend.raster(colors,depths,texels,jobs,p);
  require(stats.deferred,"4x segmented HD regression draw was not deferred");
 }
 }
@@ -637,6 +645,208 @@ int main(int argc,char** argv){try{
   require(varied_blocks>0,"4x HD fixture lacks distinct per-sample 2x2 blocks");
   ++comparisons;++segmented_cases;
   std::cout<<"Exact 4x segmented HD texture batch: class 0/2/4/5, mode 10 fixB, per-sample bilinear/nearest, dynamic alpha 0/255, dirty later segments\n";
+ }
+ // Third 4x segmented regression: fixed-factor blend 0xAA (class 6 / mode 11)
+ // with non-trivial fixA and fixB, both destination-reading and fixB=0 paths,
+ // late alpha/depth tests and dirty tiles, plus projected additive 0xA2
+ // (class 8 / mode 12) and untextured 2D through draw (class 9 / mode 13),
+ // compared against the generic PSP blend reference (NativeBlend::apply uses
+ // apply_generic for 0xAA).
+ {
+  constexpr std::uint32_t kAaFrame=0x04400000u,kAaDepth=0x04500000u;
+  backend.note_display_address(kAaFrame);
+  std::vector<std::uint32_t> colors(std::size_t(kSegStride)*kSegRows,0x8410u);
+  std::vector<std::uint32_t> depths(std::size_t(kSegStride)*kSegRows,0x0200u);
+  {
+   std::array<std::uint32_t,32> p{};
+   p[7]=kSegStride;p[8]=kSegStride;p[9]=0u;p[10]=0u;p[11]=0u;p[21]=400u;p[22]=240u;p[23]=440u;p[24]=268u;p[28]=kAaFrame;p[29]=kAaDepth;
+   const auto jobs=seg_rect_jobs(400,240,440,268,0xFF00FF00u,0.0);
+   backend.begin_batch();
+   const auto stats=backend.raster(colors,depths,{},jobs,p);
+   require(stats.deferred,"4x AA seed draw was not deferred");
+   const auto seed=backend.end_batch();
+   const auto seed_colors=seed.color_span(),seed_depths=seed.depth_span();
+   require(seed_colors.size()==colors.size() && seed_depths.size()==depths.size(),"4x AA seed did not publish its frames");
+   std::copy(seed_colors.begin(),seed_colors.end(),colors.begin());
+   std::copy(seed_depths.begin(),seed_depths.end(),depths.begin());
+  }
+  const std::array<kon::NativeGpuClearRectangle,1> color_clear{{{16,16,176,176,0x001Fu,~0u}}};
+  const std::array<kon::NativeGpuClearRectangle,1> depth_clear{{{16,16,176,176,0x0000FFFFu,~0u}}};
+  backend.clear(colors,kSegStride,color_clear);
+  backend.clear(depths,kSegStride,depth_clear);
+  require(colors[16u*kSegStride+16u]==0x001Fu && depths[16u*kSegStride+16u]==0xFFFFu,"4x AA clear fixture did not change the framebuffer");
+  const std::vector<std::uint32_t> initial_color=colors,initial_depth=depths;
+  std::vector<std::uint32_t> expected1x_color=initial_color,expected1x_depth=initial_depth;
+  const auto rgba=[](unsigned r,unsigned g,unsigned b,unsigned a){return r|(g<<8u)|(b<<16u)|(a<<24u);};
+  const std::vector<std::uint32_t> aa_tex{
+   rgba(255,0,0,255),rgba(64,128,255,128),
+   rgba(0,255,0,0),rgba(200,40,160,255),
+  };
+  const auto aa_draw=[&](unsigned left,unsigned top,unsigned right,unsigned bottom,bool linear,unsigned alpha_reg,unsigned depth_reg,unsigned fix_a,unsigned fix_b,double z){
+   SegHdDraw d{};
+   d.cls=6u;d.left=left;d.top=top;d.right=right;d.bottom=bottom;d.rflags=0x5Du;
+   d.linear=linear;d.alpha_reg=alpha_reg;d.depth_reg=depth_reg;d.blend_reg=0xAAu;
+   d.fix_a=fix_a;d.fix_b=fix_b;d.z=z;d.tw=2u;d.th=2u;d.texture=aa_tex;
+   d.frame=kAaFrame;d.depth=kAaDepth;
+   return d;
+  };
+  const unsigned alpha_gt32=(255u<<16u)|(32u<<8u)|6u;
+  const unsigned alpha_ne0=(255u<<16u)|(0u<<8u)|3u;
+  const unsigned alpha_always=(255u<<16u)|(0u<<8u)|1u;
+  std::vector<SegHdDraw> draws{
+   // Class 6: projected late alpha+dynamic test + depth LESS+write, both fixed factors.
+   aa_draw(5,7,257,211,true,alpha_gt32,4u,0x00A0C0E0u,0x00604020u,100.0),
+   // Overlapping class 6, nearest sampling, fixB=0 (no destination read).
+   aa_draw(21,31,333,223,false,alpha_ne0,4u,0x00FFFFFFu,0u,250.0),
+   // Class 6 with depth ALWAYS, dynamic alpha always true, other fixed factors.
+   aa_draw(37,53,221,181,true,alpha_always,1u,0x00102030u,0x00D0B0F0u,50.0),
+  };
+  // Class 8: projected additive 0xA2, no depth/alpha, destination factor fixB.
+  {
+   SegHdDraw d{};
+   d.cls=8u;d.left=61;d.top=67;d.right=257;d.bottom=203;d.rflags=0x05u;
+   d.linear=true;d.alpha_reg=0u;d.depth_reg=6u;d.blend_reg=0xA2u;
+   d.fix_a=0u;d.fix_b=0x00C08040u;d.z=35.0;d.tw=2u;d.th=2u;d.texture=aa_tex;
+   d.frame=kAaFrame;d.depth=kAaDepth;draws.push_back(d);
+  }
+  // Class 9: untextured through 2D blend 0x32, depth ALWAYS+write, dynamic alpha.
+  {
+   SegHdDraw d{};
+   d.cls=9u;d.left=13;d.top=19;d.right=333;d.bottom=239;d.rflags=0x5Eu;
+   d.linear=false;d.alpha_reg=alpha_gt32;d.depth_reg=1u;d.blend_reg=0x32u;
+   d.fix_a=0u;d.fix_b=0u;d.z=30.0;d.tw=0u;d.th=0u;d.flat_color=0xA0C08040u;
+   d.frame=kAaFrame;d.depth=kAaDepth;draws.push_back(d);
+  }
+  // A class 0 segment after the class 6 ones proves ordered blending across
+  // specialized kernels and forces more than one segment dispatch.
+  {
+   SegHdDraw d{};
+   d.cls=0u;d.left=53;d.top=23;d.right=301;d.bottom=197;d.rflags=0x1Fu;
+   d.linear=true;d.alpha_reg=0u;d.depth_reg=1u;d.blend_reg=0x32u;
+   d.fix_a=0u;d.fix_b=0u;d.z=10.0;d.tw=2u;d.th=2u;d.texture=aa_tex;
+   d.frame=kAaFrame;d.depth=kAaDepth;draws.push_back(d);
+  }
+  std::uint64_t covered_1x=0,alpha_1x=0,depth_1x=0,drawn_1x=0;
+  if(exact_displayed){
+   for(const auto& d:draws){
+    const std::uint32_t z=std::uint32_t(d.z);
+    const unsigned mask=(d.alpha_reg>>16u)&255u,ref=(d.alpha_reg>>8u)&255u;
+    for(unsigned y=d.top;y<d.bottom;++y)for(unsigned x=d.left;x<d.right;++x){
+     const int u16=8*(int(x)-int(d.left))+4;
+     const int v16=8*(int(y)-int(d.top))+4;
+     const std::uint32_t source=(d.rflags&1u)?seg_sample_tex(d.texture,d.tw,d.th,u16,v16,d.linear):d.flat_color;
+     const std::size_t at=std::size_t(y)*kSegStride+x;
+     ++covered_1x;
+     if((d.rflags&64u) && !seg_compare(d.alpha_reg,(source>>24u)&mask,ref)){++alpha_1x;continue;}
+     if((d.rflags&8u) && !(d.rflags&32u) && !seg_compare(d.depth_reg,z,expected1x_depth[at])){++depth_1x;continue;}
+     ++drawn_1x;
+     if(d.cls==6u)expected1x_color[at]=seg_blend_aa(source,expected1x_color[at],d.fix_a,d.fix_b);
+     else if(d.cls==8u)expected1x_color[at]=seg_blend_a2(source,expected1x_color[at],d.fix_b);
+     else{
+      const unsigned alpha=source>>24u;
+      if(alpha==255u)expected1x_color[at]=seg_pack565(source);
+      else if(alpha!=0u)expected1x_color[at]=seg_blend32(source,expected1x_color[at]);
+     }
+     if(d.rflags&16u)expected1x_depth[at]=z;
+    }
+   }
+  }
+  const auto before_profile=backend.profile();
+  backend.begin_batch();
+  for(const auto& draw:draws)seg_record_hd_draw(backend,colors,depths,draw);
+  const auto batch=backend.end_batch();
+  const auto after_profile=backend.profile();
+  const auto dispatch_delta=after_profile[3]-before_profile[3];
+  const auto barrier_delta=after_profile[4]-before_profile[4];
+  segmented_dispatches+=dispatch_delta;segmented_barriers+=barrier_delta;
+  require(dispatch_delta>=6u && barrier_delta>=4u,"4x AA class was not dispatched in order with barriers");
+  require(batch.draws==draws.size(),"4x AA segmented batch lost draws");
+  constexpr unsigned kAaScale=4u,kAaSamples=16u;
+  const unsigned hi_stride=kSegStride*kAaScale,hi_rows=kSegRows*kAaScale;
+  std::vector<std::uint32_t> hi_color(std::size_t(hi_stride)*hi_rows),hi_depth(std::size_t(hi_stride)*hi_rows);
+  for(unsigned y=0;y<kSegRows;++y)for(unsigned x=0;x<kSegStride;++x){
+   const std::uint32_t c=initial_color[std::size_t(y)*kSegStride+x],z=initial_depth[std::size_t(y)*kSegStride+x];
+   for(unsigned sy=0;sy<kAaScale;++sy){
+    auto* crow=&hi_color[std::size_t(y*kAaScale+sy)*hi_stride+x*kAaScale];
+    auto* zrow=&hi_depth[std::size_t(y*kAaScale+sy)*hi_stride+x*kAaScale];
+    for(unsigned sx=0;sx<kAaScale;++sx){crow[sx]=c;zrow[sx]=z;}
+   }
+  }
+  std::uint64_t covered_samples=0,alpha_samples=0,depth_samples=0,drawn_samples=0;
+  unsigned batch_left=draws.front().left,batch_top=draws.front().top,batch_right=draws.front().right,batch_bottom=draws.front().bottom;
+  for(const auto& d:draws){
+   batch_left=std::min(batch_left,d.left);batch_top=std::min(batch_top,d.top);
+   batch_right=std::max(batch_right,d.right);batch_bottom=std::max(batch_bottom,d.bottom);
+   const std::uint32_t z=std::uint32_t(d.z);
+   const bool alpha_test=(d.rflags&64u)!=0u;
+   for(unsigned y=d.top;y<d.bottom;++y)for(unsigned x=d.left;x<d.right;++x){
+    for(unsigned sy=0;sy<4u;++sy)for(unsigned sx=0;sx<4u;++sx){
+     const int u16=2*(int(x*4u+sx)-int(d.left*4u))+1;
+     const int v16=2*(int(y*4u+sy)-int(d.top*4u))+1;
+     const std::uint32_t source=(d.rflags&1u)?seg_sample_tex(d.texture,d.tw,d.th,u16,v16,d.linear):d.flat_color;
+     ++covered_samples;
+     if(alpha_test){
+      const unsigned mask=(d.alpha_reg>>16u)&255u,ref=(d.alpha_reg>>8u)&255u;
+      if(!seg_compare(d.alpha_reg,(source>>24u)&mask,ref)){++alpha_samples;continue;}
+     }
+     const std::size_t at=std::size_t(y*4u+sy)*hi_stride+x*4u+sx;
+     std::uint32_t& color=hi_color[at];std::uint32_t& depth=hi_depth[at];
+     if((d.rflags&8u) && !(d.rflags&32u) && !seg_compare(d.depth_reg,z,depth)){++depth_samples;continue;}
+     ++drawn_samples;
+     if(d.cls==6u)color=seg_blend_aa(source,color,d.fix_a,d.fix_b);
+     else if(d.cls==8u)color=seg_blend_a2(source,color,d.fix_b);
+     else{
+      const unsigned alpha=source>>24u;
+      if(alpha==255u)color=seg_pack565(source);
+      else if(alpha!=0u)color=seg_blend32(source,color);
+     }
+     if(d.rflags&16u)depth=z;
+    }
+   }
+  }
+  require(covered_samples%kAaSamples==0,"4x AA covered samples are not whole pixels");
+  require(alpha_samples>0 && depth_samples>0 && drawn_samples>0,"4x AA fixture did not exercise alpha/depth/blend");
+  if(exact_displayed){
+   require(covered_1x>0 && alpha_1x>0 && depth_1x>0 && drawn_1x>0,"1x AA fixture did not exercise alpha/depth/blend");
+   require(batch.stats.covered==covered_1x && batch.stats.alpha==alpha_1x &&
+           batch.stats.depth==depth_1x && batch.stats.drawn==drawn_1x,
+           "1x AA segmented counters differ from CPU 1x reference");
+  }else{
+   require(batch.stats.covered==covered_samples/kAaSamples && batch.stats.alpha==alpha_samples/kAaSamples &&
+           batch.stats.depth==depth_samples/kAaSamples && batch.stats.drawn==drawn_samples/kAaSamples,
+           "4x AA segmented counters differ from CPU reference");
+  }
+  const auto out_colors=batch.color_span(),out_depths=batch.depth_span();
+  require(out_colors.size()==initial_color.size() && out_depths.size()==initial_depth.size(),"4x AA segmented batch published wrong VRAM ranges");
+  unsigned color_mismatches=0,depth_mismatches=0;
+  for(unsigned y=0;y<kSegRows;++y)for(unsigned x=0;x<kSegStride;++x){
+   const std::size_t at=std::size_t(y)*kSegStride+x;
+   std::uint32_t expected_c,expected_d;
+   if(exact_displayed){
+    expected_c=expected1x_color[at];expected_d=expected1x_depth[at];
+   }else{
+    const bool in_batch=x>=batch_left&&x<batch_right&&y>=batch_top&&y<batch_bottom;
+    const std::size_t hi_at=std::size_t(y*4u+2u)*hi_stride+x*4u+2u;
+    expected_c=in_batch?hi_color[hi_at]:initial_color[at];
+    expected_d=in_batch?hi_depth[hi_at]:initial_depth[at];
+   }
+   if(out_colors[at]!=expected_c){if(color_mismatches++<16)std::cerr<<(exact_displayed?"1x AA":"4x AA")<<" color mismatch x="<<x<<" y="<<y<<" expected=0x"<<std::hex<<expected_c<<" actual=0x"<<out_colors[at]<<std::dec<<'\n';}
+   if(out_depths[at]!=expected_d){if(depth_mismatches++<16)std::cerr<<(exact_displayed?"1x AA":"4x AA")<<" depth mismatch x="<<x<<" y="<<y<<" expected="<<expected_d<<" actual="<<out_depths[at]<<'\n';}
+  }
+  require(color_mismatches==0 && depth_mismatches==0,exact_displayed?"1x AA segmented words differ from CPU 1x reference":"4x AA segmented words differ from CPU reference");
+  const auto view=backend.hires_view(kAaFrame,kSegStride);
+  require(view && view.readers && view.scale==4u && view.stride==kSegStride && view.width==kSegStride && view.rows==kSegRows,"Missing 4x AA segmented presentation plane");
+  const unsigned pitch=view.stride*view.scale;
+  unsigned view_mismatches=0;
+  for(unsigned y=0;y<hi_rows;++y)for(unsigned x=0;x<hi_stride;++x){
+   const std::uint32_t expected_word=seg_view_word(hi_color[std::size_t(y)*hi_stride+x],view.rgba);
+   const std::uint32_t actual=view.pixels[std::size_t(y)*pitch+x];
+   if(actual!=expected_word && view_mismatches++<16)
+    std::cerr<<"4x AA sample mismatch x="<<(x/4u)<<" y="<<(y/4u)<<" sample="<<(x%4u)<<","<<(y%4u)<<" expected=0x"<<std::hex<<expected_word<<" actual=0x"<<actual<<std::dec<<'\n';
+  }
+  require(view_mismatches==0,"4x AA per-sample presentation differs from CPU reference");
+  ++comparisons;++segmented_cases;
+  std::cout<<"Exact 4x blend regression: class 6 0xAA fixA/fixB, class 8 projected A2, class 9 untextured 2D, linear/nearest, alpha/depth, dirty tiles, ordered class 0\n";
  }
  psprecomp::GuestMemory failure_memory;const auto capture=kon::NativeDrawCapture::read(root/"analysis/native_actual_small_quad_en.kondraw",failure_memory);
  std::vector<std::uint8_t> initial(failure_memory.vram_bytes().begin(),failure_memory.vram_bytes().end());FailingRaster failing;kon::NativeRenderer renderer(failure_memory);renderer.set_gpu_raster(&failing);auto state=capture.state;bool caught=false;

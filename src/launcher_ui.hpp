@@ -11,6 +11,7 @@
 #include "native_disc_integrity.hpp"
 #include "native_install.hpp"
 #include "native_port_settings.hpp"
+#include "native_save_unlock.hpp"
 #include "native_update.hpp"
 #include "notes_dialog.hpp"
 #include "release_notes.hpp"
@@ -68,6 +69,9 @@ constexpr int kIdStatsBtn = 3023;
 constexpr int kIdReportBtn = 3024;
 constexpr int kIdReleasesBtn = 3025;
 constexpr int kIdVideoAuto = 3026;
+
+constexpr UINT kPopupOpenSaves = 4001;
+constexpr UINT kPopupUnlockSaves = 4002;
 
 struct MonitorVideoInfo {
     unsigned hz = 60;
@@ -1429,6 +1433,147 @@ private:
         schedule_pending_actions();
     }
 
+    std::filesystem::path save_file() const {
+        return root_ / "userdata" / "ms0" / "PSP" / "SAVEDATA" / "ULJM05709SYSTEM00" / "SYSTEM.DAT.konpc";
+    }
+
+    void open_saves_menu() {
+        if (!hwnd_ || !IsWindow(hwnd_) || !saves_btn_ || busy_ || game_running_ || dialog_open_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, launcher_ui_detail::kPopupOpenSaves,
+            kon::tr(L"Abrir carpeta de partidas", L"Open saves folder"));
+        AppendMenuW(menu, MF_STRING, launcher_ui_detail::kPopupUnlockSaves,
+            kon::tr(L"Desbloquear todo (100 %)…", L"Unlock everything (100%)…"));
+        RECT rc{};
+        GetWindowRect(saves_btn_, &rc);
+        dialog_open_ = true;
+        SetForegroundWindow(hwnd_);
+        const int chosen = TrackPopupMenu(menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            rc.left, rc.bottom, 0, hwnd_, nullptr);
+        PostMessageW(hwnd_, WM_NULL, 0, 0); // TrackPopupMenu dismissal workaround.
+        dialog_open_ = false;
+        DestroyMenu(menu);
+        schedule_pending_actions();
+        if (chosen == launcher_ui_detail::kPopupOpenSaves) {
+            open_folder(root_ / "userdata");
+        } else if (chosen == launcher_ui_detail::kPopupUnlockSaves) {
+            unlock_save_flow();
+        }
+    }
+
+    std::filesystem::path backup_unlock_save(const std::filesystem::path& save,
+                                              const std::vector<std::uint8_t>& original) {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        wchar_t stamp[32]{};
+        swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay,
+            now.wHour, now.wMinute, now.wSecond);
+        const auto base = root_ / "userdata" / "backups";
+        std::filesystem::create_directories(base);
+        std::filesystem::path directory;
+        for (unsigned attempt = 1; attempt <= 1000 && directory.empty(); ++attempt) {
+            std::wstring name = L"unlock-";
+            name += stamp;
+            if (attempt > 1) name += L"-" + std::to_wstring(attempt);
+            std::error_code ec;
+            const auto candidate = base / name;
+            if (std::filesystem::create_directory(candidate, ec) && !ec) directory = candidate;
+        }
+        if (directory.empty())
+            throw std::runtime_error(kon::tr("No se pudo crear la carpeta de copia de seguridad.",
+                                             "Could not create the backup folder."));
+        const auto backup = directory / save.filename();
+        try {
+            const auto written = platform::write_new_file_durably(backup, original);
+            if (written != platform::DurableWrite::Ok)
+                throw std::runtime_error(kon::tr("No se pudo escribir la copia de seguridad.",
+                                                 "Could not write the backup."));
+            if (NativeSaveUnlock::read_raw_file(backup) != original)
+                throw std::runtime_error(kon::tr("La copia de seguridad no coincide con la partida original.",
+                                                 "The backup does not match the original save."));
+            return backup;
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove(backup, ec);
+            std::filesystem::remove(directory, ec);
+            throw;
+        }
+    }
+
+    void unlock_save_flow() {
+        if (busy_ || game_running_ || dialog_open_) return;
+        const auto title = kon::tr(L"Desbloquear todo (100 %)", L"Unlock everything (100%)");
+        const auto no_save = kon::tr(
+            L"Primero juega y guarda una partida (crea tu partida en el juego) y vuelve aquí",
+            L"Play and save a game first (create your save in the game), then come back here");
+        const auto failed_prefix = kon::tr(L"No se pudo desbloquear la partida: ",
+                                           L"Could not unlock the save: ");
+        const auto save = save_file();
+        std::vector<std::uint8_t> original;
+        kon::NativeSaveUnlockOutcome outcome;
+        try {
+            original = kon::NativeSaveUnlock::read_raw_file(save);
+            outcome = kon::NativeSaveUnlock::unlock_bytes(original);
+        } catch (const kon::SaveMissingError&) {
+            show_message(no_save, title, MB_OK | MB_ICONINFORMATION);
+            return;
+        } catch (const kon::NoUsedSlotError&) {
+            show_message(no_save, title, MB_OK | MB_ICONINFORMATION);
+            return;
+        } catch (const std::exception& error) {
+            const std::wstring message = std::wstring(failed_prefix)
+                + launcher_ui_detail::utf8_to_wide(error.what());
+            show_message(message.c_str(), title, MB_OK | MB_ICONERROR);
+            return;
+        }
+        if (!outcome.modified) {
+            show_message(kon::tr(
+                    L"La partida ya está completa al 100 %. No se ha escrito nada.",
+                    L"The save is already complete at 100%. Nothing was written."),
+                title, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        if (show_message(kon::tr(
+                L"Se activarán todos los marcadores de desbloqueo (canciones, objetos, trajes, álbum y demás contenido) en todas las ranuras usadas de tu partida.\n\nNo se cambiarán tus marcas, puntuaciones ni ajustes.\n\nAntes de escribir se creará una copia de seguridad del archivo de partida.\n\n¿Quieres continuar?",
+                L"All unlock markers (songs, items, outfits, album and other content) will be enabled in every used slot of your save.\n\nYour scores, records and settings will not change.\n\nA backup of the save file will be created before writing.\n\nDo you want to continue?"),
+                kon::tr(L"Desbloquear todo al 100 %", L"Unlock everything to 100%"),
+                MB_YESNO | MB_ICONQUESTION) != IDYES) {
+            return;
+        }
+        if (busy_ || game_running_) return;
+        std::filesystem::path backup;
+        try {
+            backup = backup_unlock_save(save, original);
+        } catch (const std::exception& error) {
+            const std::wstring message = std::wstring(failed_prefix)
+                + launcher_ui_detail::utf8_to_wide(error.what());
+            show_message(message.c_str(), title, MB_OK | MB_ICONERROR);
+            return;
+        }
+        try {
+            kon::NativeSaveUnlock::write_file(save, outcome);
+        } catch (const std::exception& error) {
+            const std::wstring message = std::wstring(prefix_write_error())
+                + L"\n\n" + kon::tr(L"Copia de seguridad: ", L"Backup: ") + backup.wstring()
+                + L"\n" + launcher_ui_detail::utf8_to_wide(error.what());
+            show_message(message.c_str(), title, MB_OK | MB_ICONERROR);
+            return;
+        }
+        const std::wstring message = std::wstring(kon::tr(
+                L"Partida desbloqueada al 100 % (924/924 marcadores).\n\nCopia de seguridad: ",
+                L"Save unlocked to 100% (924/924 markers).\n\nBackup: "))
+            + backup.wstring();
+        show_message(message.c_str(), kon::tr(L"Partida desbloqueada", L"Save unlocked"),
+            MB_OK | MB_ICONINFORMATION);
+    }
+
+    static const wchar_t* prefix_write_error() {
+        return kon::tr(L"No se pudo escribir la partida desbloqueada.",
+                       L"Could not write the unlocked save.");
+    }
+
     void open_folder(const std::filesystem::path& path) {
         std::error_code ec;
         std::filesystem::create_directories(path, ec);
@@ -1709,7 +1854,7 @@ private:
                 self->open_update_dialog();
                 return 0;
             case launcher_ui_detail::kIdSavesBtn:
-                self->open_folder(self->root_ / "userdata");
+                if (!self->busy_ && !self->game_running_) self->open_saves_menu();
                 return 0;
             case launcher_ui_detail::kIdModsBtn:
                 self->open_folder(self->root_ / "mods");
