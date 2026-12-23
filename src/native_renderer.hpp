@@ -78,7 +78,6 @@ public:
     static bool env_enabled(const char* name){const char* v=std::getenv(name);return v && *v && std::strcmp(v,"0")!=0;}
     static bool no_load_op_clear(){static const bool v=env_enabled("KON_NO_LOAD_OP_CLEAR");return v;}
     static bool always_resolve(){static const bool v=env_enabled("KON_ALWAYS_RESOLVE");return v;}
-    static bool keep_depth_store(){static const bool v=env_enabled("KON_KEEP_DEPTH_STORE");return v;}
     static bool exact_displayed_mode(){static const bool v=std::getenv("KON_EXACT_DISPLAYED")!=nullptr;return v;}
     void update_gpu_batch_options(){
         if(!gpu_raster_)return;
@@ -86,7 +85,9 @@ public:
         NativeGpuBatchOptions opts;
         opts.disable_load_op_clear=exact || no_load_op_clear();
         opts.allow_lazy_resolve=!exact && !always_resolve();
-        opts.allow_depth_dont_care=opts.allow_lazy_resolve && !keep_depth_store();
+        // A full clear at the start of this batch says nothing about the next
+        // guest read. Keep depth in the attachment until it is superseded.
+        opts.allow_depth_dont_care=false;
         gpu_raster_->set_batch_options(opts);
     }
     void begin_gpu_batch_now(){if(gpu_raster_ && !gpu_batch_open_){gpu_batch_open_=true;gpu_batch_has_draws_=false;gpu_batch_only_clears_=false;gpu_batch_colors_bytes_=gpu_batch_depth_bytes_=0;gpu_batch_zrect_=kEmptyRect;update_gpu_batch_options();gpu_raster_->begin_batch();}}

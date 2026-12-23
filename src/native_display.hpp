@@ -360,7 +360,7 @@ private:
     void sync_direct_present(){
 #ifdef KON_HAS_NATIVE_VULKAN
         if(!direct_source_)return;
-        const bool want=vulkan_ && vulkan_->supports_direct() && !menu_.visible();
+        const bool want=vulkan_ && vulkan_->supports_direct() && vulkan_->supports_overlay();
         direct_source_->set_direct_present(want);
         if(!want)direct_image_={};
 #endif
@@ -399,19 +399,21 @@ private:
         dst=ob|(og<<8u)|(orr<<16u)|(out_a<<24u);
     }
     const OverlaySlice* prepare_fps_overlay(int cw,int ch,OverlaySlice& out){
-        const bool show=show_stats();
+        const bool menu=menu_.visible();
+        const bool show=menu || show_stats();
         if(!show){fps_ov_key_show_=false;return nullptr;}
         const int pos=fps_position().load(std::memory_order_relaxed);
         const int sz=fps_size().load(std::memory_order_relaxed);
         const int sty=fps_style().load(std::memory_order_relaxed);
-        const bool dirty=!fps_ov_key_show_ || fps_ov_key_text_!=fps_text_ ||
+        const bool dirty=menu || !fps_ov_key_show_ || fps_ov_key_text_!=fps_text_ ||
             fps_ov_key_pos_!=pos || fps_ov_key_size_!=sz || fps_ov_key_style_!=sty ||
             fps_ov_key_cw_!=cw || fps_ov_key_ch_!=ch;
         if(dirty){
             if(!fps_ov_dc_)fps_ov_dc_=CreateCompatibleDC(nullptr);
             const auto rects=overlay_layout(fps_ov_dc_,cw,ch);
-            const int w=std::max<int>(1,int(rects.fps.right-rects.fps.left));
-            const int h=std::max<int>(1,int(rects.fps.bottom-rects.fps.top));
+            const auto& bounds=menu?rects.help:rects.fps;
+            const int w=std::max<int>(1,int(bounds.right-bounds.left));
+            const int h=std::max<int>(1,int(bounds.bottom-bounds.top));
             if(w!=fps_ov_w_ || h!=fps_ov_h_){
                 if(fps_ov_dc_ && fps_ov_prev_)SelectObject(fps_ov_dc_,fps_ov_prev_);
                 if(fps_ov_bmp_)DeleteObject(fps_ov_bmp_);
@@ -422,6 +424,21 @@ private:
                 if(!fps_ov_bmp_ || !bits){release_fps_overlay();return nullptr;}
                 fps_ov_prev_=SelectObject(fps_ov_dc_,fps_ov_bmp_);
                 fps_ov_bits_=static_cast<std::uint32_t*>(bits);fps_ov_w_=w;fps_ov_h_=h;
+            }
+            if(menu){
+                // While paused there may be no new frame to compose. Draw the
+                // opaque menu panel over the retained GPU image, in client coordinates.
+                fps_ov_key_show_=false;
+                menu_target_={cw,ch};
+                POINT old_origin{};
+                SetViewportOrgEx(fps_ov_dc_,-bounds.left,-bounds.top,&old_origin);
+                menu_.draw(fps_ov_dc_,cw,ch);
+                SetViewportOrgEx(fps_ov_dc_,old_origin.x,old_origin.y,nullptr);
+                GdiFlush();
+                for(std::size_t i=0;i<std::size_t(w)*h;++i)fps_ov_bits_[i]|=0xff000000u;
+                out={fps_ov_bits_,unsigned(w),unsigned(h),unsigned(w),
+                     int(bounds.left),int(bounds.top),unsigned(w),unsigned(h),0,false};
+                return &out;
             }
             fps_ov_bgra_.assign(std::size_t(w)*h,0u);
             const bool pill=static_cast<FpsStyle>(sty)==FpsStyle::Pill;
@@ -499,7 +516,7 @@ private:
         else enlarge_scanout_2x(pixels_.data(),width_,height_,compose_bits_);
         draw_overlay(compose_dc_,width,height,compose_bits_);GdiFlush();
         try{vulkan_->present(compose_bits_,unsigned(width),unsigned(height),true);return true;}
-        catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());return false;}
+        catch(const std::exception& error){disable_direct_present();vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());return false;}
     }
 #endif
     // Overlay boxes copied onto an image. The layout scales with the target:
@@ -702,7 +719,7 @@ private:
             if(share){
                 try{
                     vulkan_=std::make_unique<NativeVulkanPresenter>(created,share);
-                    if(vulkan_->supports_direct() && share.raster){
+                    if(vulkan_->supports_direct() && vulkan_->supports_overlay() && share.raster){
                         direct_source_=share.raster;
                         direct_source_->set_direct_present(true);
                     }
@@ -806,7 +823,7 @@ private:
 #ifdef KON_HAS_NATIVE_VULKAN
             // First: check whether the composed frame carries a direct R5G6B5 VkImage.
             bool shown=false,vulkan_retry=false;
-            if(self->vulkan_ && self->vulkan_->supports_direct() && !self->menu_.visible() && (compose || self->direct_image_))try{
+            if(self->vulkan_ && self->vulkan_->supports_overlay() && (compose || self->direct_image_))try{
                 ScanoutDirect probe{};
                 if(compose){
                     ScanoutTarget ask{nullptr,0,false};ask.direct=&probe;
@@ -855,7 +872,7 @@ private:
                         vulkan_retry=!shown;
                     }
                 }
-            }catch(const std::exception& error){self->vulkan_.reset();std::lock_guard lock(self->mutex_);self->presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());}
+            }catch(const std::exception& error){self->disable_direct_present();self->vulkan_.reset();std::lock_guard lock(self->mutex_);self->presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());}
             if(vulkan_retry){InvalidateRect(hwnd,nullptr,FALSE);EndPaint(hwnd,&paint);return 0;}
 #endif
             if(compose){self->pixels_.resize(std::size_t(self->width_)*self->height_);compose(self->pixels_.data());}

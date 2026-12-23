@@ -4,7 +4,7 @@
     {
       "path": "*KOn-Houkago-Live-Recompiled-0.8.2-android.apk",
       "rule": "large-binary",
-      "sha256": "23f14bd491fee0c223b4e11aadc925aae40e69d4887e604c7e0d7128a2a523d9",
+      "sha256": "035d6b808b7fdc55f0c85d38ec510ffecda5b65e8eab52edf271e35809571282",
       "reason": "Signed ARM64 0.8.2 compiler and sources container. Verified all 2998 entries, updated PSPRecomp and matched the relinked runtime byte for byte. Inner files remain subject to recursive checks."
     },
     {
