@@ -1,6 +1,11 @@
 #pragma once
 #include "psprecomp/guest_memory.hpp"
 #include "native_bytes.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -29,7 +34,7 @@ public:
     void store32(std::size_t offset,std::uint32_t value){bounds(offset,4);if(pointer_)std::memcpy(pointer_+offset,&value,4);else memory_.store32(address_+static_cast<unsigned>(offset),value);}
     bool matches(const std::vector<std::uint8_t>& bytes)const{
         if(bytes.size()!=length_)return false;
-        if(pointer_)return !length_ || bytes_equal(pointer_,bytes.data(),length_);
+        if(pointer_)return !length_ || matches_direct(pointer_,bytes.data(),length_);
         for(std::size_t n=0;n<length_;++n)if(load8(n)!=bytes[n])return false;
         return true;
     }
@@ -46,7 +51,7 @@ public:
         if((bytes!=2 && bytes!=4) || length_%bytes)throw std::invalid_argument("Invalid packed word read");
         words.resize(length_/bytes);if(first>=words.size())return;
         if(pointer_ && bytes==4){std::memcpy(words.data()+first,pointer_+first*4,length_-first*4);return;}
-        if(pointer_){const auto* in=pointer_;for(std::size_t n=first;n<words.size();++n){std::uint16_t value;std::memcpy(&value,in+n*2,2);words[n]=value;}return;}
+        if(pointer_){widen(pointer_+first*2,words.data()+first,words.size()-first);return;}
         for(std::size_t n=first;n<words.size();++n){
             words[n]=bytes==4?memory_.load32(address_+unsigned(n*4)):memory_.load16(address_+unsigned(n*2));
         }
@@ -54,7 +59,7 @@ public:
     void write_words(std::span<const std::uint32_t> words,unsigned bytes){
         if((bytes!=2 && bytes!=4) || words.size()>length_/bytes)throw std::invalid_argument("Invalid packed word write");
         if(pointer_ && bytes==4){if(!words.empty())std::memcpy(pointer_,words.data(),words.size_bytes());return;}
-        if(pointer_){auto* out=pointer_;for(std::size_t n=0;n<words.size();++n){const auto value=static_cast<std::uint16_t>(words[n]);std::memcpy(out+n*2,&value,2);}return;}
+        if(pointer_){narrow(words.data(),pointer_,words.size());return;}
         for(std::size_t n=0;n<words.size();++n){
             if(bytes==4)memory_.store32(address_+unsigned(n*4),words[n]);
             else memory_.store16(address_+unsigned(n*2),static_cast<std::uint16_t>(words[n]));
@@ -71,6 +76,53 @@ public:
     }
 private:
     psprecomp::GuestMemory& memory_;std::uint32_t address_;std::size_t length_;std::uint8_t* pointer_=nullptr;
+    // Exact equality for direct texture source views. Accumulate XORs in a
+    // vector register over 64 bytes per step and reduce once after the loop;
+    // any length or alignment still finishes through bytes_equal.
+    static bool matches_direct(const std::uint8_t* a,const std::uint8_t* b,std::size_t length){
+        std::size_t n=0;
+#if defined(__aarch64__)
+        uint8x16_t differences=vdupq_n_u8(0);
+        for(;n+64<=length;n+=64){
+            differences=vorrq_u8(differences,veorq_u8(vld1q_u8(a+n),vld1q_u8(b+n)));
+            differences=vorrq_u8(differences,veorq_u8(vld1q_u8(a+n+16),vld1q_u8(b+n+16)));
+            differences=vorrq_u8(differences,veorq_u8(vld1q_u8(a+n+32),vld1q_u8(b+n+32)));
+            differences=vorrq_u8(differences,veorq_u8(vld1q_u8(a+n+48),vld1q_u8(b+n+48)));
+        }
+        if(vmaxvq_u8(differences)!=0)return false;
+#elif defined(__SSE2__) || defined(_M_X64)
+        __m128i differences=_mm_setzero_si128();
+        for(;n+64<=length;n+=64){
+            differences=_mm_or_si128(differences,_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a+n)),_mm_loadu_si128(reinterpret_cast<const __m128i*>(b+n))));
+            differences=_mm_or_si128(differences,_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a+n+16)),_mm_loadu_si128(reinterpret_cast<const __m128i*>(b+n+16))));
+            differences=_mm_or_si128(differences,_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a+n+32)),_mm_loadu_si128(reinterpret_cast<const __m128i*>(b+n+32))));
+            differences=_mm_or_si128(differences,_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a+n+48)),_mm_loadu_si128(reinterpret_cast<const __m128i*>(b+n+48))));
+        }
+        if(_mm_movemask_epi8(_mm_cmpeq_epi8(differences,_mm_setzero_si128()))!=0xFFFF)return false;
+#endif
+        return bytes_equal(a+n,b+n,length-n);
+    }
+    // 16-bit pixels to and from words, eight at a time through local blocks:
+    // no alignment is assumed and nothing can alias, so the compiler keeps each
+    // step in vector registers.
+    static void widen(const std::uint8_t* in,std::uint32_t* out,std::size_t count){
+        std::size_t n=0;
+        for(;n+8<=count;n+=8){
+            std::uint16_t half[8];std::uint32_t word[8];std::memcpy(half,in+n*2,sizeof half);
+            for(unsigned i=0;i<8;++i)word[i]=half[i];
+            std::memcpy(out+n,word,sizeof word);
+        }
+        for(;n<count;++n){std::uint16_t value;std::memcpy(&value,in+n*2,2);out[n]=value;}
+    }
+    static void narrow(const std::uint32_t* in,std::uint8_t* out,std::size_t count){
+        std::size_t n=0;
+        for(;n+8<=count;n+=8){
+            std::uint32_t word[8];std::uint16_t half[8];std::memcpy(word,in+n,sizeof word);
+            for(unsigned i=0;i<8;++i)half[i]=static_cast<std::uint16_t>(word[i]);
+            std::memcpy(out+n*2,half,sizeof half);
+        }
+        for(;n<count;++n){const auto value=static_cast<std::uint16_t>(in[n]);std::memcpy(out+n*2,&value,2);}
+    }
     void bounds(std::size_t offset,std::size_t width)const{
         if(width>length_ || offset>length_-width)
             throw std::out_of_range("Access outside native drawing view");

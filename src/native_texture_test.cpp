@@ -234,6 +234,41 @@ int main(){try{
     for(unsigned n=0;n<4;++n)check(memory.load32(0x04000000u+((n/2)*512+n%2)*4)==(colors[n]&0xFFFFFFu),"Texture coordinates, channel packing or shared edge failed in framebuffer");
     check_partial_palette(memory);
     {
+        // matches() compares every byte exactly through the direct SIMD path
+        // and the checked fallback, including tails around 64-byte steps.
+        constexpr std::uint32_t base=0x088D0000u;
+        std::vector<std::uint8_t> pattern(2080);
+        std::uint32_t state=0x9E3779B9u;
+        for(auto& byte:pattern){state^=state<<13u;state^=state>>17u;state^=state<<5u;byte=static_cast<std::uint8_t>(state);}
+        for(std::size_t n=0;n<pattern.size();++n)memory.store8(base+static_cast<std::uint32_t>(n),pattern[n]);
+        const std::array<std::size_t,27> lengths{0,1,2,3,7,15,16,17,31,32,33,47,63,64,65,95,96,97,127,128,129,191,255,256,257,1024,2048};
+        for(std::size_t shift:{0u,1u,3u,7u,15u,31u})for(auto length:lengths){
+            const auto address=base+static_cast<std::uint32_t>(shift);
+            kon::NativeMemoryView direct(memory,address,length);
+            kon::NativeMemoryView checked(memory,address,length,false,true);
+            check(direct.direct() && !checked.direct(),"Memory view direct/checked setup changed");
+            std::vector<std::uint8_t> expected(pattern.begin()+shift,pattern.begin()+shift+length);
+            check(direct.matches(expected) && checked.matches(expected),"Identical bytes did not match");
+            std::vector<std::uint8_t> longer=expected;longer.push_back(0);
+            check(!direct.matches(longer) && !checked.matches(longer),"Longer byte vector matched a shorter view");
+            if(length){
+                std::vector<std::uint8_t> shorter=expected;shorter.pop_back();
+                check(!direct.matches(shorter) && !checked.matches(shorter),"Shorter byte vector matched a longer view");
+            }
+            const auto check_position=[&](std::size_t pos){
+                memory.store8(address+static_cast<std::uint32_t>(pos),static_cast<std::uint8_t>(pattern[shift+pos]^0x01u));
+                check(!direct.matches(expected) && !checked.matches(expected),"Changed source byte was ignored");
+                memory.store8(address+static_cast<std::uint32_t>(pos),pattern[shift+pos]);
+                expected[pos]^=0x80u;
+                check(!direct.matches(expected) && !checked.matches(expected),"Changed expected byte was ignored");
+                expected[pos]^=0x80u;
+            };
+            if(length<=129u){for(std::size_t pos=0;pos<length;++pos)check_position(pos);}
+            else for(const auto pos:std::array<std::size_t,8>{0u,31u,32u,63u,64u,127u,length/2,length-1})check_position(pos);
+            check(direct.matches(expected) && checked.matches(expected),"Restored bytes did not match");
+        }
+    }
+    {
         // Only the palette entries selectable by the palette register affect
         // an indexed decode; identical source bytes copied to another address
         // reuse the decoded image and its GPU token.

@@ -2,7 +2,10 @@
 #include "ge_queue.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <span>
 #include <vector>
@@ -13,8 +16,10 @@
 #endif
 #if defined(__clang__) || defined(__GNUC__)
 #define KON_GEOMETRY_INLINE __attribute__((always_inline)) inline
+#define KON_GEOMETRY_ALWAYS_INLINE __attribute__((always_inline))
 #else
 #define KON_GEOMETRY_INLINE inline
+#define KON_GEOMETRY_ALWAYS_INLINE
 #endif
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -43,6 +48,44 @@ struct ClippedTriangle {
 };
 class NativeGeometry {
 public:
+    static_assert(std::numeric_limits<float>::is_iec559 && std::numeric_limits<double>::is_iec559);
+    static KON_GEOMETRY_INLINE bool is_finite_f32_bits(std::uint32_t bits){
+        return (bits&0x7F800000u)!=0x7F800000u;
+    }
+    static KON_GEOMETRY_INLINE bool all_finite_f32_bits(std::uint32_t a,std::uint32_t b){
+        constexpr std::uint32_t kExpMask=0x7F800000u,kExpStep=0x00800000u;
+        return ((((a&kExpMask)+kExpStep)|((b&kExpMask)+kExpStep))&0x80000000u)==0u;
+    }
+    static KON_GEOMETRY_INLINE bool all_finite_f32_bits(std::uint32_t a,std::uint32_t b,std::uint32_t c){
+        constexpr std::uint32_t kExpMask=0x7F800000u,kExpStep=0x00800000u;
+        return ((((a&kExpMask)+kExpStep)|((b&kExpMask)+kExpStep)|((c&kExpMask)+kExpStep))&0x80000000u)==0u;
+    }
+    // IEEE-754 finiteness without leaving FP registers: NaN/Inf produce NaN
+    // in x-x, so the final comparison fails even with FMA enabled.
+    static KON_GEOMETRY_INLINE bool is_finite_f64(double x){
+        return (x-x)==0.0;
+    }
+    static KON_GEOMETRY_INLINE bool all_finite_f64(double a,double b){
+        return ((a-a)+(b-b))==0.0;
+    }
+    static KON_GEOMETRY_INLINE bool all_finite_f64(double a,double b,double c){
+        return ((a-a)+(b-b)+(c-c))==0.0;
+    }
+    static KON_GEOMETRY_INLINE bool all_finite_f64(double a,double b,double c,double d){
+        return (((a-a)+(b-b))+((c-c)+(d-d)))==0.0;
+    }
+#if defined(__aarch64__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    // Four contiguous doubles: keep the high 32-bit word of each double,
+    // shift the sign bit out so the exponent lands in bits 21..31, take the
+    // unsigned maximum and reject anything at/above Inf (0xFFE00000).
+    static KON_GEOMETRY_INLINE bool finite(const std::array<double,4>& clip){
+        const float64x2_t q0=vld1q_f64(clip.data()),q1=vld1q_f64(clip.data()+2);
+        const uint32x4_t hi=vuzp2q_u32(vreinterpretq_u32_f64(q0),vreinterpretq_u32_f64(q1));
+        return vmaxvq_u32(vshlq_n_u32(hi,1))<0xFFE00000u;
+    }
+#else
+    static KON_GEOMETRY_INLINE bool finite(const std::array<double,4>& clip){return all_finite_f64(clip[0],clip[1],clip[2],clip[3]);}
+#endif
     static std::array<double,3> affine(const std::array<float,12>& m,const std::array<double,3>& p){
         std::array<double,3> result{};
         for(unsigned row=0;row<3;++row)result[row]=m[row]*p[0]+m[row+3]*p[1]+m[row+6]*p[2]+m[row+9];
@@ -60,11 +103,14 @@ public:
     // operations and order as skin() and transform(), four rows at a time.
     class DrawTransform {
     public:
-        DrawTransform(const GeState& state,unsigned bones):world_(affine_matrix(state.world.data())),view_(affine_matrix(state.view.data())),fast_(true){
+        DrawTransform(const GeState& state,unsigned bones):world_(affine_matrix(state.world.data())),view_(affine_matrix(state.view.data())),fast_(true),matrices_finite_(true){
             if(bones>bones_.size())throw std::runtime_error("Too many GE bone weights");
-            for(unsigned n=0;n<bones;++n)bones_[n]=affine_matrix(state.bones.data()+n*12u);
+            for(unsigned n=0;n<bones;++n){
+                bones_[n]=affine_matrix(state.bones.data()+n*12u);
+                if(!finite_matrix(bones_[n]))matrices_finite_=false;
+            }
             for(unsigned column=0;column<4;++column)for(unsigned row=0;row<4;++row)projection_[column][row]=state.projection[column*4+row];
-            if(!finite_matrix(world_) || !finite_matrix(view_) || !finite_matrix(projection_))fast_=false;
+            if(!finite_matrix(world_) || !finite_matrix(view_) || !finite_matrix(projection_)){fast_=false;matrices_finite_=false;}
             if(fast_){
                 world_plan_=diagonal_plan(world_);view_plan_=diagonal_plan(view_);
                 const auto masks=projection_masks(projection_);
@@ -73,14 +119,25 @@ public:
         }
         KON_GEOMETRY_INLINE std::array<double,4> skin(const std::array<double,4>& position,std::span<const double> weights)const{return skin_impl<true>(position,weights);}
         KON_GEOMETRY_INLINE std::array<double,4> skin_finite(const std::array<double,4>& position,std::span<const double> weights)const{return skin_impl<false>(position,weights);}
-        KON_GEOMETRY_INLINE std::array<double,4> transform(const std::array<double,4>& position)const{
-            if(fast_ && std::isfinite(position[0]) && std::isfinite(position[1]) && std::isfinite(position[2])){
+        KON_GEOMETRY_INLINE std::array<double,4> transform_finite(const std::array<double,4>& position)const{
+            if(fast_){
                 const auto world=world_plan_?multiply_diagonal(world_,position):multiply(world_,position);
                 const auto view=view_plan_?multiply_diagonal(view_,world):multiply(view_,world);
                 return projection_plan_?multiply_projection_standard(projection_,view):multiply(projection_,view);
             }
             return multiply(projection_,multiply(view_,multiply(world_,position)));
         }
+        KON_GEOMETRY_INLINE std::array<double,4> transform_fallback(const std::array<double,4>& position)const{
+            return multiply(projection_,multiply(view_,multiply(world_,position)));
+        }
+        KON_GEOMETRY_INLINE std::array<double,4> transform(const std::array<double,4>& position)const{
+            if(fast_ && NativeGeometry::all_finite_f64(position[0],position[1],position[2]))return transform_finite(position);
+            return multiply(projection_,multiply(view_,multiply(world_,position)));
+        }
+        // True when every matrix used by this draw (world, view, projection
+        // and the supplied bones) is finite. Finite float vertex/weight inputs
+        // then cannot leave the double exponent range in these few products.
+        KON_GEOMETRY_INLINE bool matrices_finite()const{return matrices_finite_;}
     private:
         template<bool CheckWeight>
         KON_GEOMETRY_INLINE std::array<double,4> skin_impl(const std::array<double,4>& position,std::span<const double> weights)const{
@@ -90,7 +147,7 @@ public:
             const float64x2_t p0=vdupq_n_f64(position[0]),p1=vdupq_n_f64(position[1]),p2=vdupq_n_f64(position[2]);
             float64x2_t r01=vdupq_n_f64(0.0);double r2=0.0;
             for(unsigned n=0;n<count;++n){
-                if constexpr(CheckWeight)if(!std::isfinite(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
+                if constexpr(CheckWeight)if(!NativeGeometry::is_finite_f64(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
                 const auto& m=bones_[n];
                 float64x2_t t01=vmulq_f64(vld1q_f64(m.c[0]),p0);
                 t01=vaddq_f64(t01,vmulq_f64(vld1q_f64(m.c[1]),p1));
@@ -105,7 +162,7 @@ public:
             const __m128d p0=_mm_set1_pd(position[0]),p1=_mm_set1_pd(position[1]),p2=_mm_set1_pd(position[2]);
             __m128d r01=_mm_setzero_pd();double r2=0.0;
             for(unsigned n=0;n<count;++n){
-                if constexpr(CheckWeight)if(!std::isfinite(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
+                if constexpr(CheckWeight)if(!NativeGeometry::is_finite_f64(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
                 const auto& m=bones_[n];
                 __m128d t01=_mm_mul_pd(_mm_loadu_pd(m.c[0]),p0);
                 t01=_mm_add_pd(t01,_mm_mul_pd(_mm_loadu_pd(m.c[1]),p1));
@@ -119,7 +176,7 @@ public:
 #else
             double r0=0.0,r1=0.0,r2=0.0;
             for(unsigned n=0;n<count;++n){
-                if constexpr(CheckWeight)if(!std::isfinite(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
+                if constexpr(CheckWeight)if(!NativeGeometry::is_finite_f64(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
                 const auto& m=bones_[n];
                 const double t0=m.c[0][0]*position[0]+m.c[1][0]*position[1]+m.c[2][0]*position[2]+m.c[3][0];
                 const double t1=m.c[0][1]*position[0]+m.c[1][1]*position[1]+m.c[2][1]*position[2]+m.c[3][1];
@@ -129,7 +186,7 @@ public:
             result[0]=r0;result[1]=r1;result[2]=r2;
 #endif
             // The affine row 3 is zero; only a nonfinite position can make it NaN.
-            if(!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2])){
+            if(!NativeGeometry::all_finite_f64(position[0],position[1],position[2])){
                 const double row3=0.0*position[0]+0.0*position[1]+0.0*position[2]+0.0;
                 for(unsigned n=0;n<count;++n)result[3]+=row3*weights[n];
             }
@@ -170,11 +227,11 @@ public:
             return m[0][row]*p[0]+m[1][row]*p[1]+m[2][row]*p[2]+m[3][row];
         }
         static bool finite_matrix(const Affine& m){
-            for(unsigned c=0;c<4;++c)for(unsigned row=0;row<3;++row)if(!std::isfinite(m.c[c][row]))return false;
+            for(unsigned c=0;c<4;++c)if(!NativeGeometry::all_finite_f64(m.c[c][0],m.c[c][1],m.c[c][2]))return false;
             return true;
         }
         static bool finite_matrix(const Matrix& m){
-            for(unsigned c=0;c<4;++c)for(unsigned row=0;row<4;++row)if(!std::isfinite(m[c][row]))return false;
+            for(unsigned c=0;c<4;++c)if(!NativeGeometry::finite(m[c]))return false;
             return true;
         }
         static unsigned diagonal_plan(const Affine& m){
@@ -235,14 +292,13 @@ public:
             return result;
         }
         std::array<Affine,8> bones_;Affine world_,view_;Matrix projection_;
-        unsigned world_plan_=0,view_plan_=0,projection_plan_=0;bool fast_=false;
+        unsigned world_plan_=0,view_plan_=0,projection_plan_=0;bool fast_=false,matrices_finite_=false;
     };
-    static bool finite(const std::array<double,4>& clip){return std::isfinite(clip[0]) && std::isfinite(clip[1]) && std::isfinite(clip[2]) && std::isfinite(clip[3]);}
     static std::array<double,3> skin(const GeState& state,const std::array<double,3>& position,std::span<const double> weights){
         if(weights.size()>8)throw std::runtime_error("Too many GE bone weights");
         std::array<double,3> result{};
         for(unsigned n=0;n<weights.size();++n){
-            if(!std::isfinite(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
+            if(!is_finite_f64(weights[n]))throw std::runtime_error("Nonfinite GE skin weight");
             std::array<float,12> bone;std::copy_n(state.bones.begin()+n*12u,12,bone.begin());const auto transformed=affine(bone,position);
             for(unsigned axis=0;axis<3;++axis)result[axis]+=transformed[axis]*weights[n];
         }
@@ -304,7 +360,7 @@ public:
             y=vertex.clip[1]*vertex.q*sx[1]+ox[1];
 #endif
             const double z=vertex.clip[2]*vertex.q*sx[2]+ox[2];
-            if(!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))throw std::runtime_error("Nonfinite GE viewport");
+            if(!all_finite_f64(x,y,z))throw std::runtime_error("Nonfinite GE viewport");
             if(x<0 || y<0 || x>=4095.96875 || y>=4095.96875)return false;
             if(!clipping && (z<0 || z>=65536))return false;
             vertex.x=static_cast<int>(x*16.0+0.375-static_cast<double>(offset_x));

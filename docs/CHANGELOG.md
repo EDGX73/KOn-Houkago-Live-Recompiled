@@ -3,6 +3,35 @@
 Cambios de cada versión publicada. El estado comprobado y sus evidencias están
 en [ROADMAP.md](ROADMAP.md).
 
+## [0.8.2](RELEASE_0.8.2.md) — 23 de diciembre de 2026
+
+- Windows y Android pueden presentar directamente el fotograma de alta
+  resolución en Vulkan y evitan copias innecesarias de color y profundidad.
+- En Android ARM64 se reutilizan búferes de triángulos y se evitan
+  comprobaciones repetidas de geometría.
+- El recompilador recupera seis funciones omitidas. El reloj de Yui ya
+  puede consultar la hora local.
+- Corregido el icono del mando en el aviso de *Let's Go*.
+
+### Rendimiento a 4×
+
+En *Fuwa Fuwa Time* a 4× y 120 FPS seleccionados en la AYN Thor, la última
+optimización de geometría redujo un **11,48 %** los ciclos de CPU del hilo
+de renderizado y un **1,50 %** los del juego completo. Comparamos el mismo
+tramo de 30 segundos en dos compilaciones de desarrollo de la 0.8.2.
+Cada par de barras usa su propia referencia. G significa mil millones de
+ciclos. Los ahorros se solapan y no se suman.
+
+![Reducción de ciclos de CPU del 45,61 % en el procesamiento de vértices, del 11,48 % en el hilo de renderizado y del 1,50 % en el juego](performance-0.8.2-cpu.svg)
+
+Las **19 canciones** llegaron a Resultados a resolución fija de 4× en los
+tres dispositivos gráficos durante el desarrollo. Las barras muestran los
+FPS medios frente a los seleccionados. En la Thor usamos el ventilador en
+modo silencioso y dejamos enfriar la consola entre canciones. En Windows
+obtuvimos 38 pasadas válidas en 46 intentos, una por canción y gráfica.
+
+![FPS medios a 4× en 19 canciones. AYN Thor 118,17 de 120, Radeon 780M y RTX 5050 Laptop 165 de 165 redondeados](performance-0.8.2-fps.svg)
+
 ## [0.8.1](RELEASE_0.8.1.md) — 21 de diciembre
 
 - **Iconos de botones del mando (Windows y Android):** notas inclinadas sin

@@ -4,9 +4,11 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <vector>
 namespace kon {
@@ -68,64 +70,88 @@ public:
         while(!queue.empty()) {
             auto& list=lists.at(queue.front());
             if(list.status==0){queue.pop_front();continue;}
-            if(list.pc==list.stall){list.status=3;list.commands_since_stall=0;return;}
-            // The loop guard spans host yields, so slicing cannot hide a loop.
-            if(list.commands_since_stall++==65536u)throw std::runtime_error("GE command budget exhausted without END/stall");
-            if(!memory_.contains(list.pc,4))throw std::runtime_error("GE list PC outside mapped memory");
-            const auto pc=list.pc,word=memory_.aot_load32(pc),op=word>>24u,data=word&0xFFFFFFu;
-            list.pc+=4u;list.status=2;++list.commands;state.registers[op]=word;
-            switch(op) {
-            case 0:case 0xFF:break; // Both GE NOP encodings have no execution effect.
-            case 1:state.vertex_address=state.relative(data);break;
-            case 2:state.index_address=state.relative(data);break;
-            case 4:
-                if(data&0xFFFFu)draw(state,pc,(data>>16u)&7u,data&0xFFFFu);
-                break;
-            case 5:case 6:case 7:case 9:
-                throw std::runtime_error("Unsupported GE curve/bounds instruction "+psprecomp::hex32(word));
-            case 8:list.pc=state.relative(data)&~3u;break;
-            case 10:
-                if(list.stack.size()>=list.stack_limit)throw std::runtime_error("GE CALL stack overflow");
-                list.stack.push_back({list.pc,state.offset});list.pc=state.relative(data)&~3u;break;
-            case 11:
-                if(list.stack.empty())throw std::runtime_error("GE RET without CALL");
-                list.pc=list.stack.back().pc;state.offset=list.stack.back().offset;list.stack.pop_back();break;
-            case 12:
-                if(!list.finished_command)throw std::runtime_error("GE END without FINISH requires signal semantics");
-                list.status=0;queue.pop_front();finish(list,list.finish_argument,list.pc);break;
-            case 14:throw std::runtime_error("Unsupported GE signal "+psprecomp::hex32(word));
-            case 15:list.finished_command=true;list.finish_argument=data&0xFFFFu;break;
-            case 0x10:break;
-            case 0x13:state.offset=data<<8u;break;
-            case 0x14:state.offset=pc;break;
-            case 0x2A:state.bone_index=data&127u;break;
-            case 0x2B:
-                if(state.bone_index<state.bones.size()){state.bones[state.bone_index]=GeState::float24(data);++state.bone_index;}
-                break;
-            case 0x3A:state.world_index=data&15u;break;
-            case 0x3B:matrix_data(state.world,state.world_index,data);break;
-            case 0x3C:state.view_index=data&15u;break;
-            case 0x3D:matrix_data(state.view,state.view_index,data);break;
-            case 0x3E:state.projection_index=data&15u;break;
-            case 0x3F:matrix_data(state.projection,state.projection_index,data);break;
-            case 0x40:state.texture_index=data&15u;break;
-            case 0x41:matrix_data(state.texture_matrix,state.texture_index,data);break;
-            case 0xC4:
-                if(data&0x3Fu){
-                    const auto bytes=(data&0x3Fu)*32u;
-                    const auto source=(state.registers[0xB0]&0x00FFFFF0u)|((state.registers[0xB1]<<8u)&0x0F000000u);
-                    if(!memory_.contains(source,bytes))throw std::runtime_error("GE CLUT source outside mapped memory");
-                    for(unsigned n=0;n<bytes;++n)state.clut[n]=memory_.aot_load8(source+n); // fast path; the slow one resolves every byte
-                    ++state.clut_loads;state.clut_loaded_bytes=bytes;
+            std::uint32_t pc=list.pc,stall=list.stall;
+            std::uint64_t commands=list.commands;
+            unsigned since_stall=list.commands_since_stall;
+            const auto sync_list=[&]() noexcept {
+                list.pc=pc;list.commands=commands;list.commands_since_stall=since_stall;
+            };
+            bool status_running=false;
+            for(;;){
+                if(pc==stall){list.status=3;since_stall=0;sync_list();return;}
+                // The loop guard spans host yields, so slicing cannot hide a loop.
+                if(since_stall++==65536u){sync_list();throw std::runtime_error("GE command budget exhausted without END/stall");}
+                if(!memory_.contains(pc,4)){sync_list();throw std::runtime_error("GE list PC outside mapped memory");}
+                const auto cur_pc=pc,word=memory_.aot_load32(cur_pc),op=word>>24u,data=word&0xFFFFFFu;
+                pc+=4u;++commands;state.registers[op]=word;
+                if(!status_running){list.status=2;status_running=true;}
+                bool list_ended=false;
+                switch(op) {
+                case 0:case 0xFF:break; // Both GE NOP encodings have no execution effect.
+                case 1:state.vertex_address=state.relative(data);break;
+                case 2:state.index_address=state.relative(data);break;
+                case 4:
+                    if(data&0xFFFFu){
+                        sync_list();
+                        draw(state,cur_pc,(data>>16u)&7u,data&0xFFFFu);
+                        stall=list.stall;
+                    }
+                    break;
+                case 5:case 6:case 7:case 9:
+                    sync_list();
+                    throw std::runtime_error("Unsupported GE curve/bounds instruction "+psprecomp::hex32(word));
+                case 8:pc=state.relative(data)&~3u;break;
+                case 10:
+                    if(list.stack.size()>=list.stack_limit){sync_list();throw std::runtime_error("GE CALL stack overflow");}
+                    list.stack.push_back({pc,state.offset});pc=state.relative(data)&~3u;break;
+                case 11:
+                    if(list.stack.empty()){sync_list();throw std::runtime_error("GE RET without CALL");}
+                    pc=list.stack.back().pc;state.offset=list.stack.back().offset;list.stack.pop_back();break;
+                case 12:
+                    if(!list.finished_command){sync_list();throw std::runtime_error("GE END without FINISH requires signal semantics");}
+                    list.status=0;sync_list();queue.pop_front();finish(list,list.finish_argument,pc);list_ended=true;break;
+                case 14:sync_list();throw std::runtime_error("Unsupported GE signal "+psprecomp::hex32(word));
+                case 15:list.finished_command=true;list.finish_argument=data&0xFFFFu;break;
+                case 0x10:break;
+                case 0x13:state.offset=data<<8u;break;
+                case 0x14:state.offset=cur_pc;break;
+                case 0x2A:state.bone_index=data&127u;break;
+                case 0x2B:
+                    if(state.bone_index<state.bones.size()){state.bones[state.bone_index]=GeState::float24(data);++state.bone_index;}
+                    break;
+                case 0x3A:state.world_index=data&15u;break;
+                case 0x3B:matrix_data(state.world,state.world_index,data);break;
+                case 0x3C:state.view_index=data&15u;break;
+                case 0x3D:matrix_data(state.view,state.view_index,data);break;
+                case 0x3E:state.projection_index=data&15u;break;
+                case 0x3F:matrix_data(state.projection,state.projection_index,data);break;
+                case 0x40:state.texture_index=data&15u;break;
+                case 0x41:matrix_data(state.texture_matrix,state.texture_index,data);break;
+                case 0xC4:
+                    if(data&0x3Fu){
+                        const auto bytes=(data&0x3Fu)*32u;
+                        const auto source=(state.registers[0xB0]&0x00FFFFF0u)|((state.registers[0xB1]<<8u)&0x0F000000u);
+                        if(!memory_.contains(source,bytes)){sync_list();throw std::runtime_error("GE CLUT source outside mapped memory");}
+                        if(const auto* raw=memory_.raw_pointer(source,bytes)){
+                            std::memcpy(state.clut.data(),raw,bytes);
+                        }else{
+                            memory_.copy_out(source,std::span<std::uint8_t>(state.clut.data(),bytes));
+                        }
+                        ++state.clut_loads;state.clut_loaded_bytes=bytes;
+                    }
+                    break;
+                case 0xEA:sync_list();throw std::runtime_error("GE framebuffer transfer requires renderer");
+                default:
+                    if(!state_register(op)){sync_list();throw std::runtime_error("Unknown GE command "+psprecomp::hex32(word)+" pc="+psprecomp::hex32(cur_pc));}
+                    break;
                 }
-                break;
-            case 0xEA:throw std::runtime_error("GE framebuffer transfer requires renderer");
-            default:
-                if(!state_register(op))throw std::runtime_error("Unknown GE command "+psprecomp::hex32(word)+" pc="+psprecomp::hex32(pc));
-                break;
+                ++quantum_commands;
+                if(yield && (op==4 || (quantum_commands&127u)==0)){
+                    if(!list_ended)sync_list();
+                    if(yield())return;
+                }
+                if(list_ended)break;
             }
-            ++quantum_commands;
-            if(yield && (op==4 || quantum_commands%128u==0) && yield())return;
         }
     }
 private:

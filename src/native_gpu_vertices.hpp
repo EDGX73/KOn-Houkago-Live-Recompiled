@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -227,9 +228,31 @@ struct InternalVertex {
 };
 
 struct Polygon {
-    std::array<InternalVertex, 8> v{};
+    std::array<InternalVertex, 8> v;
     unsigned n = 0;
 };
+
+inline bool is_finite_d(double value) noexcept {
+    return (value - value) == 0.0;
+}
+
+inline bool is_finite_f(float value) noexcept {
+    return (std::bit_cast<std::uint32_t>(value) & 0x7F800000u) != 0x7F800000u;
+}
+
+// Comprueba si (value * weight) / weight devuelve exactamente los mismos bits
+// IEEE-754 que value, con weight = pv / 4096 (1 <= pv <= 4096).
+// Cuando pv es potencia de dos, basta evitar subnormales en el producto
+// (exponente sesgado >= 13, o ±0). En el resto, si los 12 bits bajos de la
+// mantisa de value son 0, la mantisa tiene <= 41 bits y M * pv < 2^53 es
+// exacto en doble precisión.
+inline bool roundtrip_weight_exact(double value, bool pow2_weight) noexcept {
+    const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
+    const bool in_range =
+        ((bits & 0x7FF0000000000000ull) >= (13ull << 52)) ||
+        ((bits & 0x7FFFFFFFFFFFFFFFull) == 0u);
+    return in_range && (pow2_weight || (bits & 0xFFFull) == 0u);
+}
 
 inline InternalVertex lerp_vertex(const InternalVertex& a, const InternalVertex& b,
                                   double t) noexcept {
@@ -247,20 +270,22 @@ inline InternalVertex lerp_vertex(const InternalVertex& a, const InternalVertex&
     return out;
 }
 
-inline Polygon clip_plane(const Polygon& in, int axis, double bound,
-                          bool keepGreater) noexcept {
-    Polygon out;
-    if (in.n == 0) return out;
+inline void clip_plane(const Polygon& in, Polygon& out, int axis, double bound,
+                       bool keepGreater) noexcept {
+    out.n = 0;
+    if (in.n == 0) return;
+    unsigned prev_idx = in.n - 1u;
     for (unsigned i = 0; i < in.n; ++i) {
         const InternalVertex& cur = in.v[i];
-        const InternalVertex& prev = in.v[(i + in.n - 1u) % in.n];
+        const InternalVertex& prev = in.v[prev_idx];
+        prev_idx = i;
         const double cc = axis == 0 ? cur.x : cur.y;
         const double pc = axis == 0 ? prev.x : prev.y;
         const bool curInside = keepGreater ? cc >= bound : cc <= bound;
         const bool prevInside = keepGreater ? pc >= bound : pc <= bound;
         if (curInside != prevInside) {
             const double denom = cc - pc;
-            if (denom != 0.0 && std::isfinite(denom)) {
+            if (denom != 0.0 && is_finite_d(denom)) {
                 double t = (bound - pc) / denom;
                 t = std::clamp(t, 0.0, 1.0);
                 InternalVertex cut = lerp_vertex(prev, cur, t);
@@ -270,11 +295,10 @@ inline Polygon clip_plane(const Polygon& in, int axis, double bound,
         }
         if (curInside && out.n < out.v.size()) out.v[out.n++] = cur;
     }
-    return out;
 }
 
 inline float finite_float(double value) noexcept {
-    return std::isfinite(value) ? static_cast<float>(value) : 0.0f;
+    return is_finite_d(value) ? static_cast<float>(value) : 0.0f;
 }
 
 // División exacta por una dimensión de textura potencia de dos: multiplicar
@@ -294,13 +318,13 @@ inline EmitResult emit_triangle(const InternalVertex& va, const InternalVertex& 
                                 std::size_t capacity) noexcept {
     const double area2 = (vb.x - va.x) * (vc.y - va.y) -
                          (vb.y - va.y) * (vc.x - va.x);
-    if (!(area2 > 0.0) || !std::isfinite(area2)) return {true, false};
+    if (!(area2 > 0.0) || !is_finite_d(area2)) return {true, false};
     if (capacity - count < 3u) return {false, false};
     const InternalVertex* src[3] = {&va, &vb, &vc};
     for (const InternalVertex* s : src) {
-        if (!std::isfinite(s->x) || !std::isfinite(s->y) ||
-            !std::isfinite(s->z) || !std::isfinite(s->w) ||
-            !std::isfinite(s->up) || !std::isfinite(s->vp) ||
+        if (!is_finite_d(s->x) || !is_finite_d(s->y) ||
+            !is_finite_d(s->z) || !is_finite_d(s->w) ||
+            !is_finite_d(s->up) || !is_finite_d(s->vp) ||
             !(s->w > 0.0)) {
             return {false, false};
         }
@@ -325,11 +349,11 @@ inline EmitResult emit_triangle(const InternalVertex& va, const InternalVertex& 
         vtx.b = finite_float(s->b);
         vtx.a = finite_float(s->a);
         vtx.z = finite_float(s->z);
-        if (!std::isfinite(vtx.x) || !std::isfinite(vtx.y) ||
-            !std::isfinite(vtx.u) || !std::isfinite(vtx.v) ||
-            !std::isfinite(vtx.z) || !std::isfinite(vtx.w) ||
-            !std::isfinite(vtx.r) || !std::isfinite(vtx.g) ||
-            !std::isfinite(vtx.b) || !std::isfinite(vtx.a)) {
+        if (!is_finite_f(vtx.x) || !is_finite_f(vtx.y) ||
+            !is_finite_f(vtx.u) || !is_finite_f(vtx.v) ||
+            !is_finite_f(vtx.z) || !is_finite_f(vtx.w) ||
+            !is_finite_f(vtx.r) || !is_finite_f(vtx.g) ||
+            !is_finite_f(vtx.b) || !is_finite_f(vtx.a)) {
             return {false, false};
         }
         tmp[i] = vtx;
@@ -343,7 +367,11 @@ inline EmitResult emit_triangle(const InternalVertex& va, const InternalVertex& 
 }
 
 // MODE 0: sin textura; MODE 1: textura afín; MODE 2: textura perspectiva.
+#if defined(__ANDROID__) && defined(__aarch64__)
+template <int MODE, bool Prevalidated = false>
+#else
 template <int MODE>
+#endif
 std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
                            const std::array<std::uint32_t, 32>& p,
                            NativeGpuVertex* dst, std::size_t capacity) noexcept {
@@ -365,6 +393,60 @@ std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
         const NativeGpuRasterTriangle& job = *it;
         const std::uint32_t b0 = job.state[0], b1 = job.state[1];
         const std::uint32_t b2 = job.state[2], b3 = job.state[3];
+#if defined(__ANDROID__) && defined(__aarch64__)
+        const std::int32_t* xy = job.xy.data();
+        const double* const attr = job.attributes.data();
+        std::uint32_t jobFlags;
+        if constexpr (!Prevalidated) {
+            if (b0 < left || b1 < top || b2 > right || b3 > bottom ||
+                b0 >= b2 || b1 >= b3) {
+                return -1;
+            }
+
+            for (unsigned i = 0; i < 6; ++i) {
+                if (static_cast<std::uint32_t>(xy[i]) + 1048576u > 2097152u) return -1;
+            }
+
+            bool attrs_ok = true;
+            for (unsigned v = 0; v < 3; ++v) {
+                const double* const q = attr + v * 8u;
+                const bool col =
+                    (q[0] >= 0.0) & (q[0] <= 255.0) &
+                    (q[1] >= 0.0) & (q[1] <= 255.0) &
+                    (q[2] >= 0.0) & (q[2] <= 255.0) &
+                    (q[3] >= 0.0) & (q[3] <= 255.0);
+                const bool dep = (q[7] >= 0.0) & (q[7] <= 65535.0);
+                bool uvq;
+                if constexpr (MODE != 0) {
+                    uvq = (std::fabs(q[4]) <= 1000000.0) &
+                          (std::fabs(q[5]) <= 1000000.0) &
+                          is_finite_d(q[6]);
+                } else {
+                    uvq = is_finite_d(q[4]) && is_finite_d(q[5]) &&
+                          is_finite_d(q[6]);
+                }
+                attrs_ok &= col & dep & uvq;
+            }
+            if (!attrs_ok) return -1;
+
+            const std::int64_t area =
+                std::int64_t(xy[2] - xy[0]) * std::int64_t(xy[5] - xy[1]) -
+                std::int64_t(xy[3] - xy[1]) * std::int64_t(xy[4] - xy[0]);
+            if (area <= 0) return -1;
+
+            const std::uint32_t edges =
+                ((xy[3] < xy[1] || (xy[3] == xy[1] && xy[2] > xy[0])) ? 8u : 0u) |
+                ((xy[5] < xy[3] || (xy[5] == xy[3] && xy[4] > xy[2])) ? 16u : 0u) |
+                ((xy[1] < xy[5] || (xy[1] == xy[5] && xy[0] > xy[4])) ? 32u : 0u);
+            jobFlags = job.state[4];
+            if ((jobFlags & 56u) != edges || (jobFlags & ~63u) != 0u) return -1;
+            if constexpr (MODE != 0) {
+                if ((jobFlags & 1u) == 0u) return -1;
+            }
+        } else {
+            jobFlags = job.state[4];
+        }
+#else
         if (b0 < left || b1 < top || b2 > right || b3 > bottom ||
             b0 >= b2 || b1 >= b3) {
             return -1;
@@ -389,10 +471,10 @@ std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
             if constexpr (MODE != 0) {
                 uvq = (std::fabs(q[4]) <= 1000000.0) &
                       (std::fabs(q[5]) <= 1000000.0) &
-                      std::isfinite(q[6]);
+                      is_finite_d(q[6]);
             } else {
-                uvq = std::isfinite(q[4]) & std::isfinite(q[5]) &
-                      std::isfinite(q[6]);
+                uvq = is_finite_d(q[4]) && is_finite_d(q[5]) &&
+                      is_finite_d(q[6]);
             }
             attrs_ok &= col & dep & uvq;
         }
@@ -412,6 +494,7 @@ std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
         if constexpr (MODE != 0) {
             if ((jobFlags & 1u) == 0u) return -1;
         }
+#endif
 
         const bool flatColor = (jobFlags & 2u) != 0u;
         const bool flatDepth = (jobFlags & 4u) != 0u;
@@ -455,22 +538,31 @@ std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
                     o.v = static_cast<float>(div_tex(q[5], thd, invTh));
                     o.w = 1.0f;
                 } else {
-                    double weight;
-                    if (qmax > 0.0) {
-                        std::int64_t pv = static_cast<std::int64_t>(
-                            std::abs(q[6]) / qmax * 4096.0 + 0.5);
-                        pv = std::clamp<std::int64_t>(pv, 1, 4096);
-                        weight = static_cast<double>(pv) / 4096.0;
-                    } else {
-                        weight = 1.0;
-                    }
                     const double un = div_tex(q[4], twd, invTw);
                     const double vn = div_tex(q[5], thd, invTh);
-                    const double up = un * weight;
-                    const double vp = vn * weight;
-                    o.u = static_cast<float>(up / weight);
-                    o.v = static_cast<float>(vp / weight);
-                    o.w = static_cast<float>(weight);
+                    const double aq = std::abs(q[6]);
+                    // El vértice de mayor Q (todos, si Q es constante) tiene
+                    // peso 1 exacto: x/x == 1, y multiplicar y dividir por 1
+                    // no cambia ningún bit.
+                    if (aq == qmax) {
+                        o.u = static_cast<float>(un);
+                        o.v = static_cast<float>(vn);
+                        o.w = 1.0f;
+                    } else {
+                        std::int64_t pv = static_cast<std::int64_t>(
+                            aq / qmax * 4096.0 + 0.5);
+                        pv = std::clamp<std::int64_t>(pv, 1, 4096);
+                        const double weight = static_cast<double>(pv) * (1.0 / 4096.0);
+                        // 1..4096: scalar power-of-two test (avoids LLVM's
+                        // NEON popcount lowering of (pv & (pv - 1)) == 0).
+                        const int msb = 63 - std::countl_zero(static_cast<std::uint64_t>(pv));
+                        const bool pow2 = pv == (std::int64_t(1) << msb);
+                        o.u = static_cast<float>(
+                            roundtrip_weight_exact(un, pow2) ? un : (un * weight) / weight);
+                        o.v = static_cast<float>(
+                            roundtrip_weight_exact(vn, pow2) ? vn : (vn * weight) / weight);
+                        o.w = static_cast<float>(weight);
+                    }
                 }
                 if (flatColor) {
                     o.r = fr; o.g = fg; o.b = fb; o.a = fa;
@@ -501,7 +593,7 @@ std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
                         std::abs(attr[v * 8u + 6u]) / qmax * 4096.0 + 0.5);
                     pv = std::clamp<std::int64_t>(pv, 1, 4096);
                 }
-                weight[v] = static_cast<double>(pv) / 4096.0;
+                weight[v] = static_cast<double>(pv) * (1.0 / 4096.0);
                 const double un = div_tex(attr[v * 8u + 4u], twd, invTw);
                 const double vn = div_tex(attr[v * 8u + 5u], thd, invTh);
                 up[v] = un * weight[v];
@@ -540,19 +632,22 @@ std::ptrdiff_t append_impl(std::span<const kon::NativeGpuRasterTriangle> jobs,
             d.w = weight[v];
         }
 
-        Polygon poly;
-        poly.n = 3;
-        poly.v[0] = tri[0];
-        poly.v[1] = tri[1];
-        poly.v[2] = tri[2];
-        poly = clip_plane(poly, 0, static_cast<double>(b0), true);
-        if (poly.n) poly = clip_plane(poly, 0, static_cast<double>(b2), false);
-        if (poly.n) poly = clip_plane(poly, 1, static_cast<double>(b1), true);
-        if (poly.n) poly = clip_plane(poly, 1, static_cast<double>(b3), false);
-        if (poly.n < 3) continue;
+        Polygon poly_a, poly_b;
+        poly_a.n = 3;
+        poly_a.v[0] = tri[0];
+        poly_a.v[1] = tri[1];
+        poly_a.v[2] = tri[2];
+        Polygon* cur = &poly_a;
+        Polygon* next = &poly_b;
+        clip_plane(*cur, *next, 0, static_cast<double>(b0), true);
+        std::swap(cur, next);
+        if (cur->n) { clip_plane(*cur, *next, 0, static_cast<double>(b2), false); std::swap(cur, next); }
+        if (cur->n) { clip_plane(*cur, *next, 1, static_cast<double>(b1), true); std::swap(cur, next); }
+        if (cur->n) { clip_plane(*cur, *next, 1, static_cast<double>(b3), false); std::swap(cur, next); }
+        if (cur->n < 3) continue;
 
-        for (unsigned i = 1; i + 1u < poly.n; ++i) {
-            const EmitResult r = emit_triangle(poly.v[0], poly.v[i], poly.v[i + 1u],
+        for (unsigned i = 1; i + 1u < cur->n; ++i) {
+            const EmitResult r = emit_triangle(cur->v[0], cur->v[i], cur->v[i + 1u],
                                                MODE != 0, dst, count, capacity);
             if (!r.ok) return -1;
         }
@@ -566,6 +661,38 @@ inline NativeGpuFallback adapt_state(const std::array<std::uint32_t, 32>& p,
                                      NativeGpuDrawState& out) {
     return fastgeo_detail::validate_state(p, out);
 }
+
+// Igual que append_vertices, sin repetir la validación de p. Precondición:
+// adapt_state(p, s) devolvió None con estos mismos p y s.
+inline std::ptrdiff_t append_validated_vertices(
+    std::span<const kon::NativeGpuRasterTriangle> jobs,
+    const std::array<std::uint32_t, 32>& p,
+    const NativeGpuDrawState& s,
+    NativeGpuVertex* dst,
+    std::size_t capacity) {
+    if (!s.tex) return fastgeo_detail::append_impl<0>(jobs, p, dst, capacity);
+    if (s.persp) return fastgeo_detail::append_impl<2>(jobs, p, dst, capacity);
+    return fastgeo_detail::append_impl<1>(jobs, p, dst, capacity);
+}
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+// Android ARM64 overload: jobs_prevalidated is set only by build_flat_jobs
+// after proving every invariant checked by append_impl<2>.
+inline std::ptrdiff_t append_validated_vertices(
+    std::span<const kon::NativeGpuRasterTriangle> jobs,
+    const std::array<std::uint32_t, 32>& p,
+    const NativeGpuDrawState& s,
+    NativeGpuVertex* dst,
+    std::size_t capacity,
+    bool jobs_prevalidated) {
+    if (!s.tex) return fastgeo_detail::append_impl<0>(jobs, p, dst, capacity);
+    if (s.persp) {
+        if (jobs_prevalidated) return fastgeo_detail::append_impl<2, true>(jobs, p, dst, capacity);
+        return fastgeo_detail::append_impl<2>(jobs, p, dst, capacity);
+    }
+    return fastgeo_detail::append_impl<1>(jobs, p, dst, capacity);
+}
+#endif
 
 // Escribe directamente en dst (solo escritura secuencial, nunca lee dst).
 // Devuelve el número de vértices escritos, o -1 si el estado/algún job no es
@@ -582,14 +709,7 @@ inline std::ptrdiff_t append_vertices(
     }
     // s es el resultado de adapt_state(p, s); checked coincide con él.
     (void)s;
-    const bool textured = checked.tex;
-    if (!textured) {
-        return fastgeo_detail::append_impl<0>(jobs, p, dst, capacity);
-    }
-    if (checked.persp) {
-        return fastgeo_detail::append_impl<2>(jobs, p, dst, capacity);
-    }
-    return fastgeo_detail::append_impl<1>(jobs, p, dst, capacity);
+    return append_validated_vertices(jobs, p, checked, dst, capacity);
 }
 
 } // namespace kon

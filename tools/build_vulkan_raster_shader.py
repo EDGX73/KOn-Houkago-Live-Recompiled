@@ -18,7 +18,7 @@ def spirv(name,defines=()):
     subprocess.run([str(compiler),'-V','--target-env','vulkan1.0','-Os',*('-D'+d for d in defines),'-o',str(out),str(graphics/name)],check=True)
     raw=out.read_bytes();return struct.unpack('<'+'I'*(len(raw)//4),raw)
 modules={'ge_vert':spirv('ge.vert'),'ge_flat':spirv('ge.frag'),'ge_texture':spirv('ge.frag',['TEX']),'ge_perspective':spirv('ge.frag',['TEX','PERSP']),
-         'init_vert':spirv('init.vert'),'init_frag':spirv('init.frag'),'resolve':spirv('resolve.comp'),'scanout':spirv('scanout.comp'),'present_frag':spirv('present.frag')}
+         'init_vert':spirv('init.vert'),'init_frag':spirv('init.frag'),'resolve':spirv('resolve.comp'),'scanout':spirv('scanout.comp'),'present_frag':spirv('present.frag'),'present565_frag':spirv('present565.frag'),'present565_win_frag':spirv('present565_win.frag')}
 (args.output_dir/'native_gpu_graphics_shader.hpp').write_text('#pragma once\n#include <cstdint>\nnamespace kon {\n'
     +''.join('inline constexpr std::uint32_t graphics_'+name+'[]={'+','.join(hex(w)+'u' for w in code)+'};\n' for name,code in modules.items())+'}\n',encoding='utf-8')
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()

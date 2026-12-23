@@ -54,6 +54,8 @@ std::mutex surface_mutex;
 ANativeWindow* window=nullptr;
 unsigned window_w=0,window_h=0;
 std::unique_ptr<AndroidVulkanPresenter> gpu_presenter; // under surface_mutex; null: frames are copied by the CPU
+NativeGpuRaster* image_source=nullptr; // under surface_mutex: draws images gpu_presenter shows directly; null: only samples are asked for
+void ask_for_samples(){if(image_source)image_source->set_direct_present(false);image_source=nullptr;}
 std::atomic<unsigned> target_fps_{60};
 std::atomic<bool> first_present_logged{false};
 std::atomic<bool> focused_{true},closed_{false},surface_ready_{false};
@@ -109,7 +111,9 @@ void paint_surface(unsigned width,unsigned height,ScanoutCompose fill){
             static const unsigned fail=[]{const char* v=std::getenv("KON_TEST_PRESENT_FAIL");return v?unsigned(std::strtoul(v,nullptr,10)):0u;}();static unsigned tried=0;
             if(fail && ++tried==fail)throw std::runtime_error("forced by the test");
 #endif
-            if(gpu_presenter->present(window,width,height,fill)){
+            const bool shown=gpu_presenter->present(window,width,height,fill);
+            if(!gpu_presenter->shows_images())ask_for_samples();
+            if(shown){
                 drawn_by_gpu=true;
                 vsync_sampler.posted();
                 if(!first_present_logged.exchange(true)){
@@ -120,9 +124,15 @@ void paint_surface(unsigned width,unsigned height,ScanoutCompose fill){
             }
             return;
         }catch(const std::exception& error){
-            KON_LOG("GPU presentation off: %s",error.what());gpu_presenter.reset();drawn_by_gpu=false;window_w=window_h=0;
+            KON_LOG("GPU presentation off: %s",error.what());ask_for_samples();gpu_presenter.reset();drawn_by_gpu=false;window_w=window_h=0;
             kon::session_log().write(std::string("warning presenter gpu_off reason=")+error.what());
         }
+    }
+    {
+        // The GPU presenter just stopped: the few frames already on their way
+        // exist only as its images. The window keeps the last one meanwhile.
+        ScanoutDirect frame;ScanoutTarget ask{nullptr,width,true};ask.direct=&frame;fill(ask);
+        if(frame.image && !frame.samples)return;
     }
     if(width!=window_w || height!=window_h){
         if(ANativeWindow_setBuffersGeometry(window,static_cast<int32_t>(width),static_cast<int32_t>(height),WINDOW_FORMAT_RGBA_8888)!=0){
@@ -183,6 +193,7 @@ void ensure_presenter_started(){
                         enlarge_scanout_2x(work_pixels.data(),w,h,target.pixels,target.stride);
                     });
                 }else paint_surface(w,h,[&](ScanoutTarget target){
+                    if(!target.pixels)return;
                     for(unsigned y=0;y<h;++y)target.copy_row(target.pixels+std::size_t(y)*target.stride,
                                                             work_pixels.data()+std::size_t(y)*w,w);
                 });
@@ -249,9 +260,13 @@ void set_target_fps(unsigned fps){
 
 void set_gpu(const NativeVulkanShare& share){
     std::lock_guard lock(surface_mutex);
-    gpu_presenter.reset();
+    ask_for_samples();gpu_presenter.reset();
     if(!share)return;
-    try{gpu_presenter=std::make_unique<AndroidVulkanPresenter>(share);}catch(const std::exception& error){KON_LOG("GPU presentation unavailable: %s",error.what());kon::session_log().write(std::string("warning presenter gpu_unavailable reason=")+error.what());}
+    try{
+        gpu_presenter=std::make_unique<AndroidVulkanPresenter>(share);
+        // The rasterizer refuses with KON_LEGACY_SCANOUT=1 or KON_PRESENT_CAPTURE_DIR.
+        if((image_source=share.raster))image_source->set_direct_present(true);
+    }catch(const std::exception& error){KON_LOG("GPU presentation unavailable: %s",error.what());kon::session_log().write(std::string("warning presenter gpu_unavailable reason=")+error.what());}
 }
 
 void present_async_swap(std::vector<std::uint32_t>& pixels,unsigned width,unsigned height){
@@ -282,7 +297,7 @@ void stop_presenter(){
     if(t.joinable())t.join();
     vsync_sampler.stop();
     std::lock_guard lock(surface_mutex);
-    gpu_presenter.reset(); // before the rasterizer's device goes away
+    ask_for_samples();gpu_presenter.reset(); // before the rasterizer's device goes away
 }
 
 void clear_surface(){

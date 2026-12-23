@@ -90,6 +90,114 @@ void check_video_requests(){
     kon::request_video({120,3,-1,-1});kon::request_video({0,0,1,-1});kon::request_video({0,0,-1,0});
     check(kon::take_video_request(out) && out.fps==120 && out.scale==3 && out.fullscreen==1 && out.show_fps==0,"Multiple pending video requests did not merge");
 }
+void check_clear_only_batch_merge(psprecomp::GuestMemory& memory){
+    struct ClearMergeBackend final:kon::NativeGpuRaster {
+        bool batch_open=false,batch_recording=false;
+        unsigned batch_depths=0,submits=0,calls_in_open_batch=0;
+        std::array<std::uint32_t,32> batch_parameters{};
+        std::vector<unsigned> calls_per_submit;
+        unsigned internal_scale()const override{return 4u;}
+        void begin_batch()override{
+            check(!batch_open,"Nested batch open");
+            batch_open=true;batch_recording=false;batch_depths=0;calls_in_open_batch=0;
+        }
+        void submit_batch()override{
+            if(calls_in_open_batch){++submits;calls_per_submit.push_back(calls_in_open_batch);}
+            batch_open=false;batch_recording=false;batch_depths=0;calls_in_open_batch=0;
+        }
+        kon::NativeGpuRasterBatch end_batch()override{submit_batch();return collect_batch();}
+        kon::NativeGpuRasterStats raster(std::span<std::uint32_t>,std::span<std::uint32_t> depths,
+            std::span<const std::uint32_t>,std::span<const kon::NativeGpuRasterTriangle>,
+            const std::array<std::uint32_t,32>& input)override{
+            (void)take_clear_hint();
+            check(batch_open,"Raster recorded without open batch");
+            if(batch_recording){
+                if(batch_depths==0 && !depths.empty()){batch_parameters[8]=input[8];batch_parameters[29]=input[29];}
+                for(unsigned tag:{7u,8u,9u,28u,29u}){
+                    if((tag==8u || tag==29u) && batch_depths==0 && depths.empty())continue;
+                    check(batch_parameters[tag]==input[tag],"Merged batch changed framebuffer identity");
+                }
+            }else{
+                batch_recording=true;batch_parameters=input;
+            }
+            batch_depths=std::max(batch_depths,unsigned(depths.size()));
+            ++calls_in_open_batch;
+            return {0,0,0,0,true};
+        }
+    } backend;
+    kon::NativeRenderer renderer(memory,1);
+    renderer.set_gpu_raster(&backend);
+    constexpr std::uint32_t vertices=0x08860000u,frame=0x04000000u,depth=0x04100000u;
+    const auto make_clear=[&](unsigned clear_reg,unsigned zstride,std::uint32_t zbuf){
+        kon::GeState st;st.vertex_address=vertices;
+        st.registers[0x12]=0x80011Cu;st.registers[0xD3]=clear_reg;
+        st.registers[0x9C]=frame&0x1FFFF0u;st.registers[0x9D]=512u;
+        st.registers[0x9E]=zbuf&0x1FFFF0u;st.registers[0x9F]=zstride;
+        st.registers[0xD2]=0u;st.registers[0xD4]=0u;st.registers[0xD5]=(271u<<10u)|479u;
+        memory.store32(vertices,0u);memory.store16(vertices+4u,0u);memory.store16(vertices+6u,0u);memory.store16(vertices+8u,0u);
+        memory.store32(vertices+12u,0xFF000000u);memory.store16(vertices+16u,480u);memory.store16(vertices+18u,272u);memory.store16(vertices+20u,0xFFFFu);
+        return st;
+    };
+    const auto make_draw=[&](bool depth_test,unsigned zstride,std::uint32_t zbuf){
+        kon::GeState st;st.vertex_address=vertices;
+        st.registers[0x12]=0x80011Cu;st.registers[0xD3]=0u;
+        st.registers[0x9C]=frame&0x1FFFF0u;st.registers[0x9D]=512u;
+        st.registers[0x9E]=zbuf&0x1FFFF0u;st.registers[0x9F]=zstride;
+        st.registers[0xD2]=0u;st.registers[0x15]=st.registers[0xD4]=0u;st.registers[0x16]=st.registers[0xD5]=(271u<<10u)|479u;
+        if(depth_test){st.registers[0x23]=1u;st.registers[0xDE]=4u;}
+        const unsigned xy[3][2]={{0,0},{16,0},{0,16}};
+        for(unsigned n=0;n<3;++n){
+            const auto at=vertices+n*12u;
+            memory.store32(at,0xFFFFFFFFu);memory.store16(at+4u,xy[n][0]);memory.store16(at+6u,xy[n][1]);memory.store16(at+8u,100u);
+        }
+        return st;
+    };
+    // (a1) Full color+depth clear stays open across submit_gpu_batch(false) and
+    // merges with the next draw on the same framebuffer into a single submit.
+    renderer.begin_gpu_batch();
+    {auto clear=make_clear(0x701u,512u,depth);check(renderer.draw(clear,6,2),"Clear+depth batch start failed");}
+    check(renderer.batch_clear_primitives==1u,"Full clear did not enter the open GPU batch");
+    renderer.submit_gpu_batch(false);
+    check(backend.submits==0u && backend.batch_open && backend.calls_in_open_batch==1u,"Clear-only batch was submitted early without force");
+    {auto tri=make_draw(true,512u,depth);check(renderer.draw(tri,3,3),"Draw after clear failed");}
+    renderer.submit_gpu_batch(false);
+    check(backend.submits==1u && backend.calls_per_submit.size()==1u && backend.calls_per_submit[0]==2u,"Clear and scene draw did not merge into one submit");
+    renderer.end_gpu_batch();
+    check(backend.submits==1u,"end_gpu_batch emitted an unexpected extra submit");
+    // (a2) Color-only clear adopts (zstride, depth) from the first depth draw.
+    renderer.begin_gpu_batch();
+    {auto clear=make_clear(0x301u,0u,frame);check(renderer.draw(clear,6,2),"Color-only clear batch start failed");}
+    renderer.submit_gpu_batch(false);
+    check(backend.submits==1u && backend.batch_open && backend.calls_in_open_batch==1u,"Color-only clear batch was submitted early");
+    {auto tri=make_draw(true,512u,depth);check(renderer.draw(tri,3,3),"Depth draw after color-only clear failed");}
+    renderer.submit_gpu_batch(false);
+    check(backend.submits==2u && backend.calls_per_submit[1]==2u,"Color-only clear did not merge with depth draw");
+    renderer.end_gpu_batch();
+    check(backend.submits==2u,"end_gpu_batch emitted an unexpected extra submit after color-only merge");
+    // (a3) Color-only clear followed by a non-depth draw and then a depth draw
+    // with a different (zstride, depth) stays in one submit.
+    renderer.begin_gpu_batch();
+    {auto clear=make_clear(0x301u,0u,frame);check(renderer.draw(clear,6,2),"Color-only clear (2D+3D) failed");}
+    renderer.submit_gpu_batch(false);
+    {auto tri2d=make_draw(false,512u,depth);check(renderer.draw(tri2d,3,3),"2D draw after color-only clear failed");}
+    {auto tri3d=make_draw(true,512u,depth);check(renderer.draw(tri3d,3,3),"3D draw after 2D draw failed");}
+    renderer.submit_gpu_batch(false);
+    check(backend.submits==3u && backend.calls_per_submit[2]==3u,"Color-only clear + 2D + 3D did not merge into one submit");
+    renderer.end_gpu_batch();
+    check(backend.submits==3u,"end_gpu_batch emitted an unexpected extra submit after 2D+3D merge");
+    // (b1) Forced submit_gpu_batch(true) submits a clear-only batch.
+    renderer.begin_gpu_batch();
+    {auto clear=make_clear(0x701u,512u,depth);check(renderer.draw(clear,6,2),"Clear-only forced submit failed");}
+    renderer.submit_gpu_batch(true);
+    check(backend.submits==4u && backend.calls_per_submit[3]==1u,"submit_gpu_batch(true) did not submit clear-only batch");
+    renderer.end_gpu_batch();
+    check(backend.submits==4u,"end_gpu_batch duplicated forced clear submit");
+    // (b2) end_gpu_batch() submits a clear-only batch.
+    renderer.begin_gpu_batch();
+    {auto clear=make_clear(0x701u,512u,depth);check(renderer.draw(clear,6,2),"Clear-only end_gpu_batch failed");}
+    renderer.end_gpu_batch();
+    check(backend.submits==5u && backend.calls_per_submit[4]==1u,"end_gpu_batch() did not submit clear-only batch");
+}
 }
 int main(){try{
     // Independent endpoint/channel expectations for the captured song blend.
@@ -251,6 +359,7 @@ int main(){try{
               layout.raster_words*4u==(mobile?162u:226u)*mib,"Unexpected storage budget");
     }
     check(chunk_offset_aligned(1,256) && chunk_offset_aligned(2,4096) && !chunk_offset_aligned(1,268435456),"Chunk offsets do not respect minStorageBufferOffsetAlignment");
+    check_clear_only_batch_merge(mem);
     check_video_requests();
     check_reused_draws(mem);
     check_pool_budget(mem);

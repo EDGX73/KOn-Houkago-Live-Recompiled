@@ -21,10 +21,12 @@ struct AndroidVulkanPresenter::Impl {
     struct Slot {
         VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer command=nullptr;VkFence fence=VK_NULL_HANDLE;VkSemaphore acquired=VK_NULL_HANDLE;bool busy=false;
         VkDescriptorSet set=VK_NULL_HANDLE;VkBuffer staging=VK_NULL_HANDLE;VkDeviceMemory backing=VK_NULL_HANDLE;void* mapped=nullptr;VkDeviceSize bytes=0;
-        ScanoutCompose held;
+        VkDescriptorSet image_set=VK_NULL_HANDLE;ScanoutCompose held;
     };
     std::array<Slot,2> slots;unsigned next=0;
     VkDescriptorSetLayout set_layout=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkDescriptorPool descriptors=VK_NULL_HANDLE;VkRenderPass pass=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
+    // The same for a frame that is an image of the rasterizer (present565.frag).
+    VkDescriptorSetLayout image_set_layout=VK_NULL_HANDLE;VkPipelineLayout image_layout=VK_NULL_HANDLE;VkPipeline image_pipeline=VK_NULL_HANDLE;VkSampler sampler=VK_NULL_HANDLE;bool images_usable=true;
 #define KON_PRESENT_FUNCTIONS(X) \
     X(vkCreateAndroidSurfaceKHR)X(vkDestroySurfaceKHR)X(vkGetPhysicalDeviceSurfaceSupportKHR)X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)X(vkGetPhysicalDeviceSurfaceFormatsKHR)\
     X(vkGetPhysicalDeviceMemoryProperties)X(vkCreateSwapchainKHR)X(vkDestroySwapchainKHR)X(vkGetSwapchainImagesKHR)X(vkAcquireNextImageKHR)X(vkQueuePresentKHR)X(vkQueueSubmit)X(vkQueueWaitIdle)\
@@ -33,7 +35,7 @@ struct AndroidVulkanPresenter::Impl {
     X(vkBeginCommandBuffer)X(vkEndCommandBuffer)X(vkCmdPipelineBarrier)X(vkCmdBeginRenderPass)X(vkCmdEndRenderPass)X(vkCmdBindPipeline)X(vkCmdBindDescriptorSets)X(vkCmdPushConstants)\
     X(vkCmdSetViewport)X(vkCmdSetScissor)X(vkCmdDraw)X(vkCreateBuffer)X(vkDestroyBuffer)X(vkGetBufferMemoryRequirements)X(vkAllocateMemory)X(vkFreeMemory)X(vkBindBufferMemory)X(vkMapMemory)\
     X(vkCreateDescriptorSetLayout)X(vkDestroyDescriptorSetLayout)X(vkCreatePipelineLayout)X(vkDestroyPipelineLayout)X(vkCreateDescriptorPool)X(vkDestroyDescriptorPool)X(vkAllocateDescriptorSets)\
-    X(vkUpdateDescriptorSets)X(vkCreateShaderModule)X(vkDestroyShaderModule)X(vkCreateGraphicsPipelines)X(vkDestroyPipeline)
+    X(vkUpdateDescriptorSets)X(vkCreateShaderModule)X(vkDestroyShaderModule)X(vkCreateGraphicsPipelines)X(vkDestroyPipeline)X(vkCreateSampler)X(vkDestroySampler)
 #define X(n) PFN_##n n=nullptr;
     KON_PRESENT_FUNCTIONS(X)
 #undef X
@@ -51,10 +53,14 @@ struct AndroidVulkanPresenter::Impl {
         VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};set_info.bindingCount=1;set_info.pBindings=&binding;check(vkCreateDescriptorSetLayout(device,&set_info,nullptr,&set_layout),"binding layout");
         const VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT,0,16};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout_info.setLayoutCount=1;layout_info.pSetLayouts=&set_layout;layout_info.pushConstantRangeCount=1;layout_info.pPushConstantRanges=&push;check(vkCreatePipelineLayout(device,&layout_info,nullptr,&layout),"pipeline layout");
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,unsigned(slots.size())};
-        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool_info.maxSets=unsigned(slots.size());pool_info.poolSizeCount=1;pool_info.pPoolSizes=&size;check(vkCreateDescriptorPool(device,&pool_info,nullptr,&descriptors),"descriptor pool");
+        const VkDescriptorSetLayoutBinding image_binding{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};set_info.pBindings=&image_binding;check(vkCreateDescriptorSetLayout(device,&set_info,nullptr,&image_set_layout),"image binding layout");
+        const VkPushConstantRange image_push{VK_SHADER_STAGE_FRAGMENT_BIT,0,32};layout_info.pSetLayouts=&image_set_layout;layout_info.pPushConstantRanges=&image_push;check(vkCreatePipelineLayout(device,&layout_info,nullptr,&image_layout),"image pipeline layout");
+        VkSamplerCreateInfo sample{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};sample.magFilter=sample.minFilter=VK_FILTER_NEAREST;sample.addressModeU=sample.addressModeV=sample.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;check(vkCreateSampler(device,&sample,nullptr,&sampler),"sampler");
+        const std::array<VkDescriptorPoolSize,2> sizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,unsigned(slots.size())},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,unsigned(slots.size())}}};
+        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool_info.maxSets=2u*unsigned(slots.size());pool_info.poolSizeCount=unsigned(sizes.size());pool_info.pPoolSizes=sizes.data();check(vkCreateDescriptorPool(device,&pool_info,nullptr,&descriptors),"descriptor pool");
         for(auto& slot:slots){
             VkDescriptorSetAllocateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};set.descriptorPool=descriptors;set.descriptorSetCount=1;set.pSetLayouts=&set_layout;check(vkAllocateDescriptorSets(device,&set,&slot.set),"descriptor");
+            set.pSetLayouts=&image_set_layout;check(vkAllocateDescriptorSets(device,&set,&slot.image_set),"image descriptor");
             VkCommandPoolCreateInfo commands{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};commands.queueFamilyIndex=share.family;check(vkCreateCommandPool(device,&commands,nullptr,&slot.pool),"command pool");
             VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};allocate.commandPool=slot.pool;allocate.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;allocate.commandBufferCount=1;check(vkAllocateCommandBuffers(device,&allocate,&slot.command),"commands");
             VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};check(vkCreateFence(device,&fence,nullptr,&slot.fence),"fence");
@@ -67,6 +73,8 @@ struct AndroidVulkanPresenter::Impl {
             if(slot.staging)vkDestroyBuffer(device,slot.staging,nullptr);if(slot.backing)vkFreeMemory(device,slot.backing,nullptr);
             if(slot.acquired)vkDestroySemaphore(device,slot.acquired,nullptr);if(slot.fence)vkDestroyFence(device,slot.fence,nullptr);if(slot.pool)vkDestroyCommandPool(device,slot.pool,nullptr);slot={};
         }
+        if(image_pipeline)vkDestroyPipeline(device,image_pipeline,nullptr);if(image_layout)vkDestroyPipelineLayout(device,image_layout,nullptr);if(image_set_layout)vkDestroyDescriptorSetLayout(device,image_set_layout,nullptr);if(sampler)vkDestroySampler(device,sampler,nullptr);
+        image_pipeline=VK_NULL_HANDLE;image_layout=VK_NULL_HANDLE;image_set_layout=VK_NULL_HANDLE;sampler=VK_NULL_HANDLE;
         if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);if(pass)vkDestroyRenderPass(device,pass,nullptr);if(descriptors)vkDestroyDescriptorPool(device,descriptors,nullptr);
         if(layout)vkDestroyPipelineLayout(device,layout,nullptr);if(set_layout)vkDestroyDescriptorSetLayout(device,set_layout,nullptr);
         pipeline=VK_NULL_HANDLE;pass=VK_NULL_HANDLE;descriptors=VK_NULL_HANDLE;layout=VK_NULL_HANDLE;set_layout=VK_NULL_HANDLE;
@@ -107,6 +115,11 @@ struct AndroidVulkanPresenter::Impl {
         const std::array dynamics{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dynamic.dynamicStateCount=dynamics.size();dynamic.pDynamicStates=dynamics.data();
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};info.stageCount=2;info.pStages=stages.data();info.pVertexInputState=&input;info.pInputAssemblyState=&assembly;info.pViewportState=&view;info.pRasterizationState=&raster;info.pMultisampleState=&samples;info.pColorBlendState=&blend;info.pDynamicState=&dynamic;info.layout=layout;info.renderPass=pass;
         check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,nullptr,&pipeline),"pipeline");
+        // Without this one frames keep coming as samples.
+        try{
+            const Module sampled(*this,graphics_present565_frag,sizeof(graphics_present565_frag));stages[1].module=sampled.value;info.layout=image_layout;
+            check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,nullptr,&image_pipeline),"image pipeline");
+        }catch(const std::exception&){image_pipeline=VK_NULL_HANDLE;images_usable=false;}
     }
     void rebuild(ANativeWindow* window,unsigned w,unsigned h){
         drop_swapchain();
@@ -154,8 +167,10 @@ struct AndroidVulkanPresenter::Impl {
         if(!swapchain || w!=width || h!=height)rebuild(window,w,h);
         const VkDeviceSize bytes=VkDeviceSize(w)*h*4u;
         ScanoutDirect direct;ScanoutTarget target{staging(slot,bytes),w,true};target.direct=&direct;compose(target);
+        const bool sampled=direct.image && images_usable;
+        if(direct.image && !sampled && !direct.samples)return false; // shows_images(): the next ones come as samples
         VkDescriptorBufferInfo source{slot.staging,0,bytes};unsigned stride=w;
-        if(direct.samples){
+        if(!sampled && direct.samples){
             const auto offset=reinterpret_cast<std::uintptr_t>(direct.samples)-reinterpret_cast<std::uintptr_t>(share.mapped);stride=direct.stride;
             source={static_cast<VkBuffer>(share.buffer),offset,(VkDeviceSize(h-1)*stride+w)*4u};
         }
@@ -164,14 +179,26 @@ struct AndroidVulkanPresenter::Impl {
         if(got==VK_ERROR_SURFACE_LOST_KHR){detach();return false;} // a new one is made for the next frame
         if(got==VK_TIMEOUT || got==VK_NOT_READY)return false;
         if(got!=VK_SUBOPTIMAL_KHR)check(got,"acquire");
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=slot.set;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&source;vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=slot.set;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&source;
+        const VkDescriptorImageInfo picture{sampler,static_cast<VkImageView>(direct.image.image_view),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        if(sampled){write.dstSet=slot.image_set;write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;write.pBufferInfo=nullptr;write.pImageInfo=&picture;}
+        vkUpdateDescriptorSets(device,1,&write,0,nullptr);
         check(vkResetCommandPool(device,slot.pool,0),"command reset");VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(vkBeginCommandBuffer(slot.command,&begin),"commands");
+        // An image needs none here: the rasterizer's own barrier after filling
+        // it reaches the fragment shaders of every later submission to the queue.
         VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};written.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;written.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(slot.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,1,&written,0,nullptr,0,nullptr);
+        if(!sampled)vkCmdPipelineBarrier(slot.command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,1,&written,0,nullptr,0,nullptr);
         VkRenderPassBeginInfo area{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};area.renderPass=pass;area.framebuffer=images[index].target;area.renderArea.extent=extent;vkCmdBeginRenderPass(slot.command,&area,VK_SUBPASS_CONTENTS_INLINE);
-        const VkViewport view{0,0,float(extent.width),float(extent.height),0,1};const VkRect2D scissor{{0,0},extent};const std::array<int,4> push{int(stride),int(w),int(h),int(turns)};
-        vkCmdBindPipeline(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);vkCmdSetViewport(slot.command,0,1,&view);vkCmdSetScissor(slot.command,0,1,&scissor);
-        vkCmdBindDescriptorSets(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&slot.set,0,nullptr);vkCmdPushConstants(slot.command,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,16,push.data());vkCmdDraw(slot.command,3,1,0,0);
+        const VkViewport view{0,0,float(extent.width),float(extent.height),0,1};const VkRect2D scissor{{0,0},extent};
+        vkCmdBindPipeline(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,sampled?image_pipeline:pipeline);vkCmdSetViewport(slot.command,0,1,&view);vkCmdSetScissor(slot.command,0,1,&scissor);
+        if(sampled){
+            const std::array<int,8> push{int(direct.image.width),int(direct.image.height),int(w),int(h),direct.image.edges?1:0,int(turns),0,0};
+            vkCmdBindDescriptorSets(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,image_layout,0,1,&slot.image_set,0,nullptr);vkCmdPushConstants(slot.command,image_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,32,push.data());
+        }else{
+            const std::array<int,4> push{int(stride),int(w),int(h),int(turns)};
+            vkCmdBindDescriptorSets(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&slot.set,0,nullptr);vkCmdPushConstants(slot.command,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,16,push.data());
+        }
+        vkCmdDraw(slot.command,3,1,0,0);
         vkCmdEndRenderPass(slot.command);check(vkEndCommandBuffer(slot.command),"commands");
         check(vkResetFences(device,1,&slot.fence),"fence reset");
         const VkPipelineStageFlags stage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&slot.acquired;submit.pWaitDstStageMask=&stage;submit.commandBufferCount=1;submit.pCommandBuffers=&slot.command;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&images[index].rendered;
@@ -180,7 +207,7 @@ struct AndroidVulkanPresenter::Impl {
         {
             std::lock_guard lock(*share.queue_mutex); // the render thread submits to the same queue
             check(vkQueueSubmit(queue,1,&submit,slot.fence),"submit");
-            slot.busy=true;if(direct.samples)slot.held=std::move(compose);
+            slot.busy=true;if(sampled || direct.samples)slot.held=std::move(compose);
             result=vkQueuePresentKHR(queue,&show);
         }
         next=(next+1)%slots.size();
@@ -199,4 +226,5 @@ AndroidVulkanPresenter::~AndroidVulkanPresenter()=default;
 bool AndroidVulkanPresenter::present(ANativeWindow* window,unsigned width,unsigned height,ScanoutCompose compose){return impl_->present(window,width,height,std::move(compose));}
 void AndroidVulkanPresenter::detach(){impl_->detach();}
 unsigned AndroidVulkanPresenter::quarter_turns()const{return impl_->turns;}
+bool AndroidVulkanPresenter::shows_images()const{return impl_->images_usable;}
 }

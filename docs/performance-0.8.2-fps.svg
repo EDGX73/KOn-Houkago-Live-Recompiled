@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="256" viewBox="0 0 800 256" role="img" aria-labelledby="title">
+  <title id="title">Average FPS / FPS medios · 19 songs / canciones · 4×</title>
+  <rect width="800" height="256" rx="18" fill="#141b2e"/>
+  <g font-family="Segoe UI,Arial,sans-serif" fill="#f3f6ff">
+    <text x="26" y="36" font-size="21" font-weight="bold">Average FPS / FPS medios</text>
+    <text x="774" y="35" text-anchor="end" font-size="16" fill="#c1cde3">19 songs / canciones · 4×</text>
+    <g transform="translate(26 76)">
+      <text font-size="17">AYN Thor</text>
+      <text x="748" text-anchor="end" font-size="18" font-weight="bold">118.17 / 120 FPS</text>
+      <rect y="12" width="544.00" height="13" rx="6" fill="#657493"/>
+      <rect y="12" width="535.70" height="13" rx="6" fill="#62dfc3"/>
+    </g>
+    <g transform="translate(26 140)">
+      <text font-size="17">Radeon 780M</text>
+      <text x="748" text-anchor="end" font-size="18" font-weight="bold">165.00 / 165 FPS</text>
+      <rect y="12" width="748.00" height="13" rx="6" fill="#657493"/>
+      <rect y="12" width="748.00" height="13" rx="6" fill="#a9b5ff"/>
+    </g>
+    <g transform="translate(26 204)">
+      <text font-size="17">RTX 5050 Laptop</text>
+      <text x="748" text-anchor="end" font-size="18" font-weight="bold">165.00 / 165 FPS</text>
+      <rect y="12" width="748.00" height="13" rx="6" fill="#657493"/>
+      <rect y="12" width="747.99" height="13" rx="6" fill="#a9b5ff"/>
+    </g>
+  </g>
+</svg>

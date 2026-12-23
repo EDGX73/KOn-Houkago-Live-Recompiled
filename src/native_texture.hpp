@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <optional>
+#include <unordered_map>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -108,19 +109,54 @@ public:
             // while pinned. A pinned entry whose source changed turns stale
             // (lookups skip it) and is destroyed when the last pin is released.
             unsigned pins=0;bool stale=false;
+            // Other main-RAM addresses whose bytes equalled `source` in an
+            // epoch. The game keeps copies of one texture and alternates
+            // between them, which moves key[0] back and forth within a frame.
+            struct Alias {std::uint32_t address=0;std::uint64_t epoch=0;};
+            std::array<Alias,4> aliases{};unsigned next_alias=0;
+            bool validated_at(std::uint32_t address,std::uint64_t epoch)const{
+                for(const auto& a:aliases)if(a.epoch==epoch && a.address==address)return true;
+                return false;
+            }
+            void remember_alias(){
+                for(auto& a:aliases)if(a.address==key[0]){a.epoch=validated_epoch;return;}
+                aliases[next_alias]={key[0],validated_epoch};next_alias=(next_alias+1u)%unsigned(aliases.size());
+            }
             std::size_t bytes()const{return source.size()+decoded.size()*sizeof(std::uint32_t)+sizeof(palette);}
         };
         std::vector<Entry> entries_;
         // Address and token of every entry, searched several times per draw.
         std::vector<std::uint32_t> addresses_,tokens_;
-        void erase(std::size_t n){entries_.erase(entries_.begin()+std::ptrdiff_t(n));addresses_.erase(addresses_.begin()+std::ptrdiff_t(n));tokens_.erase(tokens_.begin()+std::ptrdiff_t(n));}
-        void add(Entry entry){addresses_.push_back(entry.key[0]);tokens_.push_back(entry.token);entries_.push_back(std::move(entry));}
-        std::size_t find(std::uint32_t token)const{return std::size_t(std::find(tokens_.begin(),tokens_.end(),token)-tokens_.begin());}
+        std::unordered_map<std::uint32_t,std::size_t> token_index_;
+        void erase(std::size_t n){
+            token_index_.erase(tokens_[n]);
+            const auto last=entries_.size()-1u;
+            if(n!=last){
+                entries_[n]=std::move(entries_[last]);
+                addresses_[n]=addresses_[last];
+                tokens_[n]=tokens_[last];
+                token_index_[tokens_[n]]=n;
+            }
+            entries_.pop_back();
+            addresses_.pop_back();
+            tokens_.pop_back();
+        }
+        void add(Entry entry){
+            const auto index=entries_.size();
+            addresses_.push_back(entry.key[0]);
+            tokens_.push_back(entry.token);
+            token_index_.emplace(entry.token,index);
+            entries_.push_back(std::move(entry));
+        }
+        std::size_t find(std::uint32_t token)const{
+            const auto it=token_index_.find(token);
+            return it==token_index_.end()?entries_.size():it->second;
+        }
         std::uint64_t clock_=0,epoch_=0;
         unsigned limit_;
         std::size_t byte_limit_;
     public:
-        explicit Cache(unsigned entries=16,std::size_t budget=8u*1024u*1024u):limit_(std::clamp(entries,1u,512u)),byte_limit_(std::clamp<std::size_t>(budget,1024u*1024u,128u*1024u*1024u)){}
+        explicit Cache(unsigned entries=16,std::size_t budget=8u*1024u*1024u):limit_(std::clamp(entries,1u,512u)),byte_limit_(std::clamp<std::size_t>(budget,1024u*1024u,128u*1024u*1024u)){token_index_.reserve(limit_);}
         std::size_t entries()const{return entries_.size();}
         // Epoch 0 (default) validates bytes on every lookup. A renderer sets a
         // new epoch whenever original code may have run; within one epoch a
@@ -142,7 +178,8 @@ public:
         // unchanged, a pack hashes just the loaded prefix, including its base.
         // Distinct replacements also need distinct decoded tokens on the GPU.
         unsigned prefix_size=0;
-        if(indexed && TextureMods::instance().packed()){
+        const bool packed=TextureMods::instance().packed();
+        if(indexed && packed){
             const auto base=((fmt>>16u)&31u)*16u*((fmt&3u)==3u?4u:2u);
             prefix_size=std::min<unsigned>(state_.clut.size(),base+state_.clut_loaded_bytes);
         }
@@ -151,7 +188,6 @@ public:
         // the game loads shared CLUT pages whose other entries change often.
         // Packed replacements still hash the loaded prefix, so keep comparing
         // the whole palette for them and retain their distinct GPU tokens.
-        const bool packed=TextureMods::instance().packed();
         const unsigned palette_format=fmt&3u,entry_size=palette_format==3u?4u:2u,index_limit=palette_format==3u?255u:511u;
         const unsigned palette_base=((fmt>>16u)&31u)<<4u,palette_mask=(fmt>>8u)&255u;
         const unsigned palette_first=std::min<unsigned>(state_.clut.size(),(palette_base&index_limit)*entry_size);
@@ -161,11 +197,11 @@ public:
             if(packed)return bytes_equal(entry.palette.data(),state_.clut.data(),state_.clut.size());
             return bytes_equal(entry.palette.data()+palette_first,state_.clut.data()+palette_first,palette_last-palette_first);
         };
+        const bool vram=((address_&0x1F000000u)==0x04000000u); // GE output may rewrite VRAM textures
         for(std::size_t n=0;n<cache.entries_.size();++n)if(cache.addresses_[n]==key[0] && !cache.entries_[n].stale && cache.entries_[n].key==key){ // address first: cheap reject
             auto* it=&cache.entries_[n];
             // Exact byte comparison observes direct original-program writes,
             // DMA/file copies and mods without relying on guessed dirty flags.
-            const bool vram=((address_&0x1F000000u)==0x04000000u); // GE output may rewrite VRAM textures
             const bool trusted=cache.epoch_ && !vram && it->validated_epoch==cache.epoch_;
             if(!trusted)compared_bytes()+=texels_->size();
             // A texture showing button glyphs drawn for another device decodes again.
@@ -184,8 +220,13 @@ public:
             if(!std::equal(alt->key.begin()+1,alt->key.end(),key.begin()+1))continue;
             if(alt->glyph_style!=no_glyphs && alt->glyph_style!=current_glyph_style())continue;
             if(!palette_matches(*alt))continue;
-            compared_bytes()+=texels_->size();
-            if(!texels_->matches(alt->source))continue;
+            // Already compared at this address in this epoch: main RAM has not
+            // changed since, and an entry never changes its source.
+            if(!(cache.epoch_ && !vram && alt->validated_at(key[0],cache.epoch_))){
+                compared_bytes()+=texels_->size();
+                if(!texels_->matches(alt->source))continue;
+            }
+            if((alt->key[0]&0x1F000000u)!=0x04000000u)alt->remember_alias();
             alt->last_use=++cache.clock_;alt->key[0]=key[0];cache.addresses_[n]=key[0];alt->validated_epoch=cache.epoch_;
             cached_=alt->decoded.data();cached_token_=alt->token;pack_key_=alt->pack_key;return false;
         }

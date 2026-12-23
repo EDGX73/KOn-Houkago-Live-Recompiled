@@ -92,6 +92,7 @@ inline constexpr Glyph glyphs[]{
     {0x2b0f9be76adcb76aull,256,128,Kind::Ring,75.25f,13.0f,9.0f,Face::Circle},
     {0xc264b3c1bacf423aull,256,128,Kind::Ring,90.25f,13.25f,8.5f,Face::Circle},
     {0x6474a5960b8ccf06ull,256,128,Kind::Ring,94.5f,14.5f,10.0f,Face::Circle},
+    {0x6257d2502e311121ull,256,128,Kind::Ring,92.25f,13.5f,9.0f,Face::Circle},
     {0xa9c411ceedf54f6bull,256,256,Kind::Ring,88.25f,35.0f,9.0f,Face::Circle},
     {0xc6405e424ab6283full,256,64,Kind::Ring,70.25f,12.0f,6.5f,Face::Circle},
     {0xdf74fc669afdf038ull,512,128,Kind::Ring,108.5f,32.5f,12.5f,Face::Circle},

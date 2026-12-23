@@ -35,9 +35,15 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <cwchar>
 #include <fstream>
 #include <memory>
@@ -68,6 +74,9 @@ class NativeWindow {
 public:
     // Process-wide presentation settings, set once before the window exists.
     static std::string& preferred_adapter(){static std::string name;return name;}
+#ifdef KON_HAS_NATIVE_VULKAN
+    static NativeVulkanShare& gpu_share(){static NativeVulkanShare share;return share;}
+#endif
     static bool& gdi_only(){static bool value=false;return value;}
     // Silent test runs: the window still presents, but off screen, unfocused and off the taskbar.
     static bool& hidden(){static bool value=false;return value;}
@@ -317,12 +326,12 @@ private:
         h.exit=[hwnd]{PostMessageW(hwnd,WM_CLOSE,0,0);};
         h.changed=[this,hwnd]{refresh_stats_text();InvalidateRect(hwnd,nullptr,FALSE);};
         menu_pad_=GamepadHub::instance().read().buttons|~0u;menu_repeat_=0;keyboard_.lose_focus();
-        menu_.open();SetTimer(hwnd,2,16,nullptr);
+        menu_.open();sync_direct_present();SetTimer(hwnd,2,16,nullptr);
     }
     // Controllers are polled while the menu is open: the game may be stopped.
     void menu_tick(HWND hwnd){
         const auto now=GetTickCount64();menu_.tick(now);
-        if(!menu_.visible()){KillTimer(hwnd,2);return;}
+        if(!menu_.visible()){KillTimer(hwnd,2);sync_direct_present();return;}
         if(!focused())return;
         const auto pad=GamepadHub::instance().read();
         std::uint32_t buttons=pad.buttons;
@@ -348,8 +357,130 @@ private:
     SIZE menu_target_{};
     HDC paint_dc_=nullptr;HBITMAP paint_bitmap_=nullptr;HGDIOBJ paint_previous_=nullptr;
     int paint_width_=0,paint_height_=0;
+    void sync_direct_present(){
+#ifdef KON_HAS_NATIVE_VULKAN
+        if(!direct_source_)return;
+        const bool want=vulkan_ && vulkan_->supports_direct() && !menu_.visible();
+        direct_source_->set_direct_present(want);
+        if(!want)direct_image_={};
+#endif
+    }
 #ifdef KON_HAS_NATIVE_VULKAN
     std::unique_ptr<NativeVulkanPresenter> vulkan_;
+    NativeGpuRaster* direct_source_=nullptr;
+    NativePresentImage direct_image_{};
+    HDC fps_ov_dc_=nullptr;HBITMAP fps_ov_bmp_=nullptr;HGDIOBJ fps_ov_prev_=nullptr;
+    std::uint32_t* fps_ov_bits_=nullptr;int fps_ov_w_=0,fps_ov_h_=0;
+    std::vector<std::uint32_t> fps_ov_bgra_;
+    std::uint64_t fps_ov_version_=0;
+    std::wstring fps_ov_key_text_;int fps_ov_key_pos_=-1,fps_ov_key_size_=-1,fps_ov_key_style_=-1;
+    int fps_ov_key_cw_=0,fps_ov_key_ch_=0,fps_ov_dst_x_=0,fps_ov_dst_y_=0;
+    bool fps_ov_key_show_=false;
+    void disable_direct_present(){
+        direct_image_={};
+        if(direct_source_){direct_source_->set_direct_present(false);direct_source_=nullptr;}
+    }
+    void release_fps_overlay(){
+        if(fps_ov_dc_ && fps_ov_prev_)SelectObject(fps_ov_dc_,fps_ov_prev_);
+        if(fps_ov_bmp_)DeleteObject(fps_ov_bmp_);
+        if(fps_ov_dc_)DeleteDC(fps_ov_dc_);
+        fps_ov_dc_=nullptr;fps_ov_bmp_=nullptr;fps_ov_prev_=nullptr;fps_ov_bits_=nullptr;
+        fps_ov_w_=fps_ov_h_=0;fps_ov_bgra_.clear();
+    }
+    static void blend_over(std::uint32_t& dst,unsigned sr,unsigned sg,unsigned sb,unsigned sa){
+        if(!sa)return;
+        const unsigned da=dst>>24,dr=(dst>>16)&255u,dg=(dst>>8)&255u,db=dst&255u;
+        const unsigned out_a=sa+(da*(255u-sa)+127u)/255u;
+        if(!out_a){dst=0;return;}
+        const unsigned wr=sa*255u,wd=da*(255u-sa),den=out_a*255u;
+        const unsigned orr=(sr*wr+dr*wd+den/2u)/den;
+        const unsigned og=(sg*wr+dg*wd+den/2u)/den;
+        const unsigned ob=(sb*wr+db*wd+den/2u)/den;
+        dst=ob|(og<<8u)|(orr<<16u)|(out_a<<24u);
+    }
+    const OverlaySlice* prepare_fps_overlay(int cw,int ch,OverlaySlice& out){
+        const bool show=show_stats();
+        if(!show){fps_ov_key_show_=false;return nullptr;}
+        const int pos=fps_position().load(std::memory_order_relaxed);
+        const int sz=fps_size().load(std::memory_order_relaxed);
+        const int sty=fps_style().load(std::memory_order_relaxed);
+        const bool dirty=!fps_ov_key_show_ || fps_ov_key_text_!=fps_text_ ||
+            fps_ov_key_pos_!=pos || fps_ov_key_size_!=sz || fps_ov_key_style_!=sty ||
+            fps_ov_key_cw_!=cw || fps_ov_key_ch_!=ch;
+        if(dirty){
+            if(!fps_ov_dc_)fps_ov_dc_=CreateCompatibleDC(nullptr);
+            const auto rects=overlay_layout(fps_ov_dc_,cw,ch);
+            const int w=std::max<int>(1,int(rects.fps.right-rects.fps.left));
+            const int h=std::max<int>(1,int(rects.fps.bottom-rects.fps.top));
+            if(w!=fps_ov_w_ || h!=fps_ov_h_){
+                if(fps_ov_dc_ && fps_ov_prev_)SelectObject(fps_ov_dc_,fps_ov_prev_);
+                if(fps_ov_bmp_)DeleteObject(fps_ov_bmp_);
+                BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+                info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
+                info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+                void* bits=nullptr;fps_ov_bmp_=CreateDIBSection(fps_ov_dc_,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+                if(!fps_ov_bmp_ || !bits){release_fps_overlay();return nullptr;}
+                fps_ov_prev_=SelectObject(fps_ov_dc_,fps_ov_bmp_);
+                fps_ov_bits_=static_cast<std::uint32_t*>(bits);fps_ov_w_=w;fps_ov_h_=h;
+            }
+            fps_ov_bgra_.assign(std::size_t(w)*h,0u);
+            const bool pill=static_cast<FpsStyle>(sty)==FpsStyle::Pill;
+            const double scale=overlay_scale(cw,ch);
+            const int fps_px=fps_font_px(scale);
+            const int pad_x=pill?std::max(8,fps_px/2):std::max(4,fps_px/4);
+            const int pad_y=pill?std::max(4,fps_px/4):std::max(3,fps_px/6);
+            RECT local{pad_x,pad_y,w-pad_x,h-pad_y};
+            const UINT align=((pos&1)?DT_RIGHT:DT_LEFT)|DT_TOP|DT_NOPREFIX;
+            const auto face=fps_font(fps_px);
+            const auto prev_f=face?SelectObject(fps_ov_dc_,face):nullptr;
+            SetBkMode(fps_ov_dc_,TRANSPARENT);
+            SetTextColor(fps_ov_dc_,RGB(255,255,255));
+            if(pill){
+                const float rad=std::min(float(h)*0.45f,std::max(4.0f,float(h)*0.32f));
+                const float cx0=rad,cx1=float(w)-rad,cy0=rad,cy1=float(h)-rad;
+                for(int y=0;y<h;++y){
+                    const float fy=float(y)+0.5f,dy=fy<cy0?cy0-fy:(fy>cy1?fy-cy1:0.0f);
+                    for(int x=0;x<w;++x){
+                        const float fx=float(x)+0.5f,dx=fx<cx0?cx0-fx:(fx>cx1?fx-cx1:0.0f);
+                        const float dist=std::sqrt(dx*dx+dy*dy)-rad;
+                        if(dist>=0.75f)continue;
+                        const float cov=std::clamp(0.75f-dist,0.0f,1.0f);
+                        const bool rim=dist>-1.2f;
+                        const unsigned a=unsigned(cov*(rim?64.0f:158.0f)+0.5f);
+                        fps_ov_bgra_[std::size_t(y)*w+x]=(rim?240u:32u)|((rim?210u:14u)<<8u)|((rim?220u:18u)<<16u)|(a<<24u);
+                    }
+                }
+            }else{
+                std::memset(fps_ov_bits_,0,std::size_t(w)*h*4u);
+                for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)if(dx||dy){
+                    RECT sh=local;OffsetRect(&sh,dx,dy);
+                    DrawTextW(fps_ov_dc_,fps_text_.c_str(),-1,&sh,align);
+                }
+                GdiFlush();
+                for(int i=0;i<w*h;++i){
+                    const unsigned cov=fps_ov_bits_[i]&255u;
+                    if(cov)blend_over(fps_ov_bgra_[i],18u,16u,28u,cov);
+                }
+            }
+            std::memset(fps_ov_bits_,0,std::size_t(w)*h*4u);
+            DrawTextW(fps_ov_dc_,fps_text_.c_str(),-1,&local,align);
+            GdiFlush();
+            for(int i=0;i<w*h;++i){
+                const unsigned cov=fps_ov_bits_[i]&255u;
+                if(cov)blend_over(fps_ov_bgra_[i],255u,255u,255u,cov);
+            }
+            if(prev_f)SelectObject(fps_ov_dc_,prev_f);
+            fps_ov_dst_x_=int(rects.fps.left);fps_ov_dst_y_=int(rects.fps.top);
+            fps_ov_key_show_=true;fps_ov_key_text_=fps_text_;
+            fps_ov_key_pos_=pos;fps_ov_key_size_=sz;fps_ov_key_style_=sty;
+            fps_ov_key_cw_=cw;fps_ov_key_ch_=ch;
+            ++fps_ov_version_;
+        }
+        out={fps_ov_bgra_.data(),unsigned(fps_ov_w_),unsigned(fps_ov_h_),unsigned(fps_ov_w_),
+             fps_ov_dst_x_,fps_ov_dst_y_,unsigned(fps_ov_w_),unsigned(fps_ov_h_),
+             fps_ov_version_,false};
+        return &out;
+    }
     // Composition surface for Vulkan: frame plus GDI overlay text. Original-size
     // frames are doubled (nearest) so the text stays sharp; internal-resolution
     // frames are already large and keep their size.
@@ -563,8 +694,30 @@ private:
         if(created){ShowWindow(created,hidden()?SW_SHOWNOACTIVATE:SW_SHOW);UpdateWindow(created);SetTimer(created,1,1000,nullptr);GamepadHub::instance().register_window(created);}
 #ifdef KON_HAS_NATIVE_VULKAN
         if(created && !gdi_only()){
-            try{vulkan_=std::make_unique<NativeVulkanPresenter>(created,preferred_adapter());std::lock_guard lock(mutex_);presenter_name_="vulkan:"+vulkan_->adapter()+":"+vulkan_->present_mode();}
-            catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan unavailable: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_unavailable reason=")+error.what());}
+            static const bool separate=[]{
+                const char* v=std::getenv("KON_SEPARATE_PRESENT_DEVICE");
+                return v && *v && std::strcmp(v,"0")!=0;
+            }();
+            const auto share=separate?NativeVulkanShare{}:gpu_share();
+            if(share){
+                try{
+                    vulkan_=std::make_unique<NativeVulkanPresenter>(created,share);
+                    if(vulkan_->supports_direct() && share.raster){
+                        direct_source_=share.raster;
+                        direct_source_->set_direct_present(true);
+                    }
+                    std::lock_guard lock(mutex_);
+                    presenter_name_="vulkan:"+vulkan_->adapter()+":"+vulkan_->present_mode();
+                    kon::session_log().write("presenter_direct="+std::to_string(vulkan_->supports_direct()?1:0)+" overlay="+std::to_string(vulkan_->supports_overlay()?1:0));
+                }catch(const std::exception& error){
+                    vulkan_.reset();disable_direct_present();
+                    kon::session_log().write(std::string("warning presenter shared_vulkan_unavailable reason=")+error.what());
+                }
+            }
+            if(!vulkan_){
+                try{vulkan_=std::make_unique<NativeVulkanPresenter>(created,preferred_adapter());std::lock_guard lock(mutex_);presenter_name_="vulkan:"+vulkan_->adapter()+":"+vulkan_->present_mode();}
+                catch(const std::exception& error){vulkan_.reset();std::lock_guard lock(mutex_);presenter_name_=std::string("gdi (vulkan unavailable: ")+error.what()+")";kon::session_log().write(std::string("warning presenter vulkan_unavailable reason=")+error.what());}
+            }
         }
 #endif
         if(created && start_fullscreen())apply_fullscreen(created,true);
@@ -573,7 +726,9 @@ private:
         MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){TranslateMessage(&message);DispatchMessageW(&message);}
         release_paint_buffer();
 #ifdef KON_HAS_NATIVE_VULKAN
+        disable_direct_present();
         release_compose();
+        release_fps_overlay();
         vulkan_.reset(); // destroy on the thread that owns the window
 #endif
     }
@@ -622,7 +777,7 @@ private:
         if(self && message==WM_SIZE && self->vulkan_)self->vulkan_->resized();
 #endif
         if(self && message==WM_KEYDOWN){
-            if(w==VK_F1 && !(l&(1ll<<30))){if(self->menu_.visible())self->menu_.resume(GetTickCount64());else self->open_menu(hwnd);return 0;}
+            if(w==VK_F1 && !(l&(1ll<<30))){if(self->menu_.visible()){self->menu_.resume(GetTickCount64());self->sync_direct_present();}else self->open_menu(hwnd);return 0;}
             if(self->menu_.visible() && w!=VK_F3 && w!=VK_F8){ // the menu has the keyboard
                 const auto now=GetTickCount64();const bool held=(l&(1ll<<30))!=0;
                 switch(w){
@@ -649,11 +804,45 @@ private:
             static const bool skip_present=std::getenv("KON_SKIP_WINDOW_PRESENT")!=nullptr;
             if(skip_present && compose){self->pixels_.resize(std::size_t(self->width_)*self->height_);compose(self->pixels_.data());EndPaint(hwnd,&paint);return 0;}
 #ifdef KON_HAS_NATIVE_VULKAN
+            // First: check whether the composed frame carries a direct R5G6B5 VkImage.
+            bool shown=false,vulkan_retry=false;
+            if(self->vulkan_ && self->vulkan_->supports_direct() && !self->menu_.visible() && (compose || self->direct_image_))try{
+                ScanoutDirect probe{};
+                if(compose){
+                    ScanoutTarget ask{nullptr,0,false};ask.direct=&probe;
+                    compose(ask);
+                }else{
+                    probe.image=self->direct_image_;
+                }
+                if(probe.image){
+                    OverlaySlice ov{};
+                    const OverlaySlice* ov_ptr=self->prepare_fps_overlay(int(client.right),int(client.bottom),ov);
+                    shown=self->vulkan_->present_image(probe.image,true,ov_ptr);
+                    self->direct_image_=probe.image;
+                    self->direct_frame_=false;
+                    if(compose){compose={};self->pixels_.clear();}
+                    if(!shown && self->vulkan_ && self->vulkan_->supports_direct()){
+                        shown=self->vulkan_->present_image(probe.image,true,ov_ptr);
+                        vulkan_retry=!shown;
+                    }
+                }
+            }catch(const std::exception& error){
+                self->disable_direct_present();
+                self->vulkan_.reset();
+                std::lock_guard lock(self->mutex_);
+                self->presenter_name_=std::string("gdi (vulkan failed: ")+error.what()+")";
+                kon::session_log().write(std::string("warning presenter vulkan_failed reason=")+error.what());
+            }
+            if(vulkan_retry){InvalidateRect(hwnd,nullptr,FALSE);EndPaint(hwnd,&paint);return 0;}
+            if(shown){
+                if(input_us){const auto now=host_us();if(now>input_us){std::lock_guard lock(self->mutex_);auto& l=self->latency_;++l.frames;l.total_us+=now-input_us;l.max_us=std::max(l.max_us,now-input_us);}}
+                EndPaint(hwnd,&paint);return 0;
+            }
+            if(compose)self->direct_image_={};
             // Large composed frames go straight into the Vulkan upload memory
             // (one copy instead of three); the overlay is drawn on top.
             // A repaint without a new frame shows the direct frame again (its
             // upload memory keeps it), with the overlay refreshed.
-            bool shown=false,vulkan_retry=false;
             if((compose || self->direct_frame_) && self->vulkan_)try{
                 if(auto* image=self->vulkan_->begin_frame(self->width_,self->height_)){
                     const bool fresh=bool(compose);
@@ -838,7 +1027,8 @@ public:
     // samples (already BGRA); elsewhere (written since by the guest or the CPU
     // renderer) the original pixel, repeated. The comparison runs here; the
     // returned function copies the samples while the view's plane stays
-    // reserved. Empty when the view does not cover the screen.
+    // reserved. Empty when the view does not cover the screen. An unchanged
+    // frame that is also a GPU image is offered to targets that can sample it.
     NativeWindow::Compose hires_compose(const Buffer& buffer,const NativeHiresView& view)const{
         const unsigned n=view.scale,bytes=buffer.format==3?4u:2u;
         if(!view || buffer.format>3 || n<2 || n>4 || view.stride!=buffer.stride || view.stride<width_ || view.width<width_ || view.rows<height_ || view.snapshot.size()<std::size_t(height_-1)*view.stride+width_)return {};
@@ -848,6 +1038,15 @@ public:
         const unsigned columns=(width_+15)/16,rows=(height_+15)/16;
         std::shared_ptr<std::uint32_t[]> changed;
         std::vector<std::uint8_t> same;unsigned changed_tiles=0;
+        // Keeps the original pixels of a tile.
+        const auto freeze=[&](unsigned tx,unsigned ty){
+            ++changed_tiles;same[std::size_t(ty/16)*columns+tx/16]=0;
+            const auto* table=bytes==4?nullptr:bgra_tables()[buffer.format].data();
+            for(unsigned yy=ty;yy<std::min(height_,ty+16);++yy)for(unsigned x=tx;x<std::min(width_,tx+16);++x){
+                std::uint32_t v=0;std::memcpy(&v,in+(std::size_t(yy)*buffer.stride+x)*bytes,bytes);
+                changed[std::size_t(yy)*width_+x]=table?table[v]:(ScanoutTarget::swap_rb(v)|0xFF000000u);
+            }
+        };
         // Most frames have no guest writes after the GPU commit. Compare
         // whole visible rows, ignoring pitch padding. Inspect individual
         // tiles only on mismatched rows and freeze each changed tile once.
@@ -856,8 +1055,30 @@ public:
             const auto* row=in+std::size_t(y)*buffer.stride*bytes;
             const auto matches=[&](unsigned left,unsigned right){
                 if(bytes==4)return bytes_equal(row+left*4u,snap+left,std::size_t(right-left)*4u);
-                for(unsigned x=left;x<right;++x){
-                    std::uint16_t v;std::memcpy(&v,row+x*2u,2);
+                static_assert(std::endian::native==std::endian::little);
+                unsigned x=left;
+#if defined(__aarch64__)
+                uint16x8_t acc=vdupq_n_u16(0);
+                for(;x+8u<=right;x+=8u){
+                    uint16x8_t v;std::memcpy(&v,row+std::size_t(x)*2u,16);
+                    uint32x4_t s0,s1;std::memcpy(&s0,snap+x,16);std::memcpy(&s1,snap+x+4u,16);
+                    const uint16x8_t s=vuzp1q_u16(vreinterpretq_u16_u32(s0),vreinterpretq_u16_u32(s1));
+                    acc=vorrq_u16(acc,veorq_u16(v,s));
+                }
+                if(vmaxvq_u32(vreinterpretq_u32_u16(acc))!=0u)return false;
+#elif defined(__SSE2__)
+                __m128i acc=_mm_setzero_si128();
+                for(;x+8u<=right;x+=8u){
+                    const __m128i v=_mm_loadu_si128(reinterpret_cast<const __m128i*>(row+std::size_t(x)*2u));
+                    const __m128i s0=_mm_loadu_si128(reinterpret_cast<const __m128i*>(snap+x));
+                    const __m128i s1=_mm_loadu_si128(reinterpret_cast<const __m128i*>(snap+x+4u));
+                    const __m128i s=_mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(s0,16),16),_mm_srai_epi32(_mm_slli_epi32(s1,16),16));
+                    acc=_mm_or_si128(acc,_mm_xor_si128(v,s));
+                }
+                if(_mm_movemask_epi8(_mm_cmpeq_epi8(acc,_mm_setzero_si128()))!=0xFFFF)return false;
+#endif
+                for(;x<right;++x){
+                    std::uint16_t v;std::memcpy(&v,row+std::size_t(x)*2u,2);
                     if(v!=std::uint16_t(snap[x]))return false;
                 }
                 return true;
@@ -870,30 +1091,32 @@ public:
             }
             const auto ty=y&~15u;
             for(unsigned tx=0;tx<width_;tx+=16){
-                auto& clean=same[std::size_t(ty/16)*columns+tx/16];
-                const unsigned x1=std::min(width_,tx+16);
-                if(!clean || matches(tx,x1))continue;
-                ++changed_tiles;clean=0;
-                const auto* table=bytes==4?nullptr:bgra_tables()[buffer.format].data();
-                for(unsigned yy=ty;yy<std::min(height_,ty+16);++yy)for(unsigned x=tx;x<x1;++x){
-                    std::uint32_t v=0;std::memcpy(&v,in+(std::size_t(yy)*buffer.stride+x)*bytes,bytes);
-                    changed[std::size_t(yy)*width_+x]=table?table[v]:(ScanoutTarget::swap_rb(v)|0xFF000000u);
-                }
+                if(same[std::size_t(ty/16)*columns+tx/16] && !matches(tx,std::min(width_,tx+16)))freeze(tx,ty);
             }
         }
+        // Mixing tiles takes the samples, which a direct frame did not make;
+        // if they cannot be had, the whole frame is the original one.
+        const auto* samples=view.pixels;
+        if(changed && view.read_samples)samples=view.read_samples();
+        if(changed && !samples)for(unsigned ty=0;ty<height_;ty+=16)for(unsigned tx=0;tx<width_;tx+=16)if(same[std::size_t(ty/16)*columns+tx/16])freeze(tx,ty);
+        const NativePresentImage image=changed?NativePresentImage{}:view.present_image;
         // Diagnostic: original tiles shown instead of enlarged ones.
         hires_fallback_tiles_+=changed_tiles;if(changed_tiles*4>columns*rows)++hires_bad_presents_;
         if(view.readers)view.readers->fetch_add(1);
         // Releases the plane when the image is built or replaced unbuilt.
         auto reserved=std::shared_ptr<void>(nullptr,[readers=view.readers](void*){if(readers)readers->fetch_sub(1);});
-        const unsigned width=width_,height=height_,source=view.stride*n;const auto* samples=view.pixels;
+        const unsigned width=width_,height=height_,source=view.stride*n;const bool view_rgba=view.rgba;
         return [=,same=std::move(same)](ScanoutTarget target){
             const unsigned wide=width*n,pitch=target.stride?target.stride:wide;
+            if(!changed && target.direct && (image || (samples && target.rgba==view_rgba))){
+                *target.direct={target.rgba==view_rgba?samples:nullptr,source,image};return;
+            }
             if(!target.pixels || pitch<wide)return;
             // Enlarged samples are BGRA on Windows and already RGBA on Android.
-            const ScanoutTarget clean{target.pixels,pitch,target.rgba!=view.rgba};
+            const ScanoutTarget clean{target.pixels,pitch,target.rgba!=view_rgba};
             if(!changed){
-                if(target.direct && target.rgba==view.rgba){*target.direct={samples,source};return;}
+                // Only an image: a target must ask through `direct` first.
+                if(!samples){for(unsigned y=0;y<height*n;++y)std::fill_n(target.pixels+std::size_t(y)*pitch,wide,0xFF000000u);return;}
                 for(unsigned y=0;y<height*n;++y)
                     clean.copy_row(clean.pixels+std::size_t(y)*pitch,samples+std::size_t(y)*source,wide);
                 return;

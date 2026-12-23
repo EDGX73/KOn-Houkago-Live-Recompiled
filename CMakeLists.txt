@@ -305,13 +305,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan_headers/Vulkan-Headers
     add_custom_command(
         OUTPUT "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_SHADER_DIR}"
-        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp src/shaders/graphics/present.frag third_party/glslang/bin/glslang.exe
+        DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp src/shaders/graphics/present.frag src/shaders/graphics/present565.frag src/shaders/graphics/present565_win.frag third_party/glslang/bin/glslang.exe
         VERBATIM)
     add_custom_target(native_raster_shader DEPENDS "${KON_SHADER_DIR}/native_gpu_raster.spv" "${KON_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_SHADER_DIR}/native_gpu_raster_manifest.json")
     add_library(kon_native_vulkan STATIC src/native_vulkan_clear.cpp src/native_vulkan_present.cpp "${KON_SHADER_DIR}/native_gpu_clear_shader.hpp")
     target_compile_options(kon_native_vulkan PRIVATE -msse4.1)
     add_dependencies(kon_native_vulkan native_clear_shader native_triangle_shader native_raster_shader)
     target_include_directories(kon_native_vulkan PRIVATE "${KON_SHADER_DIR}" third_party/vulkan_headers/Vulkan-Headers-1.3.290/include)
+    target_compile_definitions(kon_native_vulkan PRIVATE KON_HAS_PRESENT565_WIN=1)
     target_link_libraries(kon_host PUBLIC kon_native_vulkan)
     target_compile_definitions(kon_host PRIVATE KON_HAS_NATIVE_VULKAN=1)
     add_executable(native_vulkan_shader_test src/native_vulkan_shader_test.cpp)
@@ -446,7 +447,7 @@ if(ANDROID)
         add_custom_command(
             OUTPUT "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan_raster_shader.py" --output-dir "${KON_ANDROID_SHADER_DIR}"
-            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp src/shaders/graphics/present.frag third_party/glslang/bin/glslang.exe
+            DEPENDS tools/build_vulkan_raster_shader.py src/shaders/native_raster.comp src/shaders/native_raster_fast.comp src/shaders/present_edges.glsl src/shaders/graphics/ge.vert src/shaders/graphics/ge.frag src/shaders/graphics/init.vert src/shaders/graphics/init.frag src/shaders/graphics/resolve.comp src/shaders/graphics/scanout.comp src/shaders/graphics/present.frag src/shaders/graphics/present565.frag src/shaders/graphics/present565_win.frag third_party/glslang/bin/glslang.exe
             VERBATIM)
         add_custom_target(native_raster_shader DEPENDS "${KON_ANDROID_SHADER_DIR}/native_gpu_raster.spv" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_shader.hpp" "${KON_ANDROID_SHADER_DIR}/native_gpu_raster_manifest.json")
         add_library(kon_native_vulkan_android STATIC src/native_vulkan_clear.cpp src/native_vulkan_present_android.cpp "${KON_ANDROID_SHADER_DIR}/native_gpu_clear_shader.hpp")

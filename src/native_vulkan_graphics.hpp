@@ -8,10 +8,14 @@
 #include "native_gpu_vertices.hpp"
 #include "native_vulkan_storage.hpp"
 #include "native_gpu_graphics_shader.hpp"
+#include "native_present_filter.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <iostream>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -37,6 +41,27 @@ public:
         std::array<unsigned,4> rect{}; // original pixels drawn by the batch
         const Rects *color_rects=nullptr,*depth_rects=nullptr; // changed original words
         bool color_in_words=false,depth_in_words=false,edges=true,rgba=false;
+        bool direct_image=false; // the window can sample an image: no conversion to host samples
+        bool lazy_resolve=false; // skip resolve.comp until a host/guest reader asks for words
+        bool allow_depth_dont_care=false; // allow STORE_OP_DONT_CARE on depth when fully cleared
+        bool disable_load_op_clear=false; // KON_NO_LOAD_OP_CLEAR / KON_EXACT_DISPLAYED / verification
+    };
+    struct Image {VkImage image=nullptr;VkDeviceMemory memory=nullptr;VkImageView view=nullptr;};
+    // Copies of finished color planes, read by the window's presenter while
+    // later batches draw on the planes. Every image handed over keeps the pool
+    // alive, so it can outlive this object (a scale change), not the device.
+    struct PresentPool {
+        static constexpr unsigned kImages=4;
+        VkDevice device=nullptr;PFN_vkDestroyImageView destroy_view=nullptr;PFN_vkDestroyImage destroy_image=nullptr;PFN_vkFreeMemory free_memory=nullptr;
+        std::array<Image,kImages> images{};std::array<std::atomic<bool>,kImages> busy{};
+        PresentPool()=default;
+        PresentPool(const PresentPool&)=delete;
+        PresentPool& operator=(const PresentPool&)=delete;
+        ~PresentPool(){close();}
+        // Only when nobody reads the images any more.
+        void close(){
+            for(auto& i:images){if(i.view)destroy_view(device,i.view,nullptr);if(i.image)destroy_image(device,i.image,nullptr);if(i.memory)free_memory(device,i.memory,nullptr);i=Image{};}
+        }
     };
     static const char* unsupported(const Context& c,bool graphics_queue){
         if(!graphics_queue)return "queue";
@@ -52,21 +77,64 @@ public:
     NativeVulkanGraphics& operator=(const NativeVulkanGraphics&)=delete;
     unsigned scale()const{return c.scale;}
 
-    void begin(unsigned slot){discard_uploads();active=slot;++generation;draws.clear();vertices=0;eligible=true;reason="empty";}
+    void begin(unsigned slot){
+        discard_uploads();active=slot;++generation;draws.clear();vertices=0;eligible=true;reason="empty";
+        has_clear_color=has_clear_depth=false;clear_color_word=0;clear_depth_word=0;
+        any_color_draw=any_depth_op=false;batch_full_depth_cleared=false;
+        last_depth_discarded=last_depth_cleared=false;
+    }
     void reject(const char* why){if(eligible){eligible=false;reason=why;}}
-    bool ready()const{return eligible && !draws.empty();}
+    bool ready()const{return eligible && (!draws.empty() || has_clear_color || has_clear_depth);}
+    bool will_clear_color()const{return has_clear_color;}
+    bool will_clear_depth()const{return has_clear_depth;}
     const char* rejection()const{return reason;}
+    bool depth_discarded()const{return last_depth_discarded;}
+    bool depth_cleared()const{return last_depth_cleared;}
+    void disable_depth_dont_care(){depth_dont_care_tripped=true;}
+    // Records a uniform full-screen clear hint for the open batch. When it is
+    // the first operation touching color and/or depth (and LOAD_OP_CLEAR is
+    // allowed), the attachment is cleared at render-pass begin instead of
+    // emitting flat clear triangles.
+    void append_clear(const std::array<std::uint32_t,32>& p,std::span<const NativeGpuRasterTriangle> jobs,
+                      const NativeGpuClearHint& hint,bool allow_load_clear){
+        if(!eligible)return;
+        if(p[23]>kWidth || p[24]>kHeight)return reject("target");
+        NativeGpuDrawState state{};
+        if(const auto err=adapt_state(p,state);err!=NativeGpuFallback::None)return reject(native_gpu_fallback_name(err));
+        const bool covers_screen=hint.width>=kWidth && hint.height>=kHeight;
+        const bool wants_color=p[10]!=0xFFFFu;
+        const bool wants_depth=(p[11]&16u)!=0u;
+        if(hint.full_depth && covers_screen && !any_depth_op && wants_depth)batch_full_depth_cleared=true;
+        if(allow_load_clear && covers_screen){
+            const bool can_color=hint.full_color && !any_color_draw;
+            const bool can_depth=hint.full_depth && !any_depth_op;
+            if((!wants_color || can_color) && (!wants_depth || can_depth) && ((wants_color && can_color) || (wants_depth && can_depth))){
+                if(wants_color && can_color){has_clear_color=true;clear_color_word=hint.color_word;}
+                if(wants_depth && can_depth){has_clear_depth=true;clear_depth_word=hint.depth_word;}
+                return;
+            }
+        }
+        append(p,jobs,0,1,0,false);
+    }
     // `texels`: word offset of the draw's texture in the staging buffer, kept
     // by the batch until it completes. `token` names immutable pixels (0: the
     // pixels are only known to be stable during this batch).
     void append(const std::array<std::uint32_t,32>& p,std::span<const NativeGpuRasterTriangle> jobs,
-                unsigned texels,unsigned factor,std::uint32_t token,bool enlarged){
+                unsigned texels,unsigned factor,std::uint32_t token,bool enlarged
+#if defined(__ANDROID__) && defined(__aarch64__)
+                ,bool jobs_prevalidated=false
+#endif
+                ){
         if(!eligible)return;
         if(p[23]>kWidth || p[24]>kHeight)return reject("target");
         Draw draw;
         if(const auto state=adapt_state(p,draw.state);state!=NativeGpuFallback::None)return reject(native_gpu_fallback_name(state));
         auto* out=static_cast<NativeGpuVertex*>(slots[active].vertices.mapped);
-        const auto count=append_vertices(jobs,p,draw.state,out+vertices,kVertices-vertices);
+#if defined(__ANDROID__) && defined(__aarch64__)
+        const auto count=append_validated_vertices(jobs,p,draw.state,out+vertices,kVertices-vertices,jobs_prevalidated);
+#else
+        const auto count=append_validated_vertices(jobs,p,draw.state,out+vertices,kVertices-vertices);
+#endif
         if(count<0)return reject("geometry");
         if(!count)return;
         draw.first=unsigned(vertices);draw.count=unsigned(count);vertices+=std::size_t(count);
@@ -78,6 +146,8 @@ public:
                 if(draw.texture==kNone)return reject("textures");
             }
         }catch(const std::exception&){return reject("memory");}
+        if(draw.state.colorWrite)any_color_draw=true;
+        if(draw.state.depthTest || draw.state.depthWrite)any_depth_op=true;
         // Adjacent draws with one state are a single draw: order is kept.
         if(!draws.empty()){
             auto& last=draws.back();
@@ -98,20 +168,51 @@ public:
         auto& slot=slots[pass.slot];
         prepare_planes(command,pass.color,pass.depth);
         upload_textures(command);
-        const bool import_color=!images[pass.color].current && pass.color_in_words;
-        const bool import_depth=pass.has_depth && !images[pass.depth].current && pass.depth_in_words;
-        if(import_color || import_depth){
-            const std::array<VkDescriptorBufferInfo,2> words{{{c.planes,plane_offset(pass.color),kPlaneBytes},{c.planes,plane_offset(pass.depth),kPlaneBytes}}};
-            write_buffers(slot.import_set,0,words);
-        }
         const auto full=[](const Rects* rects){
             if(rects)for(const auto& r:*rects)if(!r[0] && !r[1] && r[2]>=kWidth && r[3]>=kHeight)return true;
             return false;
         };
-        const bool fresh=pass.has_depth && full(pass.color_rects) && full(pass.depth_rects);
+        const bool full_color_rects=full(pass.color_rects);
+        const bool full_depth_rects=full(pass.depth_rects);
+        const bool use_clear_color=has_clear_color && !pass.disable_load_op_clear;
+        const bool use_clear_depth=pass.has_depth && has_clear_depth && !pass.disable_load_op_clear;
+        const bool import_color=!use_clear_color && !images[pass.color].current && pass.color_in_words;
+        const bool import_depth=!use_clear_depth && pass.has_depth && !images[pass.depth].current && pass.depth_in_words;
+        if(import_color || import_depth){
+            const std::array<VkDescriptorBufferInfo,2> words{{{c.planes,plane_offset(pass.color),kPlaneBytes},{c.planes,plane_offset(pass.depth),kPlaneBytes}}};
+            write_buffers(slot.import_set,0,words);
+        }
+        const bool fresh=pass.has_depth && full_color_rects && full_depth_rects;
+        const bool depth_cleared=use_clear_depth || batch_full_depth_cleared || full_depth_rects;
+        if(pass.has_depth && images[pass.depth].depth_undefined && !depth_cleared && !import_depth){
+            depth_dont_care_tripped=true;
+            images[pass.depth].depth_undefined=false;
+            std::cout<<"graphics_trace warning=depth_dont_care_disabled_undefined_read\n";
+        }
+        const LoadOp color_load=use_clear_color?LoadOp::Clear:((fresh || full_color_rects)?LoadOp::DontCare:LoadOp::Load);
+        LoadOp depth_load=LoadOp::Load;
+        bool use_depth_dont_care=false;
+        if(pass.has_depth){
+            if(use_clear_depth)depth_load=LoadOp::Clear;
+            else if(fresh || full_depth_rects || images[pass.depth].depth_undefined)depth_load=LoadOp::DontCare;
+            use_depth_dont_care=pass.lazy_resolve && pass.allow_depth_dont_care && !depth_dont_care_tripped && depth_cleared && pass.depth!=pass.color;
+        }else if(images[pass.depth].depth_undefined){
+            depth_load=LoadOp::DontCare;
+            use_depth_dont_care=true; // nothing touches depth; keep it discarded
+        }
+        std::array<VkClearValue,2> clear_values{};
+        if(use_clear_color){
+            clear_values[0].color.float32[0]=float(clear_color_word&31u)/31.0f;
+            clear_values[0].color.float32[1]=float((clear_color_word>>5u)&63u)/63.0f;
+            clear_values[0].color.float32[2]=float((clear_color_word>>11u)&31u)/31.0f;
+            clear_values[0].color.float32[3]=1.0f;
+        }
+        if(use_clear_depth)clear_values[1].depthStencil={float(clear_depth_word)/65535.0f,0u};
         VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        begin.renderPass=fresh?pass_fresh:pass_load;begin.framebuffer=framebuffer(pass.color,pass.depth);
+        begin.renderPass=get_pass(color_load,depth_load,use_depth_dont_care);
+        begin.framebuffer=framebuffer(pass.color,pass.depth);
         begin.renderArea.extent={kWidth*c.scale,kHeight*c.scale};
+        if(use_clear_color || use_clear_depth){begin.clearValueCount=2u;begin.pClearValues=clear_values.data();}
         vkCmdBeginRenderPass(command,&begin,VK_SUBPASS_CONTENTS_INLINE);
         const VkViewport viewport{0,0,float(kWidth*c.scale),float(kHeight*c.scale),0,1};vkCmdSetViewport(command,0,1,&viewport);
         const auto fill=[&](VkDescriptorSet set,unsigned div,unsigned kind,const std::array<unsigned,4>& r){
@@ -125,8 +226,10 @@ public:
         if(import_color)fill(slot.import_set,1,1,{0,0,pass.width,pass.rows});
         if(import_depth)fill(slot.import_set,1,2,{0,0,pass.depth_width,pass.depth_rows});
         // Rectangles present in both lists are loaded by one draw.
-        Rects depths;if(pass.has_depth && pass.depth_rects)depths=*pass.depth_rects;
-        if(pass.color_rects)for(const auto& r:*pass.color_rects){
+        const Rects* active_color_rects=use_clear_color?nullptr:pass.color_rects;
+        const Rects* active_depth_rects=(use_clear_depth || !pass.has_depth)?nullptr:pass.depth_rects;
+        Rects depths;if(active_depth_rects)depths=*active_depth_rects;
+        if(active_color_rects)for(const auto& r:*active_color_rects){
             unsigned kind=1;
             if(const auto it=std::find(depths.begin(),depths.end(),r);it!=depths.end()){depths.erase(it);kind=3;}
             fill(slot.init_set,c.scale,kind,r);
@@ -146,25 +249,67 @@ public:
             vkCmdDraw(command,draw.count,1,draw.first,0);
         }
         vkCmdEndRenderPass(command);
-        images[pass.color].current=true;if(pass.has_depth)images[pass.depth].current=true;
+        images[pass.color].current=true;
+        load_clear_count+=(use_clear_color?1u:0u)+(use_clear_depth?1u:0u);
+        last_depth_cleared=depth_cleared;
+        if(pass.has_depth){
+            last_depth_discarded=use_depth_dont_care;
+            images[pass.depth].depth_undefined=use_depth_dont_care;
+            images[pass.depth].current=!use_depth_dont_care;
+            if(use_depth_dont_care)++depth_dont_care_count;
+        }else{
+            last_depth_discarded=images[pass.depth].depth_undefined;
+        }
     }
     // Original words and presentation, both read by the host afterwards.
-    void output(VkCommandBuffer command,const Pass& pass){
-        auto& slot=slots[pass.slot];
-        bind_output(slot.output_set,pass.color,pass.depth,c.host,color_offset(pass.slot),depth_offset(pass.slot),kWordBytes);
-        if(pass.present){
-            const VkDescriptorBufferInfo scan{c.host,(VkDeviceSize(c.scanout_base)+VkDeviceSize(pass.image)*vulkan_storage::Layout::plane_words)*4u,kPlaneBytes};
-            write_buffers(slot.output_set,4,std::span(&scan,1));
+    // Returns the image to show when the frame could be handed over as one;
+    // otherwise a presented pass leaves its samples in the host buffer.
+    NativePresentImage output(VkCommandBuffer command,const Pass& pass){
+        auto& slot=slots[pass.slot];NativePresentImage shown;
+        if(pass.present && pass.direct_image)shown=acquire_present(std::min(pass.width,kWidth)*c.scale,std::min(pass.rows,kHeight)*c.scale,pass.edges);
+        const bool need_resolve=!pass.lazy_resolve;
+        const bool need_scanout=pass.present && !shown;
+        if(need_resolve || need_scanout){
+            bind_output(slot.output_set,pass.color,pass.depth,c.host,color_offset(pass.slot),depth_offset(pass.slot),kWordBytes);
+            if(need_scanout)bind_scanout(slot.output_set,pass.image);
+            vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,output_layout,0,1,&slot.output_set,0,nullptr);
+            if(need_resolve)resolve(command,{pass.rect[0],pass.rect[1],pass.rect[2],pass.rect[3],c.scale,pass.stride,pass.zstride,pass.has_depth?3u:1u});
         }
-        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,output_layout,0,1,&slot.output_set,0,nullptr);
-        resolve(command,{pass.rect[0],pass.rect[1],pass.rect[2],pass.rect[3],c.scale,pass.stride,pass.zstride,pass.has_depth?3u:1u});
-        if(pass.present){
-            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,scanout_pipeline);
-            const unsigned w=std::min(pass.width,kWidth)*c.scale,h=std::min(pass.rows,kHeight)*c.scale;
-            const std::array<unsigned,8> push{w,h,0,pass.stride*c.scale,pass.edges,pass.rgba,0,0};
-            vkCmdPushConstants(command,output_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,32,push.data());vkCmdDispatch(command,(w+63)/64,(h+7)/8,1);
-        }
+        if(pass.lazy_resolve)++resolve_skipped_count;
+        if(shown){copy_present(command,images[pass.color].image,present_pool->images[present_last].image,shown.width,shown.height);++direct_count;}
+        else if(pass.present){scanout(command,std::min(pass.width,kWidth)*c.scale,std::min(pass.rows,kHeight)*c.scale,pass.stride,pass.edges,pass.rgba);++scanout_count;}
+        return shown;
     }
+    // Resolves one pending plane (color or depth) to c.host using a dedicated
+    // descriptor set so it never aliases output_set in the same command buffer.
+    void resolve_plane(VkCommandBuffer command,unsigned slot,unsigned plane,unsigned partner,bool is_depth,
+                       const std::array<unsigned,4>& rect,unsigned stride,unsigned zstride){
+        const unsigned color_idx=is_depth?partner:plane;
+        const unsigned depth_idx=is_depth?plane:partner;
+        const Image& ci=!plane_depth[color_idx]?images[color_idx]:other[color_idx];
+        const Image& di=plane_depth[depth_idx]?images[depth_idx]:other[depth_idx];
+        const VkImageView color_view=ci.view?ci.view:last_color_view;
+        const VkImageView depth_view=di.view?di.view:last_depth_view;
+        const auto set=slots[slot].resolve_set;
+        write_image(set,0,color_view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,nearest);
+        write_image(set,1,depth_view,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,nearest);
+        const std::array<VkDescriptorBufferInfo,2> words{{{c.host,color_offset(slot),kWordBytes},{c.host,depth_offset(slot),kWordBytes}}};
+        write_buffers(set,2,words);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,output_layout,0,1,&set,0,nullptr);
+        resolve(command,{rect[0],rect[1],rect[2],rect[3],c.scale,stride,zstride,is_depth?2u:1u});
+    }
+    // Host samples of an image handed over earlier, for a frame that turned
+    // out to need them. Not while another conversion is still on the GPU.
+    void convert_present(VkCommandBuffer command,const NativePresentImage& shown,unsigned image,unsigned stride,bool rgba){
+        write_image(convert_set,0,static_cast<VkImageView>(shown.image_view),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,nearest);
+        bind_scanout(convert_set,image);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,output_layout,0,1,&convert_set,0,nullptr);
+        scanout(command,shown.width,shown.height,stride,shown.edges,rgba);
+    }
+    // Null until the first direct frame.
+    const std::shared_ptr<PresentPool>& presents()const{return present_pool;}
+    // Whether pipelines were made since the last call (their cache is worth saving).
+    bool take_new_pipelines(){return std::exchange(new_pipelines,false);}
     // Hands planes the graphics path owns to the compute path.
     void export_planes(VkCommandBuffer command,unsigned slot,unsigned color,unsigned depth,unsigned stride,unsigned zstride){
         const bool has_color=images[color].current && !plane_depth[color],has_depth=images[depth].current && plane_depth[depth];
@@ -183,16 +328,17 @@ public:
     }
     std::size_t draw_count()const{return draws.size();}
     std::size_t vertex_count()const{return vertices;}
-    std::uint64_t upload_count=0,upload_bytes=0;
+    std::uint64_t upload_count=0,upload_bytes=0,direct_count=0,scanout_count=0;
+    std::uint64_t resolve_skipped_count=0,load_clear_count=0,depth_dont_care_count=0;
 private:
+    enum class LoadOp : unsigned {Load=0,DontCare=1,Clear=2};
     static constexpr VkFormat kColor=VK_FORMAT_R5G6B5_UNORM_PACK16,kDepth=VK_FORMAT_D16_UNORM;
     static constexpr std::size_t kVertices=3u*65536u,kTextureLimit=1024,kTextureBytes=192u*1024u*1024u;
     static constexpr unsigned kNone=~0u,kSlot=vulkan_storage::Layout::slot_words;
     static constexpr VkDeviceSize kPlaneBytes=VkDeviceSize(vulkan_storage::Layout::plane_words)*4u,kWordBytes=(1024u*1024u-64u)*4u;
     struct Memory {VkBuffer buffer=nullptr;VkDeviceMemory memory=nullptr;void* mapped=nullptr;};
-    struct Image {VkImage image=nullptr;VkDeviceMemory memory=nullptr;VkImageView view=nullptr;};
-    struct Plane:Image {bool defined=false,current=false;};
-    struct Slot {Memory vertices;VkDescriptorSet init_set=nullptr,import_set=nullptr,output_set=nullptr;};
+    struct Plane:Image {bool defined=false,current=false,depth_undefined=false;};
+    struct Slot {Memory vertices;VkDescriptorSet init_set=nullptr,import_set=nullptr,output_set=nullptr,resolve_set=nullptr;};
     struct Texture:Image {VkDescriptorSet set=nullptr;unsigned width=0,height=0;std::uint64_t key=0,used=0;bool live=false;};
     struct Draw {NativeGpuDrawState state{};unsigned first=0,count=0,texture=kNone;};
     struct Upload {unsigned texture,offset;};
@@ -200,12 +346,17 @@ private:
     // A plane index may hold a color buffer and later a depth buffer: it has
     // one image of each kind, and `images` is the one in use.
     std::array<Plane,kPlanes> images{},other{};std::array<bool,kPlanes> plane_depth{};
+    VkImageView last_color_view=nullptr,last_depth_view=nullptr;
     unsigned active=0;std::uint64_t generation=3;std::vector<Draw> draws;std::size_t vertices=0;bool eligible=false;const char* reason="empty";
+    bool has_clear_color=false,has_clear_depth=false,any_color_draw=false,any_depth_op=false,batch_full_depth_cleared=false;
+    bool last_depth_discarded=false,last_depth_cleared=false,depth_dont_care_tripped=false;
+    std::uint32_t clear_color_word=0;std::uint16_t clear_depth_word=0;
     std::vector<Texture> textures;std::unordered_map<std::uint64_t,unsigned> texture_index;std::vector<Upload> uploads;std::size_t texture_bytes=0;
     std::map<std::uint32_t,VkPipeline> pipelines;std::map<std::pair<unsigned,unsigned>,VkFramebuffer> framebuffers;
-    VkRenderPass pass_load=nullptr,pass_fresh=nullptr;VkSampler sampler=nullptr,nearest=nullptr;
+    VkRenderPass pass_load=nullptr;std::array<VkRenderPass,18> render_passes{};VkSampler sampler=nullptr,nearest=nullptr;
     VkDescriptorSetLayout draw_set=nullptr,init_set_layout=nullptr,output_set_layout=nullptr;
     VkPipelineLayout draw_layout=nullptr,init_layout=nullptr,output_layout=nullptr;
+    std::shared_ptr<PresentPool> present_pool;unsigned present_last=0;bool present_failed=false,new_pipelines=false;VkDescriptorSet convert_set=nullptr;
     VkDescriptorPool pool=nullptr;std::array<VkPipeline,3> init_pipelines{};VkPipeline resolve_pipeline=nullptr,scanout_pipeline=nullptr;
     VkShaderModule vertex_module=nullptr,init_vertex=nullptr,init_fragment=nullptr;std::array<VkShaderModule,3> fragments{};
 
@@ -213,7 +364,7 @@ private:
     X(vkCreateImage)X(vkDestroyImage)X(vkGetImageMemoryRequirements)X(vkBindImageMemory)X(vkCreateImageView)X(vkDestroyImageView)X(vkCreateSampler)X(vkDestroySampler)\
     X(vkCreateRenderPass)X(vkDestroyRenderPass)X(vkCreateFramebuffer)X(vkDestroyFramebuffer)X(vkCreateShaderModule)X(vkDestroyShaderModule)\
     X(vkCreateDescriptorSetLayout)X(vkDestroyDescriptorSetLayout)X(vkCreatePipelineLayout)X(vkDestroyPipelineLayout)X(vkCreateDescriptorPool)X(vkDestroyDescriptorPool)X(vkAllocateDescriptorSets)X(vkUpdateDescriptorSets)\
-    X(vkCreateGraphicsPipelines)X(vkCreateComputePipelines)X(vkDestroyPipeline)X(vkCmdPipelineBarrier)X(vkCmdCopyBufferToImage)X(vkCmdBeginRenderPass)X(vkCmdEndRenderPass)\
+    X(vkCreateGraphicsPipelines)X(vkCreateComputePipelines)X(vkDestroyPipeline)X(vkCmdPipelineBarrier)X(vkCmdCopyBufferToImage)X(vkCmdCopyImage)X(vkCmdBeginRenderPass)X(vkCmdEndRenderPass)\
     X(vkCmdSetViewport)X(vkCmdSetScissor)X(vkCmdBindPipeline)X(vkCmdBindDescriptorSets)X(vkCmdBindVertexBuffers)X(vkCmdPushConstants)X(vkCmdSetBlendConstants)X(vkCmdDraw)X(vkCmdDispatch)
 #define X(n) PFN_##n n=nullptr;
     KON_VK_GRAPHICS(X)
@@ -258,10 +409,53 @@ private:
     }
     void ensure_plane(unsigned n,bool depth){
         if(plane_depth[n]!=depth){std::swap(images[n],other[n]);images[n].current=false;plane_depth[n]=depth;}
-        if(!images[n].image)make_image(images[n],depth?kDepth:kColor,kWidth*c.scale,kHeight*c.scale,(depth?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)|VK_IMAGE_USAGE_SAMPLED_BIT);
+        if(!images[n].image)make_image(images[n],depth?kDepth:kColor,kWidth*c.scale,kHeight*c.scale,(depth?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT)|VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
+    // A free image of the pool, taken until every copy of its hold is gone.
+    // Empty (the pass converts to host samples) while the window has them all.
+    NativePresentImage acquire_present(unsigned width,unsigned height,bool edges){
+        if(present_failed)return {};
+        if(!present_pool){
+            auto made=std::make_shared<PresentPool>();made->device=c.device;made->destroy_view=vkDestroyImageView;made->destroy_image=vkDestroyImage;made->free_memory=vkFreeMemory;
+            try{for(auto& i:made->images)make_image(i,kColor,kWidth*c.scale,kHeight*c.scale,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);}
+            catch(const std::exception&){present_failed=true;return {};}
+            present_pool=std::move(made);
+        }
+        for(unsigned n=0;n<PresentPool::kImages;++n){
+            if(present_pool->busy[n].load(std::memory_order_acquire))continue;
+            present_pool->busy[n].store(true,std::memory_order_relaxed);present_last=n;
+            NativePresentImage out;out.image_view=present_pool->images[n].view;out.width=width;out.height=height;out.edges=edges;
+            out.hold=std::shared_ptr<void>(nullptr,[owner=present_pool,n](void*){owner->busy[n].store(false,std::memory_order_release);});
+            return out;
+        }
+        return {};
+    }
+    // The last barrier also covers the window's own submissions: they come
+    // later on this same queue.
+    void copy_present(VkCommandBuffer command,VkImage from,VkImage to,unsigned width,unsigned height){
+        constexpr auto read=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,source=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        constexpr VkPipelineStageFlags shaders=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        const std::array<VkImageMemoryBarrier,2> before{barrier(from,false,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,read,source),
+            barrier(to,false,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,target)};
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|shaders,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,2,before.data());
+        VkImageCopy area{};area.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};area.dstSubresource=area.srcSubresource;area.extent={width,height,1};
+        vkCmdCopyImage(command,from,source,to,target,1,&area);
+        const std::array<VkImageMemoryBarrier,2> after{barrier(from,false,0,VK_ACCESS_SHADER_READ_BIT,source,read),
+            barrier(to,false,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,target,read)};
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,shaders,0,0,nullptr,0,nullptr,2,after.data());
+    }
+    void bind_scanout(VkDescriptorSet set,unsigned image){
+        const VkDescriptorBufferInfo scan{c.host,(VkDeviceSize(c.scanout_base)+VkDeviceSize(image)*vulkan_storage::Layout::plane_words)*4u,kPlaneBytes};
+        write_buffers(set,4,std::span(&scan,1));
+    }
+    void scanout(VkCommandBuffer command,unsigned w,unsigned h,unsigned stride,bool edges,bool rgba){
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,scanout_pipeline);
+        const std::array<unsigned,8> push{w,h,0,stride*c.scale,edges,rgba,0,0};
+        vkCmdPushConstants(command,output_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,32,push.data());vkCmdDispatch(command,(w+63)/64,(h+7)/8,1);
     }
     void prepare_planes(VkCommandBuffer command,unsigned color,unsigned depth){
         ensure_plane(color,false);ensure_plane(depth,true);
+        last_color_view=images[color].view;last_depth_view=images[depth].view;
         for(unsigned n:{color,depth}){
             auto& image=images[n];if(image.defined)continue;image.defined=true;
             const auto first=barrier(image.image,n==depth,0,VK_ACCESS_SHADER_READ_BIT,VK_IMAGE_LAYOUT_UNDEFINED,n==depth?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -357,14 +551,24 @@ private:
         vkCmdPushConstants(command,output_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,32,push.data());
         vkCmdDispatch(command,(push[2]-push[0]+7)/8,(push[3]-push[1]+7)/8,1);
     }
-    VkRenderPass make_pass(bool load){
+    static VkAttachmentLoadOp to_vk_load(LoadOp op){
+        return op==LoadOp::Clear?VK_ATTACHMENT_LOAD_OP_CLEAR:(op==LoadOp::DontCare?VK_ATTACHMENT_LOAD_OP_DONT_CARE:VK_ATTACHMENT_LOAD_OP_LOAD);
+    }
+    VkRenderPass get_pass(LoadOp color_load,LoadOp depth_load,bool depth_dont_care){
+        const unsigned idx=(unsigned(color_load)*3u+unsigned(depth_load))*2u+(depth_dont_care?1u:0u);
+        auto& out=render_passes[idx];if(!out)out=make_pass(color_load,depth_load,depth_dont_care);
+        return out;
+    }
+    VkRenderPass make_pass(LoadOp color_load,LoadOp depth_load,bool depth_dont_care){
         std::array<VkAttachmentDescription,2> a{};
         for(unsigned n=0;n<2;++n){
+            const LoadOp op=n?depth_load:color_load;
             a[n].format=n?kDepth:kColor;a[n].samples=VK_SAMPLE_COUNT_1_BIT;
-            a[n].loadOp=load?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_DONT_CARE;a[n].storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+            a[n].loadOp=to_vk_load(op);
+            a[n].storeOp=(n && depth_dont_care)?VK_ATTACHMENT_STORE_OP_DONT_CARE:VK_ATTACHMENT_STORE_OP_STORE;
             a[n].stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;a[n].stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a[n].finalLayout=n?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            a[n].initialLayout=load?a[n].finalLayout:VK_IMAGE_LAYOUT_UNDEFINED;
+            a[n].initialLayout=op==LoadOp::Load?a[n].finalLayout:VK_IMAGE_LAYOUT_UNDEFINED;
         }
         const VkAttachmentReference color{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},depth{1,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=1;sub.pColorAttachments=&color;sub.pDepthStencilAttachment=&depth;
@@ -372,7 +576,7 @@ private:
         constexpr VkAccessFlags writes=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,reads=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
         std::array<VkSubpassDependency,2> d{};
         d[0]={VK_SUBPASS_EXTERNAL,0,target|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,target|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,writes|VK_ACCESS_SHADER_WRITE_BIT,writes|reads|VK_ACCESS_SHADER_READ_BIT,0};
-        d[1]={0,VK_SUBPASS_EXTERNAL,target,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,writes,VK_ACCESS_SHADER_READ_BIT,0};
+        d[1]={0,VK_SUBPASS_EXTERNAL,target,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,writes,VK_ACCESS_SHADER_READ_BIT,0};
         VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};info.attachmentCount=2;info.pAttachments=a.data();info.subpassCount=1;info.pSubpasses=&sub;info.dependencyCount=2;info.pDependencies=d.data();
         VkRenderPass out=nullptr;check(vkCreateRenderPass(c.device,&info,nullptr,&out),"render pass");return out;
     }
@@ -412,14 +616,14 @@ private:
     }
     VkPipeline ensure_pipeline(const NativeGpuDrawState& s){
         auto& p=pipelines[key(s)];
-        if(!p)p=make_pipeline(vertex_module,fragments[s.tex?(s.persp?2:1):0],draw_layout,s,true);
+        if(!p){p=make_pipeline(vertex_module,fragments[s.tex?(s.persp?2:1):0],draw_layout,s,true);new_pipelines=true;}
         return p;
     }
     void initialize(){
 #define X(n) n=reinterpret_cast<PFN_##n>(c.get_device(c.device,#n));if(!n)throw std::runtime_error("Vulkan graphics: missing " #n);
         KON_VK_GRAPHICS(X)
 #undef X
-        pass_load=make_pass(true);pass_fresh=make_pass(false);
+        pass_load=get_pass(LoadOp::Load,LoadOp::Load,false);(void)get_pass(LoadOp::DontCare,LoadOp::DontCare,false);
         VkSamplerCreateInfo sample{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};sample.addressModeU=sample.addressModeV=sample.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sample.magFilter=sample.minFilter=VK_FILTER_LINEAR;check(vkCreateSampler(c.device,&sample,nullptr,&sampler),"sampler");
         sample.magFilter=sample.minFilter=VK_FILTER_NEAREST;check(vkCreateSampler(c.device,&sample,nullptr,&nearest),"sampler");
@@ -434,8 +638,8 @@ private:
         layout({sampled},VK_SHADER_STAGE_FRAGMENT_BIT,16,draw_set,draw_layout);
         layout({storage,storage},VK_SHADER_STAGE_FRAGMENT_BIT,16,init_set_layout,init_layout);
         layout({sampled,sampled,storage,storage,storage},VK_SHADER_STAGE_COMPUTE_BIT,32,output_set_layout,output_layout);
-        const std::array<VkDescriptorPoolSize,2> sizes{{{sampled,unsigned(kTextureLimit)+8u},{storage,24u}}};
-        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool_info.maxSets=unsigned(kTextureLimit)+8u;pool_info.poolSizeCount=2;pool_info.pPoolSizes=sizes.data();
+        const std::array<VkDescriptorPoolSize,2> sizes{{{sampled,unsigned(kTextureLimit)+12u},{storage,32u}}};
+        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool_info.maxSets=unsigned(kTextureLimit)+12u;pool_info.poolSizeCount=2;pool_info.pPoolSizes=sizes.data();
         check(vkCreateDescriptorPool(c.device,&pool_info,nullptr,&pool),"descriptor pool");
         for(unsigned n=0;n<slots.size();++n){auto& s=slots[n];
             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};info.size=kVertices*sizeof(NativeGpuVertex);info.usage=VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
@@ -444,10 +648,11 @@ private:
             s.vertices.memory=allocate(need,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             check(vkBindBufferMemory(c.device,s.vertices.buffer,s.vertices.memory,0),"vertex memory");
             check(vkMapMemory(c.device,s.vertices.memory,0,VK_WHOLE_SIZE,0,&s.vertices.mapped),"vertex map");
-            s.init_set=allocate_set(init_set_layout);s.import_set=allocate_set(init_set_layout);s.output_set=allocate_set(output_set_layout);
+            s.init_set=allocate_set(init_set_layout);s.import_set=allocate_set(init_set_layout);s.output_set=allocate_set(output_set_layout);s.resolve_set=allocate_set(output_set_layout);
             const std::array<VkDescriptorBufferInfo,2> words{{{c.host,color_offset(n),kWordBytes},{c.host,depth_offset(n),kWordBytes}}};write_buffers(s.init_set,0,words);
-            const VkDescriptorBufferInfo scan{c.host,VkDeviceSize(c.scanout_base)*4u,kPlaneBytes};write_buffers(s.output_set,4,std::span(&scan,1));
+            const VkDescriptorBufferInfo scan{c.host,VkDeviceSize(c.scanout_base)*4u,kPlaneBytes};write_buffers(s.output_set,4,std::span(&scan,1));write_buffers(s.resolve_set,4,std::span(&scan,1));
         }
+        convert_set=allocate_set(output_set_layout);
         vertex_module=module(graphics_ge_vert);init_vertex=module(graphics_init_vert);init_fragment=module(graphics_init_frag);
         fragments[0]=module(graphics_ge_flat);fragments[1]=module(graphics_ge_texture);fragments[2]=module(graphics_ge_perspective);
         for(unsigned kind=1;kind<=3;++kind){
@@ -459,13 +664,18 @@ private:
             VkPipeline out=nullptr;const auto result=vkCreateComputePipelines(c.device,c.cache,1,&info,nullptr,&out);vkDestroyShaderModule(c.device,shader,nullptr);check(result,"compute pipeline");return out;
         };
         resolve_pipeline=compute(module(graphics_resolve));scanout_pipeline=compute(module(graphics_scanout));
-        // The states songs use: compiling one mid-song would drop a frame.
-        for(const bool tex:{false,true})for(const bool persp:{false,true})for(unsigned mode=0;mode<5;++mode)for(unsigned depth=0;depth<4;++depth){
+        // Every state validate_state() accepts (151): compiling one mid-song
+        // would drop a frame.
+        struct Depth {bool test,write;VkCompareOp compare;};
+        constexpr std::array<Depth,5> depths{{{false,false,VK_COMPARE_OP_ALWAYS},{true,true,VK_COMPARE_OP_ALWAYS},{true,false,VK_COMPARE_OP_ALWAYS},{true,false,VK_COMPARE_OP_GREATER},{true,true,VK_COMPARE_OP_GREATER}}};
+        for(const bool tex:{false,true})for(const bool persp:{false,true})for(unsigned mode=0;mode<5;++mode)for(const bool alpha_test:{false,true})for(const auto& depth:depths){
             if(persp && !tex)continue;
-            NativeGpuDrawState s{};s.tex=tex;s.persp=persp;s.blend=mode!=0;s.blendMode=int(mode);s.colorWrite=true;
-            s.depthTest=depth!=0;s.depthWrite=(depth&1)!=0;s.compare=decltype(s.compare)(depth>=2?VK_COMPARE_OP_GREATER:VK_COMPARE_OP_ALWAYS);
+            NativeGpuDrawState s{};s.tex=tex;s.persp=persp;s.blend=mode!=0;s.blendMode=int(mode);s.colorWrite=true;s.alphaTest=alpha_test;
+            s.depthTest=depth.test;s.depthWrite=depth.write;s.compare=decltype(s.compare)(depth.compare);
             ensure_pipeline(s);
         }
+        NativeGpuDrawState depth_only{};depth_only.depthOnly=depth_only.depthTest=depth_only.depthWrite=true;depth_only.colorWrite=false;depth_only.compare=decltype(depth_only.compare)(VK_COMPARE_OP_ALWAYS);
+        ensure_pipeline(depth_only);
     }
     void destroy(){
         for(auto& [k,p]:pipelines)if(p)vkDestroyPipeline(c.device,p,nullptr);
@@ -481,7 +691,7 @@ private:
         for(auto l:{draw_layout,init_layout,output_layout})if(l)vkDestroyPipelineLayout(c.device,l,nullptr);
         for(auto l:{draw_set,init_set_layout,output_set_layout})if(l)vkDestroyDescriptorSetLayout(c.device,l,nullptr);
         for(auto s:{sampler,nearest})if(s)vkDestroySampler(c.device,s,nullptr);
-        for(auto p:{pass_load,pass_fresh})if(p)vkDestroyRenderPass(c.device,p,nullptr);
+        for(auto p:render_passes)if(p)vkDestroyRenderPass(c.device,p,nullptr);
     }
 #undef KON_VK_GRAPHICS
 };

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="318" viewBox="0 0 800 318" role="img" aria-labelledby="title">
+  <title id="title">Fuwa Fuwa Time · AYN Thor · CPU cycles / Ciclos de CPU</title>
+  <rect width="800" height="318" rx="18" fill="#141b2e"/>
+  <g font-family="Segoe UI,Arial,sans-serif" fill="#f3f6ff">
+    <text x="26" y="36" font-size="21" font-weight="bold">CPU · Fuwa Fuwa Time</text>
+    <text x="774" y="35" text-anchor="end" fill="#c1cde3" font-size="16">AYN Thor · 4× · 30 s</text>
+    <text x="26" y="66" fill="#b9c9e6" font-size="15">100% = Before / Antes</text>
+    <text x="774" y="66" text-anchor="end" fill="#62dfc3" font-size="15">After / Después</text>
+    <g transform="translate(26 104)">
+      <text font-size="17">Vertex processing / Vértices</text>
+      <text x="624" text-anchor="end" fill="#c1cde3" font-size="16">3.49 → 1.90 G</text>
+      <text x="748" text-anchor="end" fill="#62dfc3" font-size="20" font-weight="bold">−45.61%</text>
+      <rect y="13" width="748" height="8" rx="4" fill="#8496b7"/>
+      <rect y="26" width="406.84" height="10" rx="5" fill="#62dfc3"/>
+    </g>
+    <g transform="translate(26 181)">
+      <text font-size="17">Render thread / Hilo de renderizado</text>
+      <text x="624" text-anchor="end" fill="#c1cde3" font-size="16">13.61 → 12.05 G</text>
+      <text x="748" text-anchor="end" fill="#62dfc3" font-size="20" font-weight="bold">−11.48%</text>
+      <rect y="13" width="748" height="8" rx="4" fill="#8496b7"/>
+      <rect y="26" width="662.13" height="10" rx="5" fill="#62dfc3"/>
+    </g>
+    <g transform="translate(26 258)">
+      <text font-size="17">Whole game / Juego completo</text>
+      <text x="624" text-anchor="end" fill="#c1cde3" font-size="16">65.45 → 64.46 G</text>
+      <text x="748" text-anchor="end" fill="#62dfc3" font-size="20" font-weight="bold">−1.50%</text>
+      <rect y="13" width="748" height="8" rx="4" fill="#8496b7"/>
+      <rect y="26" width="736.78" height="10" rx="5" fill="#62dfc3"/>
+    </g>
+  </g>
+</svg>

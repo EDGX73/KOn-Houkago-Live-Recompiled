@@ -399,6 +399,7 @@ void run_pair(NativeRenderer& renderer,psprecomp::GuestMemory& memory,const Draw
     if(use_snapshot)snapshot=d.bytes;
     const bool gpu_jobs=(index%3u)!=0;
     NativeRenderer::FlatGeometry old_geo,new_geo;
+    new_geo.record_projected=true;
     std::exception_ptr old_error,new_error;
     try{ref::build_flat_geometry(memory,renderer.projection_cache_enabled_,renderer.direct_vertex_reads_enabled_,renderer.gpu_raster_,d.state,d.kind,d.count,gpu_jobs,old_geo,use_snapshot?&snapshot:nullptr);}catch(...){old_error=std::current_exception();}
     try{renderer.build_flat_geometry(d.state,d.kind,d.count,gpu_jobs,new_geo,use_snapshot?&snapshot:nullptr);}catch(...){new_error=std::current_exception();}
@@ -542,6 +543,14 @@ int main(){try{
     fix_bench_draw(d,rng,4,16,false,0,7,3,779);
     for(unsigned k=0;k<d.count;++k){const std::uint32_t bits=0x7FC00000u;std::memcpy(d.bytes.data()+k*d.stride,&bits,4);}
     run_pair(renderer,memory,d,10002,compared,saw_clip,saw_nonfinite,saw_weight,saw_through,saw_reject);
+    // A finite position can still produce a nonfinite clip after skinning.
+    for(unsigned cache=0;cache<2;++cache){
+        renderer.projection_cache_enabled_=cache!=0;
+        fix_bench_draw(d,rng,4,16,false,3,7,3,780);
+        const float weight=std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(d.bytes.data(),&weight,sizeof weight);
+        run_pair(renderer,memory,d,10003+cache,compared,saw_clip,saw_nonfinite,saw_weight,saw_through,saw_reject);
+    }
     std::cout<<"PASS equivalence draws="<<draws<<" checked="<<compared
              <<" clipped="<<saw_clip<<" nonfinite="<<saw_nonfinite<<" weighted="<<saw_weight
              <<" through="<<saw_through<<" rejected="<<saw_reject<<"\n";
@@ -572,6 +581,7 @@ int main(){try{
         std::memcpy(raw,d.bytes.data(),d.bytes.size());
         const std::vector<std::uint8_t>* snapshot=c.snapshot?&d.bytes:nullptr;
         NativeRenderer::FlatGeometry old_geo,new_geo;
+        new_geo.record_projected=true;
         const unsigned iterations=c.count>=256?2000:4000;
         auto old_run=[&](){bench_old(memory,renderer,d.state,d.kind,d.count,c.gpu,snapshot,old_geo);};
         auto new_run=[&](){bench_new(renderer,d.state,d.kind,d.count,c.gpu,snapshot,new_geo);};

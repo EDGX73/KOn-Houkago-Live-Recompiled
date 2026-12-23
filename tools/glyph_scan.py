@@ -107,7 +107,7 @@ MANUAL = {
 }
 
 # "PUSH (o) BUTTON!!" title card of every song (play_mNN_2.bin, same in both
-# discs; m06 has none), decoded offline from std.cpk with the game's CLUT
+# discs; all 19 songs), decoded offline from std.cpk with the game's CLUT
 # rules (hashes checked against KON_TEXTURE_DUMP): hash, size, center and
 # radius of the saturated ring, measured on the decoded textures.
 # Album (gallery.bin) atlases: their two badges, English and Japanese (found
@@ -135,6 +135,7 @@ SONG_CARD_RINGS = [
     ("df74fc669afdf038", 512, 128, 108.5, 32.5, 12.5),
     ("3ba5ff98f8638ef4", 512, 128, 84.25, 16.75, 9.5),
     ("e52fe9728e4b4b11", 512, 256, 91.0, 56.5, 9.5),
+    ("6257d2502e311121", 256, 128, 92.25, 13.5, 9.0),
 ]
 
 def main():

@@ -5,20 +5,34 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
 namespace kon {
-// Samples already in GPU memory, shown from there without a copy.
-struct ScanoutDirect {const std::uint32_t* samples=nullptr;unsigned stride=0;};
+// A finished enlarged frame as an R5G6B5 image of the rasterizer's device
+// (layout SHADER_READ_ONLY_OPTIMAL). `edges`: the staircase smoothing is still
+// to be applied. The image is not reused or freed while any copy of `hold`
+// lives: keep one until the GPU has finished reading it.
+struct NativePresentImage {
+    void* image_view=nullptr; // VkImageView
+    unsigned width=0,height=0;bool edges=true;
+    std::shared_ptr<void> hold;
+    explicit operator bool()const{return image_view!=nullptr;}
+};
+// Frames already in GPU memory, shown from there without a copy: samples of
+// the host buffer in the target's channel order, an image, or both.
+struct ScanoutDirect {const std::uint32_t* samples=nullptr;unsigned stride=0;NativePresentImage image{};};
 // A tightly packed BGRA target by default. Android can also compose straight
 // into a padded RGBA window buffer without an intermediate full-frame copy.
 struct ScanoutTarget {
     std::uint32_t* pixels;
     unsigned stride;
     bool rgba;
-    ScanoutDirect* direct=nullptr; // set by a target that can read such samples
+    // Set by a target that can read such frames. With null `pixels` it only
+    // asks whether the frame is one of them.
+    ScanoutDirect* direct=nullptr;
     ScanoutTarget(std::uint32_t* data,unsigned pitch=0,bool swap=false):pixels(data),stride(pitch),rgba(swap){}
     static constexpr std::uint32_t swap_rb(std::uint32_t p){
         return (p&0xff00ff00u)|((p&0xffu)<<16u)|((p>>16u)&0xffu);

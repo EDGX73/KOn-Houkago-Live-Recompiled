@@ -2131,6 +2131,18 @@ public:
                 calls.push_back("RtcSetTick date="+std::to_string(date[0])+"-"+std::to_string(date[1])+"-"+std::to_string(date[2]));
             }catch(const std::exception&){c.set_gpr(2,0x80250001u);}
         });
+        rt.nids().add("sceRtc",0xE7C27D1Bu,"sceRtcGetCurrentClockLocalTime");
+        rt.register_hle("sceRtc",0xE7C27D1Bu,[this](auto&,auto& c){++time_calls_[2];
+            const auto destination=c.gpr[4];
+            if(!rt.memory().contains(destination,16)){rt.stop("RtcGetCurrentClockLocalTime invalid calendar pointer");return;}
+            try{
+                const auto local=kon::utc_to_local_tick(clock_.rtc_tick());
+                const auto date=kon::HostClock::calendar_date(local);
+                for(unsigned n=0;n<6;++n)rt.memory().store16(destination+n*2u,static_cast<std::uint16_t>(date[n]));
+                rt.memory().store32(destination+12u,date[6]);c.set_gpr(2,0);
+                calls.sample(DiagnosticCalls::Unsampled,"RtcGetCurrentClockLocalTime destination=%x",false,destination);
+            }catch(const std::exception&){c.set_gpr(2,0x80250001u);}
+        });
         rt.nids().add("ModuleMgrForUser",0xD8B73127u,"sceKernelGetModuleIdByAddress");
         rt.nids().add("ModuleMgrForUser",0xF0A26395u,"sceKernelGetModuleId");
         rt.nids().add("SysMemUserForUser",0x35669D4Cu,"sceKernelSetCompiledSdkVersion600_602");
@@ -2517,6 +2529,7 @@ private:
             ~RenderTiming(){close();}
         } render_timing{*this};
         auto next_audio_poll=std::chrono::steady_clock::now()+std::chrono::milliseconds(2);
+        unsigned yield_checks=0;
         try {
             renderer_.begin_guest_epoch(); // guest code may have run since the last GE pass
             if(gpu_batch)renderer_.begin_gpu_batch();
@@ -2610,8 +2623,10 @@ private:
                 }
                 wake_waiters(WaitKind::GeList,list.id);
             },[&]{
-                const auto now=std::chrono::steady_clock::now();
-                if(now>=next_audio_poll){audio_.poll();next_audio_poll=now+std::chrono::milliseconds(2);}
+                if((yield_checks++&15u)==0u){
+                    const auto now=std::chrono::steady_clock::now();
+                    if(now>=next_audio_poll){audio_.poll();next_audio_poll=now+std::chrono::milliseconds(2);}
+                }
                 return rt.stopped();
             });
             render_timing.close();
@@ -3365,6 +3380,9 @@ int main(int argc,char** argv) {
 #ifdef __ANDROID__
         // Destroyed after `services` and before the device, also on an early error.
         struct WindowGpu {~WindowGpu(){kon::android_window::set_gpu({});}} window_gpu;
+#elif defined(_WIN32) && defined(KON_HAS_NATIVE_VULKAN)
+        // Cleared after `services` (and its window thread) stops, before `gpu_clear` dies.
+        struct WindowGpu {~WindowGpu(){kon::NativeWindow::gpu_share()={};}} window_gpu;
 #endif
         BootstrapServices services(runtime,module->gp,arena_begin,image,content,window,storage,persistent_texture_cache,raster_threads);
         // Shared by every backend: the settings path and the audio block size.
@@ -3456,6 +3474,8 @@ int main(int argc,char** argv) {
         if(vulkan_raster){if(!gpu_clear->raster_supported())throw std::runtime_error("Vulkan raster requires shaderInt64");services.set_gpu_raster(gpu_clear.get());
 #ifdef __ANDROID__
             kon::android_window::set_gpu(gpu_clear->share());
+#elif defined(_WIN32)
+            if(window)kon::NativeWindow::gpu_share()=gpu_clear->share();
 #endif
             // Internal resolution: --internal-scale, else settings.ini internal_scale (1 = original).
             if(!internal_scale){const auto saved=kon::read_port_setting(services.port_settings_file(),"internal_scale");try{internal_scale=saved?std::stoul(*saved):1u;}catch(const std::exception&){internal_scale=1u;}}

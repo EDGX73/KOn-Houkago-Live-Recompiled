@@ -8,12 +8,13 @@
 #include <string>
 #include <vector>
 namespace kon {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(_WIN32)
 // What the window presenter needs to draw with this device (Vulkan handles).
 struct NativeVulkanShare {
     void *instance=nullptr,*physical=nullptr,*device=nullptr,*queue=nullptr,*buffer=nullptr; // buffer: holds the finished images
     const void* mapped=nullptr;unsigned family=0;void* instance_proc=nullptr;
     std::mutex* queue_mutex=nullptr; // held by every submission and presentation
+    NativeGpuRaster* raster=nullptr; // the owner: set_direct_present once a presenter can show its images
     explicit operator bool()const{return queue_mutex!=nullptr;}
 };
 #endif
@@ -45,10 +46,18 @@ public:
     void set_hires_texture(std::span<const std::uint32_t> texels,unsigned scale,std::uint32_t token)override;
     void note_display_address(std::uint32_t address)override;
     void prepare_batch()override;
+    void set_direct_present(bool enabled)override;
     NativeHiresView hires_view(std::uint32_t address,unsigned stride)override;
     NativeGpuRasterStats raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,
         std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,
         const std::array<std::uint32_t,32>& parameters)override;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    NativeGpuRasterStats raster(std::span<std::uint32_t> colors,std::span<std::uint32_t> depths,
+        std::span<const std::uint32_t> texture,std::span<const NativeGpuRasterTriangle> jobs,
+        const std::array<std::uint32_t,32>& parameters,
+        std::vector<NativeGpuRasterTriangle>* jobs_owner,
+        bool jobs_prevalidated=false)override;
+#endif
     static void set_pipeline_cache_path(const std::filesystem::path& path);
     void set_fast_raster(bool enabled);
     bool fast_raster()const;
@@ -60,8 +69,10 @@ public:
     std::uint64_t submissions()const;
     const Timings& timings()const;
     unsigned memory_flags()const;
-#ifdef __ANDROID__
-    NativeVulkanShare share()const; // empty when this device cannot present
+#if defined(__ANDROID__) || defined(_WIN32)
+    // Empty when this device has no window extensions. Whether its queue can
+    // present to a given window is only known once the surface exists.
+    NativeVulkanShare share()const;
 #endif
 private:
     struct Impl;

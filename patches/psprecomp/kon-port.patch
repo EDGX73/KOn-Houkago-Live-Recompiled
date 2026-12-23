@@ -33,6 +33,32 @@ index 2a896d0abf63a8a2b0e86a7131d1f1e8d45506e1..d3ee63327e2e349597b2245dd97f953b
      Mfc1, Mtc1, Cfc1, Ctc1,
      AddS, SubS, MulS, DivS, SqrtS, AbsS, MovS, NegS,
      RoundWS, TruncWS, CeilWS, FloorWS, CvtWS, CvtSW, FpuCompare,
+diff --git a/include/psprecomp/elf32.hpp b/include/psprecomp/elf32.hpp
+index 0c13ec2575bd223e0360c5904613ed4c10b62a69..6d9645ea2b868bf326d3a430b92cea76b617441d 100644
+--- a/include/psprecomp/elf32.hpp
++++ b/include/psprecomp/elf32.hpp
+@@ -66,6 +66,12 @@ struct PspRelocationSite {
+     std::uint32_t target_segment{};
+ };
+ 
++struct PspRelocatedHiLo {
++    std::uint32_t hi_address{};
++    std::uint32_t lo_address{};
++    std::uint32_t target_address{};
++};
++
+ struct RelocationStats {
+     std::uint32_t total{};
+     std::uint32_t r_mips_32{};
+@@ -102,6 +108,8 @@ public:
+                                                    std::uint32_t load_base = kDefaultPspUserLoadBase) const;
+     [[nodiscard]] std::vector<PspRelocationSite> relocation_sites(
+         std::uint32_t load_base = kDefaultPspUserLoadBase) const;
++    [[nodiscard]] std::vector<PspRelocatedHiLo> relocated_hi_lo_pairs(
++        std::uint32_t load_base = kDefaultPspUserLoadBase) const;
+ 
+     [[nodiscard]] std::optional<PspModuleInfo> find_module_info(
+         const GuestMemory &memory, std::uint32_t load_base = kDefaultPspUserLoadBase) const;
 diff --git a/include/psprecomp/guest_memory.hpp b/include/psprecomp/guest_memory.hpp
 index 62b6aca4dbc2c0c40238cf086efdbccaf7c8040f..ebdddb85b233daf114b471d7b41b269016cb0ef8 100644
 --- a/include/psprecomp/guest_memory.hpp
@@ -98,10 +124,124 @@ index 8a11aff4a30cccb250e28b3946cc7bc07f177c17..a5b01284bc29b690f5e69dc539119a35
          case 0x21: d.kind = OpcodeKind::Addu; d.mnemonic = "addu"; break;
          case 0x22: d.kind = OpcodeKind::Sub; d.mnemonic = "sub"; break;
 diff --git a/src/elf32.cpp b/src/elf32.cpp
-index 92585ef0a44f8045ba6717e155c52e9b7dd286de..60b5c9da44428a26a3a40aa97a7f67b535f8cd0c 100644
+index 92585ef0a44f8045ba6717e155c52e9b7dd286de..8b1551b0b8e9aa9401974ebebc3975ee6cc72900 100644
 --- a/src/elf32.cpp
 +++ b/src/elf32.cpp
-@@ -326,9 +326,32 @@ std::optional<PspModuleInfo> Elf32Image::find_module_info(const GuestMemory &mem
+@@ -67,6 +67,27 @@ std::uint16_t relocated_hi(std::uint32_t value) {
+     const auto corrected = value - static_cast<std::uint32_t>(static_cast<std::int32_t>(signed_low));
+     return static_cast<std::uint16_t>((corrected >> 16u) & 0xFFFFu);
+ }
++
++std::optional<std::size_t> find_paired_lo16(const std::vector<Rel32> &rels,
++                                            const std::vector<bool> &valid,
++                                            std::size_t hi_index) {
++    const std::uint32_t identity = rels[hi_index].info >> 8u;
++    for (std::size_t j = hi_index + 1u; j < rels.size(); ++j) {
++        const std::uint32_t candidate_type = rels[j].info & 0x0Fu;
++        if (candidate_type == kRMipsHi16) continue;
++        if (candidate_type != kRMipsLo16 || (rels[j].info >> 8u) != identity || !valid[j]) continue;
++        return j;
++    }
++    return std::nullopt;
++}
++
++std::uint32_t resolve_hi_lo_address(std::uint32_t hi_op, std::uint32_t lo_op, std::uint32_t relocate_to) {
++    const auto low = static_cast<std::int16_t>(lo_op & 0xFFFFu);
++    std::uint32_t value = (hi_op & 0xFFFFu) << 16u;
++    value += static_cast<std::uint32_t>(static_cast<std::int32_t>(low));
++    value += relocate_to;
++    return value;
++}
+ }
+ 
+ Elf32Image Elf32Image::from_file(const std::filesystem::path &path) {
+@@ -260,24 +281,13 @@ RelocationStats Elf32Image::apply_relocations(GuestMemory &memory, std::uint32_t
+                 ++stats.r_mips_26;
+                 break;
+             case kRMipsHi16: {
+-                bool paired = false;
+-                const std::uint32_t identity = rels[i].info >> 8u;
+-                for (std::size_t j = i + 1u; j < count; ++j) {
+-                    const std::uint32_t candidate_type = rels[j].info & 0x0Fu;
+-                    if (candidate_type == kRMipsHi16) continue;
+-                    if (candidate_type != kRMipsLo16 || (rels[j].info >> 8u) != identity || !valid[j]) continue;
+-                    const auto low = static_cast<std::int16_t>(original_ops[j] & 0xFFFFu);
+-                    std::uint32_t value = (op & 0xFFFFu) << 16u;
+-                    value += static_cast<std::uint32_t>(static_cast<std::int32_t>(low));
+-                    value += relocate_to;
+-                    op = (op & 0xFFFF0000u) | relocated_hi(value);
+-                    paired = true;
+-                    break;
+-                }
+-                if (!paired) {
++                const auto lo_index = find_paired_lo16(rels, valid, i);
++                if (!lo_index) {
+                     ++stats.invalid;
+                     continue;
+                 }
++                const std::uint32_t value = resolve_hi_lo_address(op, original_ops[*lo_index], relocate_to);
++                op = (op & 0xFFFF0000u) | relocated_hi(value);
+                 ++stats.r_mips_hi16;
+                 break;
+             }
+@@ -322,13 +332,89 @@ std::vector<PspRelocationSite> Elf32Image::relocation_sites(std::uint32_t load_b
+     return sites;
+ }
+ 
++std::vector<PspRelocatedHiLo> Elf32Image::relocated_hi_lo_pairs(std::uint32_t load_base) const {
++    std::vector<PspRelocatedHiLo> pairs;
++    if (!is_psp_prx()) return pairs;
++
++    const auto segment_addresses = segment_runtime_addresses(load_base);
++    for (const auto &section : sections_) {
++        if (section.type != kSectionTypePspRel) continue;
++        if ((section.size % sizeof(Rel32)) != 0u) throw Error("Malformed PSP relocation section " + section.name);
++        const std::size_t count = section.size / sizeof(Rel32);
++        const auto raw = checked_span(section.offset, section.size);
++        std::vector<Rel32> rels(count);
++        std::vector<std::uint32_t> original_ops(count);
++        std::vector<bool> valid(count, false);
++        std::memcpy(rels.data(), raw.data(), raw.size());
++
++        for (std::size_t i = 0; i < count; ++i) {
++            const std::uint32_t type = rels[i].info & 0x0Fu;
++            if (type != kRMipsHi16 && type != kRMipsLo16) continue;
++            const std::uint32_t patch_segment = (rels[i].info >> 8u) & 0xFFu;
++            if (patch_segment >= segment_addresses.size()) continue;
++            const auto &segment = segments_[patch_segment];
++            if (segment.type != kPtLoad || rels[i].offset > segment.file_size ||
++                4u > segment.file_size - rels[i].offset) {
++                continue;
++            }
++            const std::uint64_t patch_address64 =
++                static_cast<std::uint64_t>(segment_addresses[patch_segment]) + rels[i].offset;
++            if (patch_address64 > std::numeric_limits<std::uint32_t>::max() || (patch_address64 & 3u) != 0u) {
++                continue;
++            }
++            const std::size_t file_offset = static_cast<std::size_t>(segment.offset) + rels[i].offset;
++            original_ops[i] = load_u32(checked_span(file_offset, 4u).data());
++            valid[i] = true;
++        }
++
++        for (std::size_t i = 0; i < count; ++i) {
++            if (!valid[i] || (rels[i].info & 0x0Fu) != kRMipsHi16) continue;
++            const std::uint32_t patch_segment = (rels[i].info >> 8u) & 0xFFu;
++            const std::uint32_t target_segment = (rels[i].info >> 16u) & 0xFFu;
++            if (target_segment >= segment_addresses.size()) continue;
++            const auto lo_index = find_paired_lo16(rels, valid, i);
++            if (!lo_index) continue;
++            const std::uint32_t lo_patch_segment = (rels[*lo_index].info >> 8u) & 0xFFu;
++            const std::uint32_t hi_address = segment_addresses[patch_segment] + rels[i].offset;
++            const std::uint32_t lo_address = segment_addresses[lo_patch_segment] + rels[*lo_index].offset;
++            const std::uint32_t target_address =
++                resolve_hi_lo_address(original_ops[i], original_ops[*lo_index], segment_addresses[target_segment]);
++            pairs.push_back({hi_address, lo_address, target_address});
++        }
++    }
++    return pairs;
++}
++
+ std::optional<PspModuleInfo> Elf32Image::find_module_info(const GuestMemory &memory, std::uint32_t load_base) const {
      const auto section_it = std::find_if(sections_.begin(), sections_.end(), [](const ElfSection &section) {
          return section.name == ".rodata.sceModuleInfo" || section.name == ".sceModuleInfo";
      });
@@ -416,7 +556,7 @@ index 092265b5d236e8f89e90e4eff80a602e427e5459..9cf244201e18ae995156cf17469e3f14
      while (cleared < length) {
          const std::uint32_t current = address + static_cast<std::uint32_t>(cleared);
 diff --git a/src/program_analysis.cpp b/src/program_analysis.cpp
-index 6442e69c18a92fd35a18beb0f0c518db6805a84d..eced6962f910adfecf261aadc3df7f9e08c5a700 100644
+index 6442e69c18a92fd35a18beb0f0c518db6805a84d..dd3dfe901d289c820502019c36cab823c55b38fc 100644
 --- a/src/program_analysis.cpp
 +++ b/src/program_analysis.cpp
 @@ -14,6 +14,20 @@ namespace {
@@ -440,6 +580,28 @@ index 6442e69c18a92fd35a18beb0f0c518db6805a84d..eced6962f910adfecf261aadc3df7f9e
      for (std::size_t i = 0; i < elf.segments().size(); ++i) {
          const auto &segment = elf.segments()[i];
          if (segment.type != 1u || (segment.flags & 1u) == 0u || segment.file_size == 0u) continue;
+@@ -310,6 +324,21 @@ std::map<std::uint32_t, std::string> collect_initial_seeds(const Elf32Image &elf
+         if (site.type != 2u || !memory.contains(site.patch_address, 4u)) continue;
+         add_seed(seeds, ranges, memory.load32(site.patch_address), "relocated_r_mips32_code_pointer");
+     }
++    // Paired R_MIPS_HI16/R_MIPS_LO16 relocations capture code pointers even when
++    // a branch delay slot, JAL, or trap splits the LUI from its ADDIU/ORI.
++    for (const auto &pair : elf.relocated_hi_lo_pairs(load_base)) {
++        if (!is_executable_address(ranges, pair.hi_address) ||
++            !is_executable_address(ranges, pair.lo_address) ||
++            !memory.contains(pair.hi_address, 4u) ||
++            !memory.contains(pair.lo_address, 4u)) {
++            continue;
++        }
++        const auto hi_decoded = decode_allegrex(memory.load32(pair.hi_address));
++        const auto lo_decoded = decode_allegrex(memory.load32(pair.lo_address));
++        if (hi_decoded.kind != OpcodeKind::Lui) continue;
++        if (lo_decoded.kind != OpcodeKind::Addiu && lo_decoded.kind != OpcodeKind::Ori) continue;
++        add_seed(seeds, ranges, pair.target_address, "relocated_r_mips_hi_lo_code_pointer");
++    }
+     return seeds;
+ }
+ 
 diff --git a/tools/codegen_main.cpp b/tools/codegen_main.cpp
 index ed94229c842b90969f9a119574fa080ef858d363..024631a28b64256635108589137aa43924912f94 100644
 --- a/tools/codegen_main.cpp

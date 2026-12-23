@@ -28,6 +28,9 @@ void main(){
     if(ALPHA_TEST && (uint(clamp(a,0.0,255.0))&pc.alpha.x)<=pc.alpha.y)discard;
     // Blend 0xAA: the fixed source factor scales the color before the fixed-
     // destination blend (ONE, CONSTANT_COLOR).
-    if(pc.alpha.w!=0u)c*=vec3(uvec3(pc.alpha.w,pc.alpha.w>>8u,pc.alpha.w>>16u)&255u)*(1.0/255.0);
+    if(pc.alpha.w!=0u){
+        mediump vec3 factor=vec3(uvec3(pc.alpha.w,pc.alpha.w>>8u,pc.alpha.w>>16u)&255u)*(1.0/255.0);
+        c*=factor;
+    }
     outColor=vec4(c,a*(1.0/255.0));
 }

@@ -23,6 +23,9 @@ public:
     // Before the window goes away: waits for the GPU and frees its surface.
     void detach();
     unsigned quarter_turns()const;
+    // False once ScanoutDirect::image turned out not to be usable here;
+    // samples still are.
+    bool shows_images()const;
 private:
     struct Impl;std::unique_ptr<Impl> impl_;
 };
