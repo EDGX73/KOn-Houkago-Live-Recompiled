@@ -23,8 +23,11 @@ What is checked (rules are listed in RULES below):
     folder names above the project, any C:\\Users\\<name> path, and the extra
     words of config/audit_private_words.txt (never published);
   * secrets: tokens and private keys;
-  * git metadata (--git-commits): author and committer must use a no-reply
-    address (GitHub's or Claude's) and no message may carry personal data.
+  * git metadata (--git-commits): author and committer of the repository
+    owner (EDGX73 or any local identity of this PC) must use a no-reply
+    address (GitHub's or Claude's), and no commit metadata or message may
+    carry the owner's personal data. External contributors may use their own
+    public e-mail address.
 Accepted exceptions live in tools/audit_allowlist.json (path + rule + reason;
 optional SHA-256 pins an exception to reviewed content).
 """
@@ -36,6 +39,7 @@ PELF_SHA256 = 'eda890135ea4aee1a8d0a82b2f00a7159060c58498a6705df7518b36e46b85b1'
 # Addresses that identify nobody: GitHub no-reply addresses (also GitHub's own,
 # as committer of merges made on the web) and the one of Claude's commits.
 NOREPLY = re.compile(r'^(?:(?:[0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com|noreply@github\.com|noreply@anthropic\.com)$')
+OWNER_HANDLES = frozenset({'edgx73'})
 
 RULES = {
     'game-name': 'name of a disc file, save or game-data folder',
@@ -49,7 +53,7 @@ RULES = {
     'personal-data': 'personal data of this PC or its owner',
     'personal-path': 'path inside a Windows user profile',
     'secret': 'token or private key',
-    'git-identity': 'commit with a real e-mail address (use the GitHub no-reply address)',
+    'git-identity': 'owner commit with a real e-mail address (use the GitHub no-reply address)',
     'unexpected-binary': 'binary outside the known parts of the release package',
     'large-binary': 'binary larger than its part of the package allows (compiled game code?)',
 }
@@ -146,6 +150,9 @@ class Audit:
         self.findings, self.warnings, self.allowed = [], [], []
         self.words = private_words()
         self.word_re = word_pattern(self.words)
+        self.owner_identities = set(OWNER_HANDLES)
+        if (ROOT / 'analysis').is_dir():
+            self.owner_identities |= {v.casefold() for v in _identities()}
         self.hashes = known_game_hashes()
         allow = ROOT / 'tools' / 'audit_allowlist.json'
         self.allowlist = json.loads(allow.read_text(encoding='utf-8'))['allow'] if allow.is_file() else []
@@ -241,13 +248,20 @@ class Audit:
                 if not info.is_dir():
                     self.check(f'{label}!/{info.filename}', z.read(info), self.where)
 
+    def is_owner_identity(self, who, email):
+        who_l, email_l = who.strip().casefold(), email.strip().casefold()
+        local_l = email_l.split('@', 1)[0]
+        return (who_l in self.owner_identities
+                or email_l in self.owner_identities
+                or (bool(local_l) and local_l in self.owner_identities))
+
     def check_commit_metadata(self, repo, rev_range):
         log = _git(repo, 'log', '--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x01', rev_range).decode('utf-8', 'replace')
         for record in filter(str.strip, log.split('\x01')):
             sha, an, ae, cn, ce, body = record.strip('\n').split('\x00', 5)
             self.where = ' (metadata)'
             for who, email in {(an, ae), (cn, ce)}:
-                if not NOREPLY.match(email):
+                if not NOREPLY.match(email) and self.is_owner_identity(who, email):
                     self.report(f'commit {sha[:10]}', 'git-identity', f'{_mask(who)} <{_mask(email)}>')
             self.check_bytes(f'commit {sha[:10]}', '\n'.join((an, ae, cn, ce, body)).encode('utf-8'))
             self.files -= 1

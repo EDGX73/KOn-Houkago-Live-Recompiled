@@ -32,7 +32,10 @@ repositorio privado ──export_public.py──► copia pública ──git pus
    juego (símbolos de unidades recompiladas, etiquetas de direcciones),
    binarios en el código fuente, archivos grandes, tablas de bytes incrustadas,
    datos personales, rutas de perfiles de Windows y secretos. Con
-   `--git-commits` revisa además autor, committer y mensaje de cada commit.
+   `--git-commits` revisa además autor, committer y mensaje de cada commit
+   (exige dirección *no-reply* para los commits del propietario `EDGX73` y
+   bloquea sus datos personales; los colaboradores externos pueden usar su
+   propio correo público).
    Excepciones justificadas: `tools/audit_allowlist.json`.
 2. **`tools/export_public.py`**: exporta `HEAD` (nunca cambios sin confirmar),
    comprueba que GitHub no tenga commits sin importar, audita el árbol en una

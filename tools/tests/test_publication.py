@@ -45,7 +45,11 @@ class AuditTests(unittest.TestCase):
 
         for name in ("AGENTS.md", ".claude/CLAUDE.md", "CLAUDE.md", "Jugar.cmd"):
             self.assertTrue(excluded(name), name)
-        self.assertFalse(excluded("public_overlay/CLAUDE.md"))
+        self.assertFalse(excluded("public_overlay/AGENTS.md"))
+        root = Path(__file__).resolve().parents[2]
+        if (root / "public_overlay").is_dir():
+            self.assertTrue((root / "public_overlay" / "AGENTS.md").is_file())
+            self.assertFalse((root / "public_overlay" / "CLAUDE.md").exists())
 
     def test_private_assistant_configuration_is_ignored(self):
         root = Path(__file__).resolve().parents[2]
@@ -144,15 +148,52 @@ class AuditTests(unittest.TestCase):
         self.assertEqual({r for _, r, _ in audit.findings}, {"personal-path"})
         self.assertEqual(len(audit.allowed), 1)
 
+    def test_commit_metadata_allows_external_email_but_blocks_owner_real_email(self):
+        def check_commit(an, ae, cn=None, ce=None, body="Update docs", *, owner_ids=None, extra_word=None):
+            cn = an if cn is None else cn
+            ce = ae if ce is None else ce
+            raw = f"{'a' * 40}\x00{an}\x00{ae}\x00{cn}\x00{ce}\x00{body}\x01".encode("utf-8")
+            prev = os.environ.get("KON_AUDIT_EXTRA_WORDS")
+            if extra_word is not None:
+                os.environ["KON_AUDIT_EXTRA_WORDS"] = extra_word
+            try:
+                audit = audit_public.Audit("source")
+                if owner_ids is not None:
+                    audit.owner_identities |= set(owner_ids)
+                with patch.object(audit_public, "_git", return_value=raw):
+                    audit.check_commit_metadata(".", "base..head")
+                return {rule for _, rule, _ in audit.findings}
+            finally:
+                if extra_word is not None:
+                    if prev is None:
+                        del os.environ["KON_AUDIT_EXTRA_WORDS"]
+                    else:
+                        os.environ["KON_AUDIT_EXTRA_WORDS"] = prev
+
+        # External contributors may use their own public e-mail or a no-reply address.
+        self.assertEqual(check_commit("Contributor", "contrib@example.com"), set())
+        self.assertEqual(check_commit("Contributor", "12345+Contributor@users.noreply.github.com"), set())
+        # Owner handle with GitHub no-reply passes; with a real e-mail is blocked (author or committer).
+        self.assertEqual(check_commit("EDGX73", "92487113+EDGX73@users.noreply.github.com"), set())
+        self.assertEqual(check_commit("EDGX73", "owner@example.com"), {"git-identity"})
+        self.assertEqual(check_commit("Contributor", "contrib@example.com", "edgx73", "owner@example.com"), {"git-identity"})
+        self.assertEqual(check_commit("OtherName", "edgx73@example.com"), {"git-identity"})
+        # Owner's private identity or extra personal words remain blocked even under another handle.
+        self.assertIn("git-identity", check_commit("OtherName", "secretowner@example.com", owner_ids={"secretowner@example.com"}))
+        self.assertIn("personal-data", check_commit("OtherName", "zyxwvut@example.com", extra_word="Zyxwvut"))
+        # External commits are still scanned for Windows profile paths and secrets.
+        self.assertIn("personal-path", check_commit("Contributor", "contrib@example.com", body="Path " + PROFILE.decode() + "alice\\x"))
+        self.assertIn("secret", check_commit("Contributor", "contrib@example.com", body="token=ghp_" + "a1" * 20))
+
 
 class ImportMappingTests(unittest.TestCase):
     def test_overlay_files_go_back_to_public_overlay(self):
-        patch = ("diff --git a/CLAUDE.md b/CLAUDE.md\n--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -1 +1 @@\n-a\n+b\n"
+        patch = ("diff --git a/AGENTS.md b/AGENTS.md\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-a\n+b\n"
                  "diff --git a/src/x.cpp b/src/x.cpp\n--- a/src/x.cpp\n+++ b/src/x.cpp\n@@ -1 +1 @@\n-a\n+b\n"
                  "diff --git a/.github/new.yml b/.github/new.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/new.yml\n")
-        mapped = import_public.map_overlay(patch, {"CLAUDE.md", ".github/new.yml"})
-        self.assertIn("diff --git a/public_overlay/CLAUDE.md b/public_overlay/CLAUDE.md\n", mapped)
-        self.assertIn("+++ b/public_overlay/CLAUDE.md\n", mapped)
+        mapped = import_public.map_overlay(patch, {"AGENTS.md", ".github/new.yml"})
+        self.assertIn("diff --git a/public_overlay/AGENTS.md b/public_overlay/AGENTS.md\n", mapped)
+        self.assertIn("+++ b/public_overlay/AGENTS.md\n", mapped)
         self.assertIn("diff --git a/src/x.cpp b/src/x.cpp\n", mapped)
         self.assertIn("+++ b/public_overlay/.github/new.yml\n", mapped)
         self.assertIn("--- /dev/null\n", mapped)
