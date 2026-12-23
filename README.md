@@ -27,10 +27,10 @@ Versión actual **0.8.2 beta**. Notas completas en
 [docs/RELEASE_0.8.2.md](docs/RELEASE_0.8.2.md) e historial en
 [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
-La 0.8.0 añade el menú durante la partida, estadísticas en pantalla, la
-interfaz en español e inglés, el aviso de versión nueva y sus novedades, el
-informe de fallos y la calidad automática de vídeo. En Android, si la
-aplicación lo pide tras actualizar, pulsa **Preparar juego**.
+La 0.8.2 reduce el trabajo gráfico en Vulkan durante las canciones en Windows
+y Android, y corrige el modo Reloj de Yui y un aviso del mando en *Let's Go*.
+En Windows, tras actualizar pulsa **Preparar y jugar**; en Android, instala el
+APK encima y pulsa **Preparar juego** si la aplicación lo pide.
 
 ## ¿Qué archivo elijo?
 
@@ -226,7 +226,8 @@ idioma con `.\Jugar.cmd en` o `.\Jugar.cmd ja`. Para probar Vulkan usa
 `.\Jugar.cmd ja vulkan`. El modo `.\Jugar.cmd en texturas` también activa
 Vulkan y deja la consola abierta al salir.
 
-Contribuir: los cambios llegan por pull request; antes de cada commit,
+Contribuir: los cambios llegan por pull request (ver
+[CONTRIBUTING.md](CONTRIBUTING.md)); antes de cada commit,
 `python tools/audit_public.py --tree .` (nada del juego ni datos personales).
 Tareas abiertas en [docs/BACKLOG.md](docs/BACKLOG.md); proceso de publicación
 en [docs/PUBLICACION.md](docs/PUBLICACION.md).
